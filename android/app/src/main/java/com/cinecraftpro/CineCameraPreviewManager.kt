@@ -218,30 +218,47 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       @Suppress("DEPRECATION")
       val rotation = windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
       val matrix = android.graphics.Matrix()
-      val viewRect = android.graphics.RectF(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat())
-      val centerX = viewRect.centerX()
-      val centerY = viewRect.centerY()
+      val centerX = viewWidth / 2f
+      val centerY = viewHeight / 2f
 
-      if (Surface.ROTATION_90 == rotation || Surface.ROTATION_270 == rotation) {
-        val bufferRect = android.graphics.RectF(0f, 0f, previewSize.height.toFloat(), previewSize.width.toFloat())
-        bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
-        matrix.setRectToRect(viewRect, bufferRect, android.graphics.Matrix.ScaleToFit.FILL)
-        val scale = maxOf(
-          viewHeight.toFloat() / previewSize.height.toFloat(),
-          viewWidth.toFloat() / previewSize.width.toFloat()
-        )
-        matrix.postScale(scale, scale, centerX, centerY)
-        matrix.postRotate((90f * (rotation - 2)), centerX, centerY)
-      } else if (Surface.ROTATION_180 == rotation) {
-        matrix.postRotate(180f, centerX, centerY)
-      } else {
-        // Portrait (ROTATION_0)
-        val bufferW = previewSize.height.toFloat()
-        val bufferH = previewSize.width.toFloat()
-        val scale = maxOf(viewWidth.toFloat() / bufferW, viewHeight.toFloat() / bufferH)
-        matrix.postScale((bufferW * scale) / viewWidth.toFloat(), (bufferH * scale) / viewHeight.toFloat(), centerX, centerY)
+      val pw = previewSize.width.toFloat()
+      val ph = previewSize.height.toFloat()
+
+      when (rotation) {
+        Surface.ROTATION_90 -> {
+          val scale = maxOf(viewWidth.toFloat() / pw, viewHeight.toFloat() / ph)
+          matrix.postRotate(-90f, centerX, centerY)
+          matrix.postScale((ph * scale) / viewWidth.toFloat(), (pw * scale) / viewHeight.toFloat(), centerX, centerY)
+        }
+        Surface.ROTATION_270 -> {
+          val scale = maxOf(viewWidth.toFloat() / pw, viewHeight.toFloat() / ph)
+          matrix.postRotate(90f, centerX, centerY)
+          matrix.postScale((ph * scale) / viewWidth.toFloat(), (pw * scale) / viewHeight.toFloat(), centerX, centerY)
+        }
+        Surface.ROTATION_180 -> {
+          val scale = maxOf(viewWidth.toFloat() / ph, viewHeight.toFloat() / pw)
+          matrix.postRotate(180f, centerX, centerY)
+          matrix.postScale((ph * scale) / viewWidth.toFloat(), (pw * scale) / viewHeight.toFloat(), centerX, centerY)
+        }
+        else -> {
+          // Portrait (ROTATION_0)
+          val scale = maxOf(viewWidth.toFloat() / ph, viewHeight.toFloat() / pw)
+          matrix.postScale((ph * scale) / viewWidth.toFloat(), (pw * scale) / viewHeight.toFloat(), centerX, centerY)
+        }
       }
       texture.setTransform(matrix)
+    }
+
+    private fun getEffectiveDeviceDegrees(): Int {
+      val wm = context.getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager
+      @Suppress("DEPRECATION")
+      val rot = wm?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+      return when (rot) {
+        Surface.ROTATION_90 -> 90
+        Surface.ROTATION_180 -> 180
+        Surface.ROTATION_270 -> 270
+        else -> currentUiRotation
+      }
     }
 
     fun startHorizonUpdates() {
@@ -257,33 +274,64 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
 
     override fun onSensorChanged(event: SensorEvent) {
       if (!horizonUpdatesEnabled) return
+      val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager
+      @Suppress("DEPRECATION")
+      val displayRotation = windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+
       var roll = 0.0
       var pitch = 0.0
 
       if (event.sensor.type == Sensor.TYPE_ROTATION_VECTOR || event.sensor.type == Sensor.TYPE_GAME_ROTATION_VECTOR) {
         SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
-        SensorManager.getOrientation(rotationMatrix, orientationAngles)
+        val remappedMatrix = FloatArray(9)
+        when (displayRotation) {
+          Surface.ROTATION_90 -> {
+            SensorManager.remapCoordinateSystem(rotationMatrix, SensorManager.AXIS_Y, SensorManager.AXIS_MINUS_X, remappedMatrix)
+          }
+          Surface.ROTATION_270 -> {
+            SensorManager.remapCoordinateSystem(rotationMatrix, SensorManager.AXIS_MINUS_Y, SensorManager.AXIS_X, remappedMatrix)
+          }
+          Surface.ROTATION_180 -> {
+            SensorManager.remapCoordinateSystem(rotationMatrix, SensorManager.AXIS_MINUS_X, SensorManager.AXIS_MINUS_Y, remappedMatrix)
+          }
+          else -> {
+            System.arraycopy(rotationMatrix, 0, remappedMatrix, 0, 9)
+          }
+        }
+        SensorManager.getOrientation(remappedMatrix, orientationAngles)
         roll = Math.toDegrees(orientationAngles[2].toDouble())
         pitch = Math.toDegrees(orientationAngles[1].toDouble())
       } else {
         val ax = event.values[0]
         val ay = event.values[1]
         val az = event.values[2]
-        roll = Math.toDegrees(kotlin.math.atan2(-ax.toDouble(), ay.toDouble()))
-        pitch = Math.toDegrees(kotlin.math.atan2(-ay.toDouble(), kotlin.math.sqrt((ax * ax + az * az).toDouble())))
+        val (scrX, scrY) = when (displayRotation) {
+          Surface.ROTATION_90 -> Pair(-ay, ax)
+          Surface.ROTATION_270 -> Pair(ay, -ax)
+          Surface.ROTATION_180 -> Pair(-ax, -ay)
+          else -> Pair(ax, ay)
+        }
+        roll = Math.toDegrees(kotlin.math.atan2(-scrX.toDouble(), scrY.toDouble()))
+        pitch = Math.toDegrees(kotlin.math.atan2(-scrY.toDouble(), kotlin.math.sqrt((scrX * scrX + az * az).toDouble())))
       }
-      val uiRotation = when {
-        roll in -135.0..-45.0 -> 90
-        roll in 45.0..135.0 -> 270
-        kotlin.math.abs(roll) > 135.0 -> 180
-        else -> 0
+      val uiRotation = when (displayRotation) {
+        Surface.ROTATION_90 -> 90
+        Surface.ROTATION_270 -> 270
+        Surface.ROTATION_180 -> 180
+        else -> when {
+          roll in -135.0..-45.0 -> 90
+          roll in 45.0..135.0 -> 270
+          kotlin.math.abs(roll) > 135.0 -> 180
+          else -> 0
+        }
       }
       currentUiRotation = uiRotation
+      val isLevel = kotlin.math.abs(roll) <= 0.8
       val payload = com.facebook.react.bridge.Arguments.createMap().apply {
         putDouble("rollDegrees", roll)
         putDouble("pitchDegrees", pitch)
         putInt("uiRotationDegrees", uiRotation)
-        putBoolean("level", kotlin.math.abs(roll) <= 0.8)
+        putBoolean("level", isLevel)
         putDouble("timestampMs", System.currentTimeMillis().toDouble())
       }
       context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
@@ -582,7 +630,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       try {
         val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val facingFront = characteristics.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
-        val deviceDegrees = currentUiRotation
+        val deviceDegrees = getEffectiveDeviceDegrees()
         val jpegOrientation = if (facingFront) (sensorOrientation + deviceDegrees) % 360
           else (sensorOrientation - deviceDegrees + 360) % 360
         val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
@@ -1100,7 +1148,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         mr.setVideoEncodingBitRate(bitrate)
         val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val facingFront = characteristics.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
-        val deviceDegrees = currentUiRotation
+        val deviceDegrees = getEffectiveDeviceDegrees()
         val totalRotation = if (facingFront) {
           (sensorOrientation + deviceDegrees) % 360
         } else {
