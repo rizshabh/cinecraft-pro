@@ -1,0 +1,32 @@
+name: Android build
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22, cache: npm}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: 17}
+      - uses: gradle/actions/setup-gradle@v4
+      - run: npm ci --legacy-peer-deps
+      # Installs the pinned NDK if the runner image lacks it.
+      - run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.1.10909125" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+      - name: Debug APK (first real compile of the Kotlin modules)
+        working-directory: android
+        run: ./gradlew assembleDebug --stacktrace
+      - name: Release AAB (unsigned unless signing secrets are configured)
+        working-directory: android
+        run: ./gradlew bundleRelease --stacktrace
+      - name: Lint
+        working-directory: android
+        run: ./gradlew lintDebug
+        continue-on-error: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-outputs
+          path: |
+            android/app/build/outputs/**/*.apk
+            android/app/build/outputs/**/*.aab
+            android/app/build/reports/lint-results-debug.html

@@ -1,0 +1,5 @@
+Add these keys to the app's Info.plist:
+<key>NSCameraUsageDescription</key>
+<string>CineCraft Pro uses the camera to record video.</string>
+<key>NSMicrophoneUsageDescription</key>
+<string>CineCraft Pro uses the microphone to record synchronized audio.</string>

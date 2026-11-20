@@ -1,0 +1,42 @@
+# Physical-device test checklist
+
+- [ ] Permission granted, denied, and revoked while app is open.
+- [ ] Front/rear camera enumeration and switching.
+- [ ] Preview start/stop and repeated app foreground/background cycles.
+- [ ] Every reported resolution/FPS combination.
+- [ ] Record, stop, playback, share, and delete.
+- [ ] Audio/video sync at beginning and end of a long clip.
+- [ ] Incoming call, notification interruption, lock screen, and app background.
+- [ ] Low storage and storage permission failures.
+- [ ] Thermal throttling and battery drain during 20–60 minute recording.
+- [ ] Camera contention with another app.
+- [ ] Orientation changes and rotation metadata.
+- [ ] Device-specific stabilization/HDR/codec behavior.
+
+- [ ] iOS: confirm AVCaptureVideoDataOutput analysis events arrive at ~5 Hz without preview stutter.
+- [ ] iOS: verify histogram, waveform, zebra, focus peaking and false-colour overlays against a known test chart.
+- [ ] iOS: test front/rear camera switching, app backgrounding and low-light performance with analysis enabled.
+- [ ] iOS: verify R/G/B histogram channels against a colour chart and compare with the preview image.
+- [ ] iOS: confirm `CineCameraFrameAnalysis` events arrive through the native event emitter without listener leaks.
+- [ ] Android: test each advertised recording resolution at 24/30/60 fps where the camera reports support.
+- [ ] iOS: verify selected active format and fixed frame duration match the recorded file metadata.
+- [ ] Both platforms: test 8/12/20/40 Mbps bitrate requests and inspect resulting file size/quality.
+- [ ] Both platforms: test recording with audio enabled and disabled, then verify preview recovery after stop/failure.
+- [ ] Android: force a recording-session configuration failure and verify the preview returns without leaking the recorder.
+- [ ] Android: trigger a startup timeout and confirm a late Camera2 callback cannot leave an orphan recording session.
+- [ ] Android: stop immediately after start, then test low-storage and short-recording finalization failures.
+- [ ] iOS: verify the start promise resolves only after `didStartRecordingTo` and stop resolves only after file finalization.
+- [ ] iOS: test camera permission denial, microphone permission denial, low storage and recording interruption recovery.
+- [ ] Both platforms: switch cameras during recording and confirm the UI prevents the change.
+- [ ] iOS: confirm preview remains visible while movie recording starts and runs on the shared AVCaptureSession.
+- [ ] iOS: confirm frame-analysis events continue while AVCaptureMovieFileOutput is recording.
+- [ ] iOS: record with microphone audio enabled, stop, then confirm preview/analysis continue without remounting the view.
+- [ ] iOS: repeat start/stop and camera switching; verify no duplicate video or analysis outputs are attached.
+- [ ] Android: verify preview and analysis surfaces remain active during recording and preview-only session returns after stop.
+- [ ] Both platforms: test stream-combination rejection and confirm an actionable error plus a recoverable preview.
+- [ ] Android: compare MediaCodec H.264/HEVC inventory with actual MediaRecorder startup on each tested device.
+- [ ] Android: record H.264 and HEVC at 1080p30 and supported higher profiles; inspect codec/profile metadata and playback.
+- [ ] Android: confirm unsupported HEVC requests fail clearly without leaving the preview or recorder in a broken state.
+- [ ] iOS: verify H.264 and HEVC are both listed only when available and each selected codec produces a playable file.
+- [ ] iOS: compare reported per-format HDR capability with actual active format and output metadata; do not assume HDR recording is active.
+- [ ] Both platforms: test codec selection with audio, frame analysis, stabilization and repeated start/stop cycles.

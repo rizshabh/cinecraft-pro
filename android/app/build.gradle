@@ -1,0 +1,62 @@
+apply plugin: "com.android.application"
+apply plugin: "org.jetbrains.kotlin.android"
+apply plugin: "com.facebook.react"
+
+react {
+    autolinkLibrariesWithApp()
+    debuggableVariants = []
+}
+
+def enableProguardInReleaseBuilds = true
+def jscFlavor = "io.github.react-native-community:jsc-android:2026004.+"
+def hasUploadKey = project.hasProperty("CINECRAFT_UPLOAD_STORE_FILE")
+
+android {
+    ndkVersion rootProject.ext.ndkVersion
+    buildToolsVersion rootProject.ext.buildToolsVersion
+    namespace "com.cinecraftpro"
+    compileSdk rootProject.ext.compileSdkVersion
+
+    defaultConfig {
+        applicationId "com.cinecraftpro"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode 1
+        versionName "0.1.0"
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+    signingConfigs {
+        if (hasUploadKey) {
+            release {
+                storeFile file(CINECRAFT_UPLOAD_STORE_FILE)
+                storePassword CINECRAFT_UPLOAD_STORE_PASSWORD
+                keyAlias CINECRAFT_UPLOAD_KEY_ALIAS
+                keyPassword CINECRAFT_UPLOAD_KEY_PASSWORD
+            }
+        }
+    }
+    buildTypes {
+        debug { }
+        release {
+            // No fallback to the debug key: an unsigned release must never be mistaken for a shippable one.
+            if (hasUploadKey) signingConfig signingConfigs.release
+            minifyEnabled enableProguardInReleaseBuilds
+            shrinkResources enableProguardInReleaseBuilds
+            proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
+        }
+    }
+}
+
+dependencies {
+    implementation("com.facebook.react:react-android")
+    implementation("androidx.core:core-ktx:1.15.0")
+    if (hermesEnabled.toBoolean()) {
+        implementation("com.facebook.react:hermes-android")
+    } else {
+        implementation jscFlavor
+    }
+}

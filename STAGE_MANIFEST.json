@@ -1,0 +1,1191 @@
+{
+  "project": "CineCraft Pro",
+  "stage": 103,
+  "cumulative": true,
+  "includes_stages": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    46,
+    47,
+    48,
+    49,
+    50,
+    51,
+    52,
+    53,
+    54,
+    55,
+    56,
+    57,
+    58,
+    59,
+    60,
+    61,
+    62,
+    63,
+    64,
+    65,
+    66,
+    67,
+    68,
+    69,
+    70,
+    71,
+    72,
+    73,
+    74,
+    75,
+    76,
+    77,
+    78,
+    79,
+    80,
+    81,
+    82,
+    83,
+    84,
+    85,
+    86,
+    87,
+    88,
+    89,
+    90,
+    91,
+    92,
+    93,
+    94,
+    95,
+    96,
+    97,
+    98,
+    99,
+    100,
+    101,
+    102,
+    103
+  ],
+  "latest_features": [
+    "Stages 67\u201368: timed mask ranges and selectable keyframe interpolation/transform sanitation",
+    "Stages 69\u201372: exposure planning and capability-derived camera recording profiles",
+    "Stages 73\u201374: RGB curves, lift/gamma/gain and luma utilities",
+    "Stages 75\u201378: transition models, timed text overlays and SRT subtitle utilities",
+    "Stages 79\u201380: audio dynamics validation and ducking envelopes",
+    "Stages 81\u201382: proxy planning and media metadata validation",
+    "Stages 83\u201384: structured export diagnostics and shareable text reports",
+    "Stages 85\u201386: checksummed project revisions, recovery selection and delivery presets",
+    "Stages 87\u201388: focus pull interpolation and anamorphic desqueeze planning",
+    "Stages 89\u201390: RGB histogram, luma waveform and BT.709 YCbCr utilities",
+    "Stages 91\u201392: validated forward time-remap curves and average speed analysis",
+    "Stages 93\u201394: equal-power audio fades and peak limiting",
+    "Stages 95\u201396: media relink candidate ranking and metadata validation",
+    "Stages 97\u201398: accessible caption style validation and WCAG contrast checks",
+    "Stages 99\u2013100: portable project package manifest validation and package-size preflight",
+    "Production integration patch: per-project subtitle cue editor with SRT file output, native runtime diagnostics, mask autosave dependency fix, Android theme/Gradle setup, and release preflight script."
+  ],
+  "platform_status": {
+    "android": "Camera2 preview/recording, manual exposure/focus/WB, telemetry/frame analysis, H.264/HEVC and AAC, audio routing/peak meter, focus metadata/pulls, lens inventory and ratio/crop zoom, EIS/OIS controls and rotation-vector horizon level; HDR recording unsupported; build/device validation pending; editor decoder can request video-only/audio-only tracks; masked CPU grade, streaming PCM mix and reusable frame pipeline added, device validation pending",
+    "ios": "Shared AVFoundation preview/recording, manual exposure/focus/WB, frame analysis, H.264/HEVC, experimental HLG request with rollback, AAC/audio input selection and metadata inspection, focus capability/pulls, lens inventory and ramped zoom, standard connection stabilization and CoreMotion horizon level; OIS independently controllable=false; live audio meter not implemented; build/device validation pending; editor AVAssetReader can request video-only/audio-only tracks; masked CPU grade, streaming PCM mix and reusable frame pipeline added, device validation pending",
+    "build_status": "android: configured, not built | ios: project assembled, not built | typescript: verified"
+  },
+  "validation": "Stage 103 (suites 36, tests 113). Stage 101: strict tsc clean; Jest 34/34 suites, 99/99 tests; bridge audit 0 mismatches; validate-release 38/38 static checks; Kotlin sources parse with kotlinc 2.0.21 with zero syntax errors (type-check against Android SDK not possible offline). NOT RUN: Gradle build, Xcode build, pod install, any device test. Static config checks are not build evidence.",
+  "latestStage": 103,
+  "stages": [
+    {
+      "stage": 11,
+      "title": "iOS frame-analysis parity",
+      "status": "source implemented; build/device validation pending",
+      "features": [
+        "iOS Y-plane luma histogram and waveform",
+        "iOS zebra, focus-edge and false-colour masks",
+        "Shared CineCameraFrameAnalysis event contract",
+        "Native adjustable zebra and focus thresholds"
+      ]
+    },
+    {
+      "stage": 12,
+      "title": "Cross-platform monitoring bridge and RGB parity",
+      "status": "source implemented; build/device validation pending",
+      "features": [
+        "iOS frame-analysis event subscription through NativeEventEmitter",
+        "iOS sampled red, green and blue histograms",
+        "shared histogram payload contract"
+      ]
+    },
+    {
+      "stage": 13,
+      "title": "Recording configuration and capability-aware capture",
+      "status": "source implemented; build/device validation pending",
+      "features": [
+        "Selectable recording resolution, FPS and bitrate",
+        "Android camera AE FPS range selection",
+        "iOS active format and frame duration selection",
+        "Optional audio option"
+      ]
+    },
+    {
+      "stage": 14,
+      "title": "Recording lifecycle and native recovery",
+      "status": "source implemented; build/device validation pending",
+      "features": [
+        "Bounded Android recording startup and late callback invalidation",
+        "Android recorder cleanup and preview restoration attempts",
+        "iOS delegate-based recording start acknowledgement",
+        "iOS stop callback ordering and failed-output cleanup"
+      ]
+    },
+    {
+      "stage": 15,
+      "title": "Shared native camera session architecture",
+      "status": "source refactor implemented; build/device validation pending",
+      "features": [
+        "Shared iOS AVFoundation session for preview, analysis and recording",
+        "Serialized iOS session configuration",
+        "Android preview and analysis retained during recording capture session"
+      ]
+    },
+    {
+      "stage": 16,
+      "title": "Codec intelligence and HDR capability discovery",
+      "status": "source implemented; build/device validation pending",
+      "features": [
+        "H.264 and HEVC encoder discovery",
+        "Explicit H.264/HEVC recording selection",
+        "Android encoder profile-level inventory",
+        "Android/iOS HDR and 10-bit capability reporting"
+      ]
+    },
+    {
+      "stage": 17,
+      "title": "Dynamic-range and color-space intelligence",
+      "status": "source implemented; build/device validation pending",
+      "features": [
+        "Android API 33+ Camera2 dynamic-range profile enumeration",
+        "iOS per-format Core Media pixel-format FourCC reporting",
+        "iOS per-format HLG BT.2020, P3-D65 and sRGB color-space discovery",
+        "Shared TypeScript camera and device color-profile capability contract",
+        "Camera UI display of active-camera dynamic-range and color-space inventory"
+      ]
+    },
+    {
+      "stage": 18,
+      "title": "Saved recording metadata inspector",
+      "status": "source implemented; build/device validation pending",
+      "features": [
+        "Android MediaExtractor inspection of saved recording track metadata",
+        "iOS AVURLAsset/CoreMedia inspection of saved recording track metadata",
+        "Cross-platform reporting of codec, dimensions, audio/video tracks and color tags",
+        "UI action to inspect the latest saved recording",
+        "Conservative HDR-tag indication based on actual saved-file transfer metadata"
+      ]
+    },
+    {
+      "stage": 19,
+      "title": "Experimental HLG HDR capture request",
+      "status": "source implemented; platform build/device validation pending",
+      "features": [
+        "Explicit experimental HLG HDR recording request in the camera UI",
+        "iOS selects an HLG BT.2020-capable HDR capture format and HEVC codec when requested",
+        "iOS enables HDR on the AVCaptureMovieFileOutput video connection only when AVFoundation reports support",
+        "iOS restores the prior active camera format and color space after recording completes",
+        "Android rejects HDR requests explicitly until Camera2 dynamic-range session configuration is implemented",
+        "SDR recording remains the default and unsupported HDR combinations fail rather than silently saving SDR"
+      ]
+    },
+    {
+      "stage": 20,
+      "title": "HDR state rollback and saved-output validation",
+      "status": "source implemented; platform build/device validation pending",
+      "features": [
+        "Snapshot and restore iOS active camera format, color space and frame-duration limits around experimental HLG capture",
+        "Best-effort rollback on post-snapshot recording startup failures and recording completion",
+        "Saved video-track output check for HLG/PQ transfer-function tags",
+        "Conservative status distinction between HDR-like tags found, requested-but-unverified HDR, SDR-consistent output and incomplete video track",
+        "BT.2020 primaries alone do not qualify as HDR evidence"
+      ]
+    },
+    {
+      "stage": 21,
+      "title": "Advanced audio recording controls",
+      "status": "source implemented; platform build/device validation pending",
+      "features": [
+        "Microphone enable/disable for audio video or silent video capture",
+        "Selectable AAC bitrate presets, 44.1/48 kHz sample rate and mono/stereo channel layout",
+        "Android MediaRecorder applies supported AAC settings; explicit channel selection on API 29+",
+        "iOS AVFoundation configures AAC settings on the movie audio connection when available",
+        "Saved audio track inspection includes sample rate and channel count when exposed"
+      ]
+    },
+    {
+      "stage": 22,
+      "title": "Professional audio input routing",
+      "status": "source implemented; platform build/device validation pending",
+      "features": [
+        "Android and iOS native audio-input discovery",
+        "UI selection between System Default and discovered microphone inputs",
+        "Android API 28+ MediaRecorder preferred-device routing",
+        "iOS selected AVFoundation audio capture device attached to the shared recording session",
+        "Clear errors for selected inputs that disappear or cannot be attached",
+        "Stage 21 AAC encoding controls preserved"
+      ]
+    },
+    {
+      "stage": 23,
+      "title": "Live audio peak monitoring",
+      "status": "Android source implemented; iOS meter unavailable; platform build/device validation pending",
+      "features": [
+        "Android MediaRecorder peak amplitude sampled at approximately 10 Hz during recording",
+        "Estimated dBFS readout and near-full-scale clipping-risk warning",
+        "Live meter UI with native event subscription",
+        "Meter polling cleanup on recording stop and preview detach",
+        "Explicit iOS unavailable state rather than simulated levels"
+      ]
+    },
+    {
+      "stage": 24,
+      "title": "Audio envelope and recording diagnostics",
+      "status": "Android peak-history UI and cross-platform saved-track diagnostics source implemented; platform build/device validation pending",
+      "features": [
+        "Bounded 48-sample Android peak-envelope history",
+        "Session maximum peak and near-clipping meter sample count",
+        "Per-recording reset of audio statistics",
+        "Saved-file encoded channel-count and sample-rate diagnostics",
+        "Honest input-gain and independent-channel-meter limitation disclosure"
+      ]
+    },
+    {
+      "stage": 25,
+      "title": "Focus calibration and focus-pull controls",
+      "status": "Source implemented; platform build/device validation pending",
+      "features": [
+        "Android Camera2 focus distance/calibration/focal-length discovery",
+        "iOS locked lens-position capability and field-of-view discovery",
+        "Normalized focus-pull preset marks",
+        "Interpolated focus transitions with selectable durations",
+        "Abort ramp after native control failure"
+      ]
+    },
+    {
+      "stage": 26,
+      "title": "Lens inventory and zoom system",
+      "status": "Source implemented; platform build/device validation pending",
+      "features": [
+        "Android Camera2 lens/zoom characteristics and physical-camera inventory",
+        "Android zoom ratio with sensor crop fallback",
+        "iOS AVCapture lens-device and zoom-factor inventory",
+        "iOS AVFoundation ramped zoom transitions",
+        "Cross-platform zoom preset controls with per-lens maximum bounds"
+      ]
+    },
+    {
+      "stage": 27,
+      "title": "Stabilization and horizon-level monitoring",
+      "status": "Source implemented; platform build/device validation pending",
+      "features": [
+        "Android Camera2 EIS/OIS capability reporting and active request controls",
+        "iOS AVFoundation standard video stabilization on supported connections",
+        "Live roll/pitch sensor telemetry on Android and iOS",
+        "Horizon level indicator with 1-degree roll tolerance",
+        "Sensor listener cleanup on screen/view teardown"
+      ]
+    },
+    {
+      "stage": 28,
+      "title": "Audio timeline synchronization planner",
+      "status": "pure scheduling model implemented; player integration pending",
+      "features": [
+        "per-track timeline activation",
+        "source seek calculation",
+        "fade/mute/volume envelope commands"
+      ]
+    },
+    {
+      "stage": 29,
+      "title": "Non-destructive mask geometry",
+      "status": "model, coverage math and basic editor controls implemented; rendered compositing pending",
+      "features": [
+        "rectangle and ellipse UI masks",
+        "polygon and brush model support",
+        "add/subtract/intersect stack operations",
+        "invert, feather, expansion, opacity and rotation"
+      ]
+    },
+    {
+      "stage": 30,
+      "title": "Mask animation and tracking-data seam",
+      "status": "keyframe model and basic editor controls implemented; automatic tracking pending",
+      "features": [
+        "position/scale/rotation/opacity keyframes",
+        "interpolation and shortest-path rotation",
+        "tracking sample ingestion seam",
+        "schema v4 mask persistence"
+      ]
+    },
+    {
+      "stage": 31,
+      "title": "Interactive mask drawing",
+      "status": "touch drawing overlay integrated; device gestures pending validation",
+      "features": [
+        "ellipse/rectangle drag bounds",
+        "freehand polygon path",
+        "brush stroke authoring",
+        "normalized video-frame coordinates"
+      ]
+    },
+    {
+      "stage": 32,
+      "title": "Tracking sample pipeline",
+      "status": "tracking sample validation and manual keyframe capture implemented; automatic CV tracking pending",
+      "features": [
+        "confidence/source validation",
+        "manual/imported/detector source contract",
+        "manual playhead sample action",
+        "tracking coverage stats"
+      ]
+    },
+    {
+      "stage": 33,
+      "title": "Mask preview pipeline",
+      "status": "CPU alpha raster preview and vector overlay implemented; video pixel compositing pending",
+      "features": [
+        "bounded alpha raster",
+        "mask stack coverage",
+        "low-end memory cap",
+        "preview coverage lookup"
+      ]
+    },
+    {
+      "stage": 34,
+      "title": "Tracking path refinement",
+      "status": "sample resampling and confidence-weighted smoothing implemented; automatic detection pending",
+      "features": [
+        "temporal resampling",
+        "shortest-angle interpolation",
+        "confidence-weighted jitter smoothing",
+        "editor smoothing action"
+      ]
+    },
+    {
+      "stage": 35,
+      "title": "Advanced mask edge profiles",
+      "status": "linear, smooth and gaussian feather profiles implemented with legacy fallback",
+      "features": [
+        "three feather profiles",
+        "backward-compatible optional property",
+        "editor feather profile controls"
+      ]
+    },
+    {
+      "stage": 36,
+      "title": "RGBA mask compositing primitive",
+      "status": "raw pixel-buffer compositing implemented; native decoded video integration pending",
+      "features": [
+        "base/effect RGBA blending",
+        "mask alpha application",
+        "effect opacity",
+        "row-batched processing",
+        "mask layer convenience compositor"
+      ]
+    },
+    {
+      "stage": 37,
+      "title": "Native CPU mask compositor bridge",
+      "status": "Android Kotlin and iOS Swift bridge sources implemented; native build validation pending",
+      "features": [
+        "base/effect RGBA pixel blend",
+        "8-bit mask alpha",
+        "buffer validation and allocation caps",
+        "typed React Native bridge"
+      ]
+    },
+    {
+      "stage": 38,
+      "title": "GPU backend preparation",
+      "status": "OpenGL ES and Metal shader sources plus backend policy implemented; GPU runtime not wired",
+      "features": [
+        "Android GLES fragment shader",
+        "iOS Metal compute kernel",
+        "conservative backend selection"
+      ]
+    },
+    {
+      "stage": 39,
+      "title": "Sequential masked-frame render coordinator",
+      "status": "frame coordinator implemented; platform encoder/muxer integration pending",
+      "features": [
+        "sequential frame compositing",
+        "progress callback",
+        "cancellation",
+        "sink finish and abort lifecycle"
+      ]
+    },
+    {
+      "stage": 40,
+      "title": "Native video export bridge contract",
+      "status": "typed contract implemented; platform encoder adapters pending",
+      "features": [
+        "Native capability discovery contract",
+        "Timestamped RGBA video and PCM16 audio write contract",
+        "Export session begin/finish/cancel lifecycle"
+      ]
+    },
+    {
+      "stage": 41,
+      "title": "Audio track PCM mixdown",
+      "status": "pure TypeScript mixer implemented and tested; source decoding/AAC encoding pending",
+      "features": [
+        "Mixes decoded mono/stereo Float32 PCM tracks",
+        "Honours source trim, timeline offset, mute, volume and fades",
+        "Soft limiting and PCM16 conversion"
+      ]
+    },
+    {
+      "stage": 42,
+      "title": "Masked audio/video export coordinator",
+      "status": "orchestration implemented and tested; real native sink pending",
+      "features": [
+        "Timestamp-ordered masked RGBA frames and mixed audio packets",
+        "Progress callbacks and cooperative cancellation",
+        "Sink finish/abort lifecycle and error handling"
+      ]
+    },
+    {
+      "stage": 43,
+      "title": "Android MediaCodec and MediaMuxer",
+      "status": "native source implemented and registered; Gradle/device validation pending",
+      "features": [
+        "AVC/HEVC video encoder and AAC-LC audio encoder",
+        "RGBA to YUV420 conversion and PCM16 input",
+        "MP4 muxing, finish and cancellation"
+      ]
+    },
+    {
+      "stage": 44,
+      "title": "iOS AVAssetWriter",
+      "status": "native source and React Native bridge implemented; Xcode/device validation pending",
+      "features": [
+        "H.264/HEVC video writer input",
+        "RGBA to BGRA CVPixelBuffer append",
+        "PCM16 Core Media audio samples to AAC writer input",
+        "MP4 finish and cancellation"
+      ]
+    },
+    {
+      "stage": 45,
+      "title": "Native masked export sink integration",
+      "status": "TypeScript adapter and orchestration integration implemented; native end-to-end validation pending",
+      "features": [
+        "Base64 RGBA and PCM16 bridge adapter with bounded back-pressure retries",
+        "Native AV sink implementing the export pipeline contract",
+        "exportProjectToMp4 entry point"
+      ]
+    },
+    {
+      "stage": 46,
+      "title": "Native media decoding",
+      "status": "Android MediaExtractor/MediaCodec and iOS AVAssetReader source implemented; native build/device validation pending",
+      "features": [
+        "Open source media and inspect track metadata",
+        "Pull decoded RGBA video frames",
+        "Pull decoded PCM16 audio chunks",
+        "Close and release decoder sessions"
+      ]
+    },
+    {
+      "stage": 47,
+      "title": "Bounded-memory streaming export",
+      "status": "TypeScript streaming pipeline implemented; native end-to-end validation pending",
+      "features": [
+        "Sequential clip decoding and source IN/OUT trimming",
+        "Timeline timestamp mapping and output frame resizing",
+        "Streaming video/audio packets directly to native MP4 sink",
+        "Cancellation and bounded frame/chunk working set"
+      ]
+    },
+    {
+      "stage": 48,
+      "title": "Editor export controls",
+      "status": "React Native export UI integrated; app build/device validation pending",
+      "features": [
+        "Select export profile, frame rate and bitrate",
+        "Start and cancel MP4 export",
+        "Show progress and output file path/size",
+        "Save to app-private CineCraftExports directory"
+      ]
+    },
+    {
+      "stage": 49,
+      "title": "Masked colour effects",
+      "status": "CPU colour-grade rendering is connected to the export frame path; device performance validation pending",
+      "features": [
+        "Cinematic, warm, cool and monochrome presets",
+        "Exposure, contrast, saturation, temperature, tint and fade",
+        "Blend only through combined animated mask coverage",
+        "Export UI preset selector"
+      ]
+    },
+    {
+      "stage": 50,
+      "title": "Streaming audio mix",
+      "status": "Offline PCM mixing integrated into export; device codec/synchronization validation pending",
+      "features": [
+        "Mix embedded clip audio with up to four imported music tracks",
+        "Honor source trims and timeline placement",
+        "Honor volume, mute, fade-in and fade-out",
+        "20 ms PCM windows, sample interpolation and soft limiter",
+        "Audio-only native decoder sessions"
+      ]
+    },
+    {
+      "stage": 51,
+      "title": "Reusable frame workspace",
+      "status": "Low-allocation reusable buffers implemented; true JSI zero-copy transport remains pending",
+      "features": [
+        "Reuse output RGBA frame buffer across export frames",
+        "Reuse mask alpha raster",
+        "In-place aspect-fill resize and masked colour grade",
+        "Mask raster capped to 1024 pixels on longest side",
+        "Avoid separate effect/composite full-frame allocations"
+      ]
+    },
+    {
+      "stage": 52,
+      "title": "Opaque native frame handoff",
+      "status": "Native handle bridge implemented in source; native platform builds/device validation pending",
+      "features": [
+        "Session-scoped bounded native RGBA frame registry",
+        "Decoder exposes opaque frame handles and encoder consumes them",
+        "Eligible no-mask/no-resize export avoids JS base64 frame payloads",
+        "Handles are single-use and released with decoder session",
+        "Fallback to existing base64 path for masked or resized frames",
+        "Not full JSI/shared-texture zero-copy"
+      ]
+    },
+    {
+      "stage": 53,
+      "title": "Masked GPU shader kernels",
+      "status": "GLES/Metal masked colour-grade kernels authored; native dispatch not connected",
+      "features": [
+        "GLES fragment shader masked colour grade",
+        "Metal compute shader masked colour grade",
+        "Exposure, contrast, saturation, temperature, tint, fade, opacity and inversion parameters",
+        "Shared JS preset parameter contract",
+        "CPU renderer remains active until native GPU dispatch is integrated"
+      ]
+    },
+    {
+      "stage": 54,
+      "title": "Adaptive export scheduling",
+      "status": "Adaptive windows and timeline music gap rendering implemented; device performance validation pending",
+      "features": [
+        "20 ms standard and 10 ms UHD/4K scheduling windows",
+        "Audio tracks extend total export duration",
+        "Imported music rendered in leading, inter-clip and trailing gaps",
+        "Cancellation aborts muxer and closes native sessions"
+      ]
+    },
+    {
+      "stage": 55,
+      "title": "Native GPU masked-grade renderers",
+      "status": "Android EGL/GLES2 and iOS Metal renderer modules implemented in source; device builds and shader execution pending",
+      "features": [
+        "Android offscreen EGL/OpenGL ES 2.0 masked grade renderer",
+        "iOS Metal compute masked grade renderer",
+        "Exposure, contrast, saturation, temperature, tint and fade through alpha mask",
+        "Runtime capability probe and backend reporting",
+        "Corrected normalized RGB units for CPU grade temperature/tint/fade to match shader grade math"
+      ]
+    },
+    {
+      "stage": 56,
+      "title": "GPU grading in streaming export",
+      "status": "Integrated with CPU fallback; physical-device performance validation pending",
+      "features": [
+        "Typed native GPU renderer bridge with input/output validation",
+        "Streaming export probes GPU once and renders masked frames on native GPU when available",
+        "Falls back to CPU renderer if GPU setup or frame render fails",
+        "GPU readback and base64 bridge transfer remain; not zero-copy"
+      ]
+    },
+    {
+      "stage": 57,
+      "title": "Rec.709 SDR export metadata",
+      "status": "BT.709 SDR metadata configured in native encoder source; output file inspection pending",
+      "features": [
+        "Android BT.709 colour standard, SDR transfer and limited range tags",
+        "iOS BT.709 primaries, transfer and YCbCr matrix tags",
+        "Editor labels export as Rec.709 SDR 8-bit",
+        "HDR/10-bit and wide-gamut export not included"
+      ]
+    },
+    {
+      "stage": 58,
+      "title": "Persistent native GPU resources",
+      "status": "Implemented in native source; device validation pending",
+      "features": [
+        "Android retains EGL display, GLES2 context and linked program between frames",
+        "Android recreates pbuffer only when output size changes",
+        "iOS lazily caches Metal compute pipeline and command queue",
+        "Native module invalidation releases Android EGL resources"
+      ]
+    },
+    {
+      "stage": 59,
+      "title": "Adjustable masked effect intensity",
+      "status": "Integrated into editor, streaming export and native GPU/CPU render paths",
+      "features": [
+        "Mask effect strength from 0 to 100 percent in renderer contract",
+        "Editor offers 25, 50, 75 and 100 percent controls",
+        "CPU fallback and native GPU multiply mask coverage by same strength",
+        "Default strength remains 100 percent for compatibility"
+      ]
+    },
+    {
+      "stage": 60,
+      "title": "Quality-aware export preflight",
+      "status": "Integrated into editor and streaming export",
+      "features": [
+        "Draft, Balanced, High and Maximum bitrate recommendations by resolution/FPS/codec",
+        "Estimated file size per minute",
+        "Preflight validation for even dimensions, dimensions/FPS bounds, bitrate, codec and audio format",
+        "Existing manual bitrate choices retained"
+      ]
+    },
+    {
+      "stage": 67,
+      "title": "Temporal mask ranges",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Mask layers support enabled time ranges with half-open boundaries and validation."
+      ]
+    },
+    {
+      "stage": 68,
+      "title": "Mask keyframe interpolation modes",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Hold, linear, smooth, ease-in and ease-out interpolation plus bounded transform sanitation."
+      ]
+    },
+    {
+      "stage": 69,
+      "title": "Exposure planning utilities",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Shutter angle/time conversion, exposure-value calculation and device-limit clamping."
+      ]
+    },
+    {
+      "stage": 70,
+      "title": "Camera exposure compensation planning",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Exposure compensation values snap to reported hardware step sizes."
+      ]
+    },
+    {
+      "stage": 71,
+      "title": "Capability-derived recording profiles",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Profiles are generated only from supplied device resolution/FPS/codec/HDR capability data."
+      ]
+    },
+    {
+      "stage": 72,
+      "title": "Recording profile selection and validation",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Best-fit profile selection and dimension/frame-rate/HDR consistency checks."
+      ]
+    },
+    {
+      "stage": 73,
+      "title": "RGB curve processing foundation",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Validated normalized master and per-channel curve sampling."
+      ]
+    },
+    {
+      "stage": 74,
+      "title": "Lift/gamma/gain colour controls",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Normalized lift/gamma/gain transform and Rec.709 luma utility."
+      ]
+    },
+    {
+      "stage": 75,
+      "title": "Timeline transition model",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Transition references, duration validation and progress calculation."
+      ]
+    },
+    {
+      "stage": 76,
+      "title": "Transition blend planning",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Cut, dissolve, dip and wipe progress/alpha parameters for a future compositor."
+      ]
+    },
+    {
+      "stage": 77,
+      "title": "Text overlay timing and safe positioning",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Timed title/lower-third model with normalized position, opacity and font-size validation."
+      ]
+    },
+    {
+      "stage": 78,
+      "title": "Subtitle cue and SRT utilities",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Non-overlapping subtitle cue validation and SRT serialization."
+      ]
+    },
+    {
+      "stage": 79,
+      "title": "Audio dynamics validation",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Compressor threshold, ratio, attack, release and makeup-gain validation."
+      ]
+    },
+    {
+      "stage": 80,
+      "title": "Audio ducking envelope",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Compressor gain-reduction and time-based ducking envelope with release tail."
+      ]
+    },
+    {
+      "stage": 81,
+      "title": "Proxy generation planning",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Even-dimension proxy resolution/bitrate planning without claiming transcoding is wired."
+      ]
+    },
+    {
+      "stage": 82,
+      "title": "Media probe validation",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Source media metadata validation and deterministic compatibility keys."
+      ]
+    },
+    {
+      "stage": 83,
+      "title": "Export diagnostic preflight",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Structured warnings/errors for memory, HDR, CPU mask fallback and audio resampling."
+      ]
+    },
+    {
+      "stage": 84,
+      "title": "Export diagnostic reports",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Human-readable diagnostic report serialization for support and troubleshooting."
+      ]
+    },
+    {
+      "stage": 85,
+      "title": "Project revision integrity",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Stable serialization and checksum validation for versioned project snapshots."
+      ]
+    },
+    {
+      "stage": 86,
+      "title": "Project recovery and delivery estimates",
+      "status": "TypeScript foundation implemented; integration/device validation pending",
+      "features": [
+        "Newest-valid revision selection, autosave cadence helper and delivery-size estimates/presets."
+      ]
+    },
+    {
+      "stage": 87,
+      "title": "Focus pull interpolation",
+      "status": "TypeScript foundation implemented; UI/native integration and device validation pending",
+      "features": [
+        "Validates lens-range focus pull keyframes and interpolates distance over time."
+      ]
+    },
+    {
+      "stage": 88,
+      "title": "Anamorphic desqueeze planning",
+      "status": "TypeScript foundation implemented; UI/native integration and device validation pending",
+      "features": [
+        "Computes desqueezed display dimensions from a validated squeeze factor."
+      ]
+    },
+    {
+      "stage": 89,
+      "title": "RGB histogram scope",
+      "status": "TypeScript foundation implemented; UI/native integration and device validation pending",
+      "features": [
+        "Builds bounded RGB histogram bins from supplied normalized sample data."
+      ]
+    },
+    {
+      "stage": 90,
+      "title": "Luma waveform and YCbCr utilities",
+      "status": "TypeScript foundation implemented; UI/native integration and device validation pending",
+      "features": [
+        "Computes a bounded luma waveform and BT.709 YCbCr sample conversion."
+      ]
+    },
+    {
+      "stage": 91,
+      "title": "Forward time-remap curves",
+      "status": "TypeScript foundation implemented; UI/native integration and device validation pending",
+      "features": [
+        "Validates source/timeline mapping points and interpolates source time."
+      ]
+    },
+    {
+      "stage": 92,
+      "title": "Retiming speed analysis",
+      "status": "TypeScript foundation implemented; UI/native integration and device validation pending",
+      "features": [
+        "Calculates average playback speed from remap endpoints; reverse playback is explicitly unsupported in this helper."
+      ]
+    },
+    {
+      "stage": 93,
+      "title": "Audio fade curves",
+      "status": "TypeScript foundation implemented; UI/native integration and device validation pending",
+      "features": [
+        "Supports linear and equal-power fade gain envelopes."
+      ]
+    },
+    {
+      "stage": 94,
+      "title": "Audio peak limiting",
+      "status": "TypeScript foundation implemented; UI/native integration and device validation pending",
+      "features": [
+        "Provides a bounded sample peak limiter and peak measurement utility."
+      ]
+    },
+    {
+      "stage": 95,
+      "title": "Media relink matching",
+      "status": "TypeScript foundation implemented; UI/native integration and device validation pending",
+      "features": [
+        "Ranks replacement media candidates using filename, file size and duration metadata."
+      ]
+    },
+    {
+      "stage": 96,
+      "title": "Media relink validation",
+      "status": "TypeScript foundation implemented; UI/native integration and device validation pending",
+      "features": [
+        "Warns about replacement URI, size and duration mismatches before relinking."
+      ]
+    },
+    {
+      "stage": 97,
+      "title": "Accessible caption styling",
+      "status": "TypeScript foundation implemented; UI/native integration and device validation pending",
+      "features": [
+        "Validates caption typography, colour and safe-area settings."
+      ]
+    },
+    {
+      "stage": 98,
+      "title": "Caption contrast checking",
+      "status": "TypeScript foundation implemented; UI/native integration and device validation pending",
+      "features": [
+        "Computes WCAG contrast ratio and 4.5:1 normal-text pass/fail."
+      ]
+    },
+    {
+      "stage": 99,
+      "title": "Portable project package manifest",
+      "status": "TypeScript foundation implemented; UI/native integration and device validation pending",
+      "features": [
+        "Defines versioned relative-asset package metadata and rejects path traversal."
+      ]
+    },
+    {
+      "stage": 100,
+      "title": "Project package size and integrity preflight",
+      "status": "TypeScript foundation implemented; UI/native integration and device validation pending",
+      "features": [
+        "Validates asset identifiers, sizes and checksums and estimates total package bytes."
+      ]
+    },
+    {
+      "stage": 101,
+      "title": "Milestone 1: repository audit, build-system scaffolding, bridge contract gate",
+      "status": "Static verification only. Strict tsc, 34 Jest suites (99 tests) and the bridge/release gates pass. NO Android or iOS build has been run (toolchains unreachable in the authoring sandbox).",
+      "features": [
+        "Restored strict-TypeScript cleanliness (21 errors -> 0) and a working Jest configuration (4 suites failed to load -> 34/34 pass).",
+        "Fixed audio-mixer soft limiter that attenuated every sample (0.5 -> 0.333); replaced with transparent soft-knee limiter + tests.",
+        "Added scripts/audit-bridges.js: TS interface vs Kotlin @ReactMethod vs iOS RCT_EXTERN_METHOD name+arity gate (5 modules, 0 mismatches).",
+        "Android: added missing getAudioMeterSupport (meter UI was unreachable), Gradle wrapper, RN 0.76-correct MainApplication (SoLoader merged mapping, getDefaultReactHost), release signing via properties with no debug fallback, R8 rules, debug-only INTERNET manifest, allowBackup=false.",
+        "iOS: created CineCraftPro.xcodeproj (from RN 0.76 community template), registered all 7 Swift, 7 ObjC bridge and 1 Metal source in the app target, bridging header, Info.plist camera/microphone strings, privacy manifest, Podfile iOS target fixed (15.0 -> min_ios_version_supported).",
+        "Extended scripts/validate-release.js to 38 static checks; added `npm run verify`."
+      ]
+    },
+    {
+      "stage": 102,
+      "title": "CI build workflows and release documentation",
+      "status": "Docs and workflows added; workflows have not been executed.",
+      "features": [
+        "GitHub Actions: verify, Android debug+release AAB, iOS simulator build.",
+        "Privacy policy draft (claims verified: no network code, no analytics deps), feature matrix, known limitations, release checklist."
+      ]
+    },
+    {
+      "stage": 103,
+      "title": "Export queue and output validation (logic)",
+      "status": "Pure TypeScript, unit-tested (36 suites / 113 tests). Not wired to UI or native; no build run.",
+      "features": [
+        "ExportQueue: sequential, bounded, cancel (queued + cooperative running), bounded retry, cleanup hook, pre-start gate (thermal/storage) with pause/kick.",
+        "validateExportOutput: rejects silently different codec/container/display-size/fps/duration/AAC rate+channels; honours rotation metadata; bitrate is warning-only."
+      ]
+    }
+  ],
+  "architecture_status": "Cumulative project source through Stage 100. Many new capabilities are reusable TypeScript foundations, not fully wired native camera controls or end-to-end editor/export features.",
+  "hdr_recording": "Experimental iOS HLG path from Stage 19 now has broader best-effort camera-state rollback and saved-file transfer-tag validation in Stage 20; Android HDR requests fail closed. Physical-device HDR output and playback remain unverified.",
+  "audio_input_routing": "Input discovery and preferred selection are implemented, but actual routing remains subject to OS/vendor audio policy and accessory support; system default remains available.",
+  "audio_meter": {
+    "android": "MediaRecorder maxAmplitude peak estimate, available during recording only",
+    "ios": "Not implemented in Stage 23"
+  },
+  "audio_diagnostics": {
+    "android": "Peak-envelope history from MediaRecorder maxAmplitude; not PCM waveform or per-channel data",
+    "ios": "No live envelope meter; saved audio track metadata diagnostics remain available",
+    "manualInputGain": "Not exposed by current recorder APIs"
+  },
+  "focus_controls": {
+    "android": "Camera2 LENS_INFO_MINIMUM_FOCUS_DISTANCE, calibration enum and focal lengths; normalized 0..1 control maps far-to-near",
+    "ios": "AVCaptureDevice locked lensPosition 0..1 and active-format field of view; no metric subject distance claimed",
+    "pull": "App-driven sequence of intermediate focus requests; not hardware motor ramp"
+  },
+  "lens_zoom": {
+    "android": "Camera2 maximum digital zoom and focal lengths; API 30+ CONTROL_ZOOM_RATIO when range available, otherwise centered SCALER_CROP_REGION; physical IDs reported but not opened independently",
+    "ios": "AVCapture wide/ultra-wide/telephoto and supported dual/dual-wide/triple virtual camera discovery; active-format videoMaxZoomFactor; ramp(toVideoZoomFactor:withRate:) for timed zoom",
+    "optical_zoom_claim": "None. Reported zoom factors may represent digital crop and are not evidence of optical zoom",
+    "recording": "Zoom controls disabled during recording in the cross-platform UI; Android native zoom explicitly rejects recording-time changes"
+  },
+  "stabilization": {
+    "android": "Camera2 CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES and LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION; request keys applied to active repeating request and retained on recording request recreation",
+    "ios": "AVCaptureConnection isVideoStabilizationSupported and preferredVideoStabilizationMode standard/off; independent OIS control not exposed",
+    "horizon": "Android TYPE_ROTATION_VECTOR; iOS CoreMotion device attitude; roll/pitch sensor coordinates, 1-degree level threshold; not image-based horizon detection",
+    "recording": "Android updates active TEMPLATE_RECORD repeating request; iOS updates supported active video output connections"
+  },
+  "delivery": {
+    "name": "CineCraft Pro Complete Edition Integration Pack",
+    "base": "Stage 27 cumulative archive",
+    "status": "integrated source foundation; native editor/render/export and physical-device validation remain pending",
+    "added_modules": [
+      "Approximate video-range IRE exposure interpretation",
+      "3D .cube LUT parser and trilinear RGB application engine",
+      "Non-destructive timeline clip model with trim, split and normalization",
+      "Export profiles, compatibility validation and file-size estimation",
+      "Recording request quality validation",
+      "Media asset metadata catalog helpers",
+      "Production slate and shot-list workspace"
+    ],
+    "not_yet_complete": [
+      "Native media-library import and persistent media catalog",
+      "Actual timeline playback, multitrack compositing and audio editing",
+      "Live preview LUT renderer and GPU color processing",
+      "Native final export/render pipeline",
+      "Persistent project storage",
+      "Android HDR recording pipeline and verified cross-platform HDR workflow",
+      "Physical-device testing and native Gradle/Xcode build verification"
+    ],
+    "validation": {
+      "pure_typescript_modules": "strict compile and focused runtime checks passed",
+      "react_native_typecheck": "not completed; npm dependencies unavailable in build workspace",
+      "android_gradle_build": "not run",
+      "ios_xcode_build": "not run",
+      "physical_device_tests": "not run"
+    }
+  },
+  "editor_workspace": {
+    "status": "interactive in-memory timeline decision-list editor",
+    "features": [
+      "Add latest recording with known duration",
+      "Trim source IN/OUT",
+      "Split selected clip at midpoint",
+      "Mute/unmute clip",
+      "Reorder clips",
+      "Delete clips",
+      "Sequence duration and export-size estimate"
+    ],
+    "limitations": [
+      "No arbitrary gallery import",
+      "No playback or decoding",
+      "No audio mixing",
+      "No transitions/effects rendering",
+      "No native export encoding",
+      "No persistence across restarts"
+    ],
+    "validation": {
+      "pure_typescript_strict_compile": "passed",
+      "editor_reducer_runtime_checks": "passed: append, split, reorder, mute, delete, duration",
+      "react_native_full_typecheck": "not run",
+      "android_gradle_build": "not run",
+      "ios_xcode_build": "not run",
+      "physical_device_tests": "not run"
+    }
+  },
+  "media_import_persistence": {
+    "status": "implemented source integration; native device validation pending",
+    "features": [
+      "video-only multi-select library picker",
+      "duration-validated media import",
+      "latest recording import",
+      "versioned local timeline persistence",
+      "project restore on startup"
+    ],
+    "dependencies": [
+      "@react-native-async-storage/async-storage",
+      "react-native-image-picker"
+    ],
+    "limitations": [
+      "media bytes are not copied into app-private storage",
+      "OS-scoped URI durability not verified",
+      "no media decode or timeline playback",
+      "single local project",
+      "no export renderer"
+    ],
+    "validation": {
+      "pure_typescript_strict_compile": "passed",
+      "runtime_project_hydration_trim_delete": "passed",
+      "react_native_dependency_install_and_ui_typecheck": "not run",
+      "android_gradle_build": "not run",
+      "ios_pods_xcode_build": "not run",
+      "physical_device_picker_uri_persistence": "not run"
+    }
+  },
+  "export_pipeline": {
+    "status": "Streaming native MP4 export source integrated; physical-device validation pending",
+    "stages": [
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60
+    ],
+    "features": [
+      "Masked colour grading through animated combined mask coverage",
+      "Interleaved video and 20 ms mixed audio packet submission",
+      "Up to four imported music tracks plus active clip source audio",
+      "Reusable output RGBA and mask-alpha buffers",
+      "One-time base64 payload encoding reused for back-pressure retries",
+      "Stage 52: native opaque frame-handle handoff for eligible no-effect/no-resize exports; JS base64 avoided",
+      "Stage 53: GLES and Metal masked grade shader kernels authored; runtime dispatch pending",
+      "Stage 54: adaptive 20ms/10ms scheduling and imported music continuity across timeline gaps",
+      "Stage 55: native EGL/OpenGL ES and Metal masked colour-grade renderers",
+      "Stage 56: streaming export uses GPU masked grading when available, with CPU fallback",
+      "Stage 57: Rec.709 SDR BT.709 colour metadata for MP4 output",
+      "Stage 58: persistent native GPU resources across frames",
+      "Stage 59: configurable mask effect strength",
+      "Stage 60: bitrate recommendation and export preflight"
+    ],
+    "limitations": [
+      "CPU colour effects only; no GPU effect graph",
+      "Maximum four unmuted imported music tracks per export",
+      "True JSI/TurboModule zero-copy frame transport not implemented",
+      "Android Gradle/Xcode and physical-device validation pending",
+      "Opaque native frame handles are native byte arrays, not JSI/shared-texture zero-copy",
+      "GPU shader sources are not yet compiled or dispatched; CPU masked grade remains active",
+      "Android/iOS native builds and physical-device export validation remain pending",
+      "GPU renderers read pixels back to CPU and use base64 bridge transfer; no direct GPU texture-to-encoder surface or JSI zero-copy path",
+      "Native Android/iOS builds and physical GPU execution are not validated",
+      "HDR/10-bit, log and wide-gamut export are not included; current export is Rec.709 SDR 8-bit",
+      "Per-frame GPU textures/framebuffers are still allocated; full resource pooling is future work",
+      "GPU readback and React Native base64 frame transfer remain; no direct GPU encoder surface/JSI zero-copy",
+      "Bitrate presets are heuristics, not a guarantee of visual quality or codec support"
+    ]
+  },
+  "stage_batches": [
+    {
+      "stages": [
+        61,
+        62,
+        63
+      ],
+      "title": "GPU resource pooling, tracking refinement, export reliability"
+    },
+    {
+      "stages": [
+        64,
+        65,
+        66
+      ],
+      "title": "GPU lifecycle, mask interpolation, export safety"
+    }
+  ],
+  "integrationPatch": "Production integration and release diagnostics patch",
+  "release_blockers": [
+    "No Android Gradle build has been run (Google Maven / Maven Central / Gradle distribution unreachable in authoring sandbox). Kotlin type-correctness against the Android SDK and RN AARs is unverified.",
+    "No Xcode build or `pod install` has been run. The hand-assembled project.pbxproj is structurally validated only; Swift/ObjC compilation and linking are unverified.",
+    "No physical-device validation of any camera, decode, render, mix or export path.",
+    "Video frames cross the JS bridge as base64 (writeRgbaFrame / readNextVideo): expected to be a throughput bottleneck for 1080p/4K export; handle-based path exists but is not proven end-to-end.",
+    "Audio tracks are not connected to editor playback (UI states this); automatic object tracking is not implemented (manual keyframes only); HDR recording on Android is rejected; iOS live audio meter unavailable.",
+    "No release signing keys, store metadata, screenshots or privacy-policy document exist yet; ITSAppUsesNonExemptEncryption export-compliance answer has not been decided."
+  ]
+}

@@ -1,0 +1,1 @@
+# Stage 63 — Export memory preflight\nConservative preflight estimates memory before workspace allocation, adapts window size, and adds cancellation checkpoints. Native/device memory remains unverified.\n

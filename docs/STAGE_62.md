@@ -1,0 +1,1 @@
+# Stage 62 — Advanced mask tracking tools\nBounded temporal resampling, confidence-aware smoothing including rotation/opacity, and long-gap diagnostics. No automatic subject tracking.\n

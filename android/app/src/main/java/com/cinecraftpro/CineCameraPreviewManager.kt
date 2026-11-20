@@ -1,0 +1,1282 @@
+package com.cinecraftpro
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Point
+import android.graphics.Rect
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.*
+import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.media.MediaRecorder
+import android.media.Image
+import android.media.ImageReader
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Environment
+import android.util.Size
+import android.view.Surface
+import android.view.TextureView
+import android.widget.FrameLayout
+import androidx.core.content.ContextCompat
+import com.facebook.react.modules.core.DeviceEventManagerModule
+import com.facebook.react.uimanager.SimpleViewManager
+import com.facebook.react.uimanager.ThemedReactContext
+import com.facebook.react.uimanager.annotations.ReactProp
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.CountDownLatch
+
+class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.PreviewContainer>() {
+  override fun getName() = "CineCameraPreview"
+  override fun createViewInstance(reactContext: ThemedReactContext): PreviewContainer =
+    PreviewContainer(reactContext)
+
+  @ReactProp(name = "cameraId")
+  fun setCameraId(view: PreviewContainer, cameraId: String?) { view.setCameraId(cameraId) }
+
+  @ReactProp(name = "zebraThreshold", defaultInt = 230)
+  fun setZebraThreshold(view: PreviewContainer, threshold: Int) { view.zebraThreshold = threshold.coerceIn(180, 250) }
+
+  @ReactProp(name = "focusThreshold", defaultInt = 36)
+  fun setFocusThreshold(view: PreviewContainer, threshold: Int) { view.focusThreshold = threshold.coerceIn(8, 100) }
+
+  class PreviewContainer(private val context: ThemedReactContext) :
+    FrameLayout(context), TextureView.SurfaceTextureListener, SensorEventListener, com.facebook.react.bridge.LifecycleEventListener {
+    private val texture = TextureView(context)
+    private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    private val rotationSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+      ?: sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+      ?: sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
+      ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+    @Volatile private var horizonUpdatesEnabled = false
+    private val rotationMatrix = FloatArray(9)
+    private val orientationAngles = FloatArray(3)
+    private val lock = Semaphore(1)
+    private val cameraThread = HandlerThread("CineCraftCamera").apply { start() }
+    private val cameraHandler = Handler(cameraThread.looper)
+    private var camera: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var cameraId: String? = null
+    private var recorder: MediaRecorder? = null
+    private var recordingFile: File? = null
+    private var recordingStartedAt = 0L
+    private val audioMeterHandler = Handler(android.os.Looper.getMainLooper())
+    private val audioMeterRunnable = object : Runnable {
+      override fun run() {
+        if (!isRecording) return
+        val activeRecorder = recorder
+        if (activeRecorder != null) {
+          val amplitude = runCatching { activeRecorder.maxAmplitude }.getOrDefault(0)
+            .coerceIn(0, 32767)
+          val normalized = amplitude / 32767.0
+          val dbfs = if (normalized <= 0.00001) -100.0 else (20.0 * kotlin.math.log10(normalized)).coerceAtLeast(-100.0)
+          val payload = com.facebook.react.bridge.Arguments.createMap().apply {
+            putInt("peakAmplitude", amplitude)
+            putDouble("dbfs", dbfs)
+            putBoolean("clipping", dbfs >= -1.0)
+            putDouble("timestampMs", System.currentTimeMillis().toDouble())
+            putString("meterType", "MediaRecorder peak amplitude")
+          }
+          context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+            .emit("CineCameraAudioMeter", payload)
+        }
+        if (isRecording) audioMeterHandler.postDelayed(this, 100L)
+      }
+    }
+    @Volatile private var isRecording = false
+    @Volatile private var recordingAttemptId = 0L
+    @Volatile private var recordingStartError: String? = null
+    private var activeBuilder: CaptureRequest.Builder? = null
+    private var analysisReader: ImageReader? = null
+    private var photoReader: ImageReader? = null
+    @Volatile private var photoDisabled = false
+    private var lastAnalysisEmitMs = 0L
+    @Volatile var zebraThreshold: Int = 230
+    @Volatile var focusThreshold: Int = 36
+    private val telemetryCallback = object : CameraCaptureSession.CaptureCallback() {
+      override fun onCaptureCompleted(
+        session: CameraCaptureSession,
+        request: CaptureRequest,
+        result: TotalCaptureResult
+      ) {
+        val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+        val exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+        val focusDistance = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+        val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+        val payload = com.facebook.react.bridge.Arguments.createMap().apply {
+          putString("cameraId", camera?.id)
+          if (iso != null) putInt("iso", iso)
+          if (exposureNs != null) putDouble("exposureMs", exposureNs / 1_000_000.0)
+          if (focusDistance != null) putDouble("focusDistanceDiopters", focusDistance.toDouble())
+          if (aeState != null) putString("aeState", when (aeState) {
+            CaptureResult.CONTROL_AE_STATE_CONVERGED -> "converged"
+            CaptureResult.CONTROL_AE_STATE_SEARCHING -> "searching"
+            CaptureResult.CONTROL_AE_STATE_LOCKED -> "locked"
+            CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED -> "flash-required"
+            CaptureResult.CONTROL_AE_STATE_INACTIVE -> "inactive"
+            else -> "unknown"
+          })
+          putDouble("timestampNs", (result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L).toDouble())
+        }
+        context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+          .emit("CineCameraTelemetry", payload)
+      }
+    }
+    private var manualIso: Int? = null
+    private var manualExposureNs: Long? = null
+    private var manualFocus: Float? = null
+    private var manualWbKelvin: Int? = null
+    private var videoStabilizationEnabled = false
+    private var opticalStabilizationEnabled = false
+    private var filterEffectMode: Int = CaptureRequest.CONTROL_EFFECT_MODE_OFF
+    private var filterColorGains: android.hardware.camera2.params.RggbChannelVector? = null
+    private var filterExposureComp: Int? = null
+    private var flashMode: String = "off"
+    private var aeLocked: Boolean = false
+    private var currentUiRotation: Int = 0
+    private var previewSize: Size = Size(1920, 1080)
+    private var activeLogProfile: String? = null
+
+    private fun buildLogTonemapCurve(profileType: String): android.hardware.camera2.params.TonemapCurve {
+      val points = 32
+      val red = FloatArray(points * 2)
+      val green = FloatArray(points * 2)
+      val blue = FloatArray(points * 2)
+      for (i in 0 until points) {
+        val t = i.toFloat() / (points - 1).toFloat()
+        val outVal = when (profileType.lowercase()) {
+          "slog3", "s-log3" -> {
+            if (t <= 0.01125f) (t * 1.5f + 0.095f).coerceIn(0f, 1f)
+            else (0.095f + 0.82f * (kotlin.math.ln(1f + 9f * t) / kotlin.math.ln(10f))).coerceIn(0f, 1f)
+          }
+          "logc", "arri" -> {
+            (0.092f + 0.85f * kotlin.math.sqrt(t)).coerceIn(0f, 1f)
+          }
+          "clog", "canon" -> {
+            (0.08f + 0.86f * (kotlin.math.ln(1f + 8f * t) / kotlin.math.ln(9f))).coerceIn(0f, 1f)
+          }
+          "dlog", "d-log" -> {
+            (0.06f + 0.88f * (kotlin.math.ln(1f + 6f * t) / kotlin.math.ln(7f))).coerceIn(0f, 1f)
+          }
+          else -> {
+            (0.07f + 0.87f * Math.pow(t.toDouble(), 0.6).toFloat()).coerceIn(0f, 1f)
+          }
+        }
+        val idx = i * 2
+        red[idx] = t; red[idx + 1] = outVal
+        green[idx] = t; green[idx + 1] = outVal
+        blue[idx] = t; blue[idx + 1] = outVal
+      }
+      return android.hardware.camera2.params.TonemapCurve(red, green, blue)
+    }
+
+    init {
+      addView(texture, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+      texture.surfaceTextureListener = this
+      activePreview = this
+      context.addLifecycleEventListener(this)
+    }
+
+    override fun onHostResume() {
+      activePreview = this
+      if (camera == null && texture.isAvailable) {
+        openCamera(texture.width, texture.height)
+      }
+      if (horizonUpdatesEnabled) {
+        startHorizonUpdates()
+      }
+    }
+
+    override fun onHostPause() {
+      closeCamera()
+    }
+
+    override fun onHostDestroy() {
+      runCatching { context.removeLifecycleEventListener(this) }
+      onDetachedFromWindow()
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+      super.onLayout(changed, left, top, right, bottom)
+      configureTransform(right - left, bottom - top)
+    }
+
+    private fun configureTransform(viewWidth: Int, viewHeight: Int) {
+      if (viewWidth <= 0 || viewHeight <= 0) return
+      val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager
+      @Suppress("DEPRECATION")
+      val rotation = windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+      val matrix = android.graphics.Matrix()
+      val viewRect = android.graphics.RectF(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat())
+      val centerX = viewRect.centerX()
+      val centerY = viewRect.centerY()
+
+      if (Surface.ROTATION_90 == rotation || Surface.ROTATION_270 == rotation) {
+        val bufferRect = android.graphics.RectF(0f, 0f, previewSize.height.toFloat(), previewSize.width.toFloat())
+        bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
+        matrix.setRectToRect(viewRect, bufferRect, android.graphics.Matrix.ScaleToFit.FILL)
+        val scale = maxOf(
+          viewHeight.toFloat() / previewSize.height.toFloat(),
+          viewWidth.toFloat() / previewSize.width.toFloat()
+        )
+        matrix.postScale(scale, scale, centerX, centerY)
+        matrix.postRotate((90f * (rotation - 2)), centerX, centerY)
+      } else if (Surface.ROTATION_180 == rotation) {
+        matrix.postRotate(180f, centerX, centerY)
+      } else {
+        // Portrait (ROTATION_0)
+        val bufferW = previewSize.height.toFloat()
+        val bufferH = previewSize.width.toFloat()
+        val scale = maxOf(viewWidth.toFloat() / bufferW, viewHeight.toFloat() / bufferH)
+        matrix.postScale((bufferW * scale) / viewWidth.toFloat(), (bufferH * scale) / viewHeight.toFloat(), centerX, centerY)
+      }
+      texture.setTransform(matrix)
+    }
+
+    fun startHorizonUpdates() {
+      val sensor = rotationSensor ?: return
+      horizonUpdatesEnabled = true
+      sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI)
+    }
+
+    fun stopHorizonUpdates() {
+      horizonUpdatesEnabled = false
+      sensorManager.unregisterListener(this)
+    }
+
+    override fun onSensorChanged(event: SensorEvent) {
+      if (!horizonUpdatesEnabled) return
+      var roll = 0.0
+      var pitch = 0.0
+
+      if (event.sensor.type == Sensor.TYPE_ROTATION_VECTOR || event.sensor.type == Sensor.TYPE_GAME_ROTATION_VECTOR) {
+        SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
+        SensorManager.getOrientation(rotationMatrix, orientationAngles)
+        roll = Math.toDegrees(orientationAngles[2].toDouble())
+        pitch = Math.toDegrees(orientationAngles[1].toDouble())
+      } else {
+        val ax = event.values[0]
+        val ay = event.values[1]
+        val az = event.values[2]
+        roll = Math.toDegrees(kotlin.math.atan2(-ax.toDouble(), ay.toDouble()))
+        pitch = Math.toDegrees(kotlin.math.atan2(-ay.toDouble(), kotlin.math.sqrt((ax * ax + az * az).toDouble())))
+      }
+      val uiRotation = when {
+        roll in -135.0..-45.0 -> 90
+        roll in 45.0..135.0 -> 270
+        kotlin.math.abs(roll) > 135.0 -> 180
+        else -> 0
+      }
+      currentUiRotation = uiRotation
+      val payload = com.facebook.react.bridge.Arguments.createMap().apply {
+        putDouble("rollDegrees", roll)
+        putDouble("pitchDegrees", pitch)
+        putInt("uiRotationDegrees", uiRotation)
+        putBoolean("level", kotlin.math.abs(roll) <= 0.8)
+        putDouble("timestampMs", System.currentTimeMillis().toDouble())
+      }
+      context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+        .emit("CineCameraHorizon", payload)
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    fun setCameraId(id: String?) {
+      if (id == cameraId || isRecording || recordingStartError == "RECORDING_STARTING") return
+      closeCamera()
+      cameraId = id
+      if (texture.isAvailable) openCamera(texture.width, texture.height)
+    }
+
+    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+      configureTransform(width, height)
+      openCamera(width, height)
+    }
+    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+      configureTransform(width, height)
+    }
+    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean { closeCamera(); return true }
+    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
+
+    private fun openCamera(width: Int, height: Int) {
+      val id = cameraId ?: runCatching { cameraManager.cameraIdList.firstOrNull() }.getOrNull() ?: return
+      if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+      try {
+        if (!lock.tryAcquire(2500, TimeUnit.MILLISECONDS)) return
+        if (camera != null) {
+          runCatching { session?.close() }; session = null
+          runCatching { camera?.close() }; camera = null
+        }
+        cameraManager.openCamera(id, object : CameraDevice.StateCallback() {
+          override fun onOpened(device: CameraDevice) {
+            camera = device
+            lock.release()
+            createPreviewSession()
+          }
+          override fun onDisconnected(device: CameraDevice) {
+            lock.release()
+            device.close()
+            camera = null
+          }
+          override fun onError(device: CameraDevice, error: Int) {
+            lock.release()
+            device.close()
+            camera = null
+            if (error == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE || error == CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE) {
+              cameraHandler.postDelayed({
+                if (camera == null && texture.isAvailable) {
+                  openCamera(texture.width, texture.height)
+                }
+              }, 500)
+            }
+          }
+        }, cameraHandler)
+      } catch (_: Exception) { if (lock.availablePermits() == 0) lock.release() }
+    }
+
+    private fun previewSurface(): Surface? {
+      val st = texture.surfaceTexture ?: return null
+      val sizes = camera?.let { cameraManager.getCameraCharacteristics(it.id)
+        .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        ?.getOutputSizes(SurfaceTexture::class.java)?.toList() }.orEmpty()
+      val targetRatio = 16.0 / 9.0
+      val sixteenByNine = sizes.filter {
+        val r = it.width.toDouble() / it.height.toDouble()
+        kotlin.math.abs(r - targetRatio) < 0.05
+      }
+      previewSize = sixteenByNine.firstOrNull { it.width == 1920 && it.height == 1080 }
+        ?: sixteenByNine.firstOrNull { it.width == 1280 && it.height == 720 }
+        ?: sixteenByNine.maxByOrNull { it.width * it.height }
+        ?: sizes.firstOrNull { it.width in 1280..1920 }
+        ?: sizes.firstOrNull() ?: Size(1920, 1080)
+      st.setDefaultBufferSize(previewSize.width, previewSize.height)
+      configureTransform(width, height)
+      return Surface(st)
+    }
+
+    private fun ensureAnalysisReader(device: CameraDevice): ImageReader? {
+      if (analysisReader != null) return analysisReader
+      val map = cameraManager.getCameraCharacteristics(device.id)
+        .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
+      val sizes = map.getOutputSizes(android.graphics.ImageFormat.YUV_420_888)?.toList().orEmpty()
+      val size = sizes.firstOrNull { it.width >= 320 && it.height >= 180 }
+        ?: sizes.minByOrNull { it.width * it.height } ?: return null
+      val reader = ImageReader.newInstance(size.width, size.height,
+        android.graphics.ImageFormat.YUV_420_888, 2)
+      reader.setOnImageAvailableListener({ source ->
+        var image: Image? = null
+        try {
+          image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
+          analyzeLumaFrame(image)
+        } catch (_: Exception) {
+        } finally {
+          image?.close()
+        }
+      }, cameraHandler)
+      analysisReader = reader
+      return reader
+    }
+
+    private fun analyzeLumaFrame(image: Image) {
+      val now = android.os.SystemClock.elapsedRealtime()
+      if (now - lastAnalysisEmitMs < 200) return
+      lastAnalysisEmitMs = now
+      if (image.planes.size < 3) return
+
+      val yPlane = image.planes[0]
+      val uPlane = image.planes[1]
+      val vPlane = image.planes[2]
+      val yBuffer = yPlane.buffer
+      val uBuffer = uPlane.buffer
+      val vBuffer = vPlane.buffer
+      val width = image.width
+      val height = image.height
+      val yRowStride = yPlane.rowStride
+      val yPixelStride = yPlane.pixelStride
+      val uRowStride = uPlane.rowStride
+      val uPixelStride = uPlane.pixelStride
+      val vRowStride = vPlane.rowStride
+      val vPixelStride = vPlane.pixelStride
+
+      val lumaBins = IntArray(64)
+      val redBins = IntArray(32)
+      val greenBins = IntArray(32)
+      val blueBins = IntArray(32)
+      // A compact 32 x 24 waveform grid: horizontal position x luma level.
+      val waveform = IntArray(32 * 24)
+      // Coarse viewfinder masks derived from the same sampled preview frame.
+      val overlayWidth = 32
+      val overlayHeight = 18
+      val zebraMask = IntArray(overlayWidth * overlayHeight)
+      val focusMask = IntArray(overlayWidth * overlayHeight)
+      // False-colour bands: 1 deep shadows, 2 shadows, 3 midtones, 4 highlights, 5 hot highlights.
+      val falseColorMask = IntArray(overlayWidth * overlayHeight)
+      var samples = 0
+      var shadows = 0
+      var highlights = 0
+      var sum = 0L
+      val stepX = maxOf(1, width / 192)
+      val stepY = maxOf(1, height / 108)
+
+      for (y in 0 until height step stepY) {
+        var previousLuma: Int? = null
+        for (x in 0 until width step stepX) {
+          val yi = y * yRowStride + x * yPixelStride
+          val ui = (y / 2) * uRowStride + (x / 2) * uPixelStride
+          val vi = (y / 2) * vRowStride + (x / 2) * vPixelStride
+          if (yi >= yBuffer.limit() || ui >= uBuffer.limit() || vi >= vBuffer.limit()) continue
+          val yy = yBuffer.get(yi).toInt() and 0xff
+          val uu = (uBuffer.get(ui).toInt() and 0xff) - 128
+          val vv = (vBuffer.get(vi).toInt() and 0xff) - 128
+
+          // BT.601 limited-range YUV -> RGB approximation for monitoring only.
+          val c = maxOf(0, yy - 16)
+          val r = ((298 * c + 409 * vv + 128) shr 8).coerceIn(0, 255)
+          val g = ((298 * c - 100 * uu - 208 * vv + 128) shr 8).coerceIn(0, 255)
+          val b = ((298 * c + 516 * uu + 128) shr 8).coerceIn(0, 255)
+
+          lumaBins[(yy * 64 / 256).coerceIn(0, 63)]++
+          redBins[r * 32 / 256]++
+          greenBins[g * 32 / 256]++
+          blueBins[b * 32 / 256]++
+          val column = (x * 32 / width).coerceIn(0, 31)
+          val level = (yy * 24 / 256).coerceIn(0, 23)
+          waveform[level * 32 + column]++
+          val overlayColumn = (x * overlayWidth / width).coerceIn(0, overlayWidth - 1)
+          val overlayRow = (y * overlayHeight / height).coerceIn(0, overlayHeight - 1)
+          val overlayIndex = overlayRow * overlayWidth + overlayColumn
+          // Zebra threshold is a preview-luma warning, not a sensor-clipping guarantee.
+          if (yy >= zebraThreshold) zebraMask[overlayIndex] = 1
+          val prior = previousLuma
+          if (prior != null && kotlin.math.abs(yy - prior) >= focusThreshold) focusMask[overlayIndex] = 1
+          falseColorMask[overlayIndex] = when {
+            yy < 32 -> 1
+            yy < 75 -> 2
+            yy < 170 -> 3
+            yy < 220 -> 4
+            else -> 5
+          }
+          previousLuma = yy
+          samples++
+          sum += yy
+          if (yy <= 16) shadows++
+          if (yy >= 235) highlights++
+        }
+      }
+      if (samples == 0) return
+
+      fun intArrayToWritable(values: IntArray): com.facebook.react.bridge.WritableArray {
+        val array = com.facebook.react.bridge.Arguments.createArray()
+        values.forEach { array.pushInt(it) }
+        return array
+      }
+
+      val payload = com.facebook.react.bridge.Arguments.createMap().apply {
+        putString("cameraId", camera?.id)
+        putArray("histogram", intArrayToWritable(lumaBins))
+        putArray("redHistogram", intArrayToWritable(redBins))
+        putArray("greenHistogram", intArrayToWritable(greenBins))
+        putArray("blueHistogram", intArrayToWritable(blueBins))
+        putArray("waveform", intArrayToWritable(waveform))
+        putArray("zebraMask", intArrayToWritable(zebraMask))
+        putArray("focusPeakingMask", intArrayToWritable(focusMask))
+        putArray("falseColorMask", intArrayToWritable(falseColorMask))
+        putInt("zebraThreshold", zebraThreshold)
+        putInt("focusThreshold", focusThreshold)
+        putInt("overlayWidth", overlayWidth)
+        putInt("overlayHeight", overlayHeight)
+        putInt("waveformWidth", 32)
+        putInt("waveformHeight", 24)
+        putDouble("meanLuma", sum.toDouble() / samples)
+        putDouble("shadowClipPercent", shadows * 100.0 / samples)
+        putDouble("highlightClipPercent", highlights * 100.0 / samples)
+        putInt("sampleCount", samples)
+        putDouble("timestampMs", now.toDouble())
+      }
+      context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+        .emit("CineCameraFrameAnalysis", payload)
+    }
+
+    /** Largest JPEG output up to ~12.5 MP (keeps still capture memory bounded on low-end devices). */
+    private fun ensurePhotoReader(device: CameraDevice): ImageReader? {
+      if (photoDisabled) return null
+      photoReader?.let { return it }
+      val map = cameraManager.getCameraCharacteristics(device.id)
+        .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
+      val sizes = map.getOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
+      val size = sizes.filter { it.width.toLong() * it.height <= 12_600_000L }
+        .maxByOrNull { it.width.toLong() * it.height } ?: sizes.minByOrNull { it.width.toLong() * it.height } ?: return null
+      return ImageReader.newInstance(size.width, size.height, android.graphics.ImageFormat.JPEG, 2).also { photoReader = it }
+    }
+
+    private fun createPreviewSession() {
+      val device = camera ?: return
+      val surface = previewSurface() ?: return
+      val reader = ensureAnalysisReader(device)
+      val photo = runCatching { ensurePhotoReader(device) }.getOrNull()
+      val outputs = mutableListOf(surface)
+      reader?.surface?.let { outputs.add(it) }
+      photo?.surface?.let { outputs.add(it) }
+      try {
+        val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+          addTarget(surface)
+          reader?.surface?.let { addTarget(it) }
+          configureManualControls(this, device.id)
+        }
+        activeBuilder = request
+        runCatching { session?.close() }
+        session = null
+        device.createCaptureSession(outputs, object : CameraCaptureSession.StateCallback() {
+          override fun onConfigured(configured: CameraCaptureSession) {
+            session = configured
+            runCatching { configured.setRepeatingRequest(request.build(), telemetryCallback, cameraHandler) }
+          }
+          override fun onConfigureFailed(failed: CameraCaptureSession) {
+            failed.close()
+            // Some devices reject preview + analysis + JPEG together. Keep the viewfinder alive and report photos as unsupported.
+            if (photo != null) {
+              photoDisabled = true
+              runCatching { photoReader?.close() }; photoReader = null
+              createPreviewSession()
+            }
+          }
+        }, cameraHandler)
+      } catch (_: Exception) {}
+    }
+
+    val photoSupported: Boolean get() = !photoDisabled && photoReader != null && session != null
+
+    /** Captures a full-resolution JPEG using the current manual controls. Blocks up to 8 s; call off the UI thread. */
+    @Synchronized fun capturePhoto(options: com.facebook.react.bridge.ReadableMap?): Map<String, Any> {
+      check(!isRecording && recordingStartError != "RECORDING_STARTING") { "Stop recording before taking a photo." }
+      val device = camera ?: error("Camera preview is not ready.")
+      val active = session ?: error("Camera session is not ready.")
+      val reader = photoReader?.takeIf { !photoDisabled } ?: error("Still photo capture is not supported by this camera on this device.")
+      val characteristics = cameraManager.getCameraCharacteristics(device.id)
+      val latch = CountDownLatch(1)
+      var bytes: ByteArray? = null
+      var failure: String? = null
+      reader.setOnImageAvailableListener({ source ->
+        var image: Image? = null
+        try {
+          image = source.acquireLatestImage()
+          if (image != null) {
+            val buffer = image.planes[0].buffer
+            val data = ByteArray(buffer.remaining()); buffer.get(data)
+            bytes = data; latch.countDown()
+          }
+        } catch (e: Exception) { failure = e.message ?: "Unable to read the captured image."; latch.countDown() }
+        finally { image?.close() }
+      }, cameraHandler)
+      try {
+        val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val facingFront = characteristics.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+        val deviceDegrees = currentUiRotation
+        val jpegOrientation = if (facingFront) (sensorOrientation + deviceDegrees) % 360
+          else (sensorOrientation - deviceDegrees + 360) % 360
+        val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+          addTarget(reader.surface)
+          configureManualControls(this, device.id)
+          val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toList().orEmpty()
+          if (manualFocus == null && afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
+            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+          }
+          set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
+          set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+        }
+        active.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
+          override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, f: CaptureFailure) {
+            failure = "Camera failed to capture the photo (reason ${f.reason})."; latch.countDown()
+          }
+        }, cameraHandler)
+        if (!latch.await(8, TimeUnit.SECONDS)) error("Timed out waiting for the photo. Try again.")
+        failure?.let { error(it) }
+        val data = bytes ?: error("No image data was produced.")
+        val dir = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: context.filesDir
+        val name = "CineCraft_${SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())}.jpg"
+        val file = File(dir, name)
+        file.writeBytes(data)
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+        val result = mutableMapOf<String, Any>(
+          "uri" to "file://${file.absolutePath}", "width" to bounds.outWidth, "height" to bounds.outHeight,
+          "bytes" to data.size.toLong(), "rotationDegrees" to jpegOrientation, "format" to "jpeg",
+        )
+        val shouldSaveGallery = options == null || !options.hasKey("saveToGallery") || options.getBoolean("saveToGallery")
+        if (shouldSaveGallery) {
+          if (Build.VERSION.SDK_INT >= 29) {
+            try {
+              val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name)
+                put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CineCraft")
+              }
+              val resolver = context.contentResolver
+              val target = resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+              if (target != null) {
+                resolver.openOutputStream(target)?.use { it.write(data) }
+                result["galleryUri"] = target.toString()
+              }
+            } catch (e: Exception) { result["galleryError"] = e.message ?: "Gallery save failed." }
+          }
+          android.media.MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), arrayOf("image/jpeg")) { _, uri ->
+            if (result["galleryUri"] == null && uri != null) {
+              result["galleryUri"] = uri.toString()
+            }
+          }
+        }
+        return result
+      } finally {
+        reader.setOnImageAvailableListener(null, null)
+      }
+    }
+
+    private fun configureManualControls(builder: CaptureRequest.Builder, id: String) {
+      val c = cameraManager.getCameraCharacteristics(id)
+      val isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+      val exposureRange = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+      val minFocus = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+      val manualSensor = (c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+        ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true)
+      builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+      val eisModes = c.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)?.toList().orEmpty()
+      val oisModes = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.toList().orEmpty()
+      if (eisModes.isNotEmpty()) {
+        builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+          if (videoStabilizationEnabled && eisModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON))
+            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+      }
+      if (oisModes.isNotEmpty()) {
+        builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+          if (opticalStabilizationEnabled && oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON))
+            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+      }
+      if (manualSensor && (manualIso != null || manualExposureNs != null)) {
+        builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+        val effectiveIso = manualIso ?: 400
+        val effectiveExposure = manualExposureNs ?: 16_666_666L
+        isoRange?.let { builder.set(CaptureRequest.SENSOR_SENSITIVITY, effectiveIso.coerceIn(it.lower, it.upper)) }
+        exposureRange?.let { builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, effectiveExposure.coerceIn(it.lower, it.upper)) }
+      } else {
+        builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+      }
+      if (minFocus > 0f && manualFocus != null) {
+        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+        builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, (manualFocus!! * minFocus).coerceIn(0f, minFocus))
+      } else {
+        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+      }
+      // CapCut filter effects & color grading
+      val availableEffects = c.get(CameraCharacteristics.CONTROL_AVAILABLE_EFFECTS)?.toList().orEmpty()
+      if (filterEffectMode != CaptureRequest.CONTROL_EFFECT_MODE_OFF && availableEffects.contains(filterEffectMode)) {
+        builder.set(CaptureRequest.CONTROL_EFFECT_MODE, filterEffectMode)
+      } else {
+        builder.set(CaptureRequest.CONTROL_EFFECT_MODE, CaptureRequest.CONTROL_EFFECT_MODE_OFF)
+      }
+
+      if (filterColorGains != null) {
+        builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
+        builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+        builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, filterColorGains)
+      } else if (manualWbKelvin != null) {
+        val kelvin = manualWbKelvin!!.coerceIn(2500, 8000)
+        val gains = kelvinToGains(kelvin)
+        builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
+        builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+        builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, gains)
+      } else {
+        builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+      }
+
+      if (aeLocked) {
+        builder.set(CaptureRequest.CONTROL_AE_LOCK, true)
+      } else {
+        builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+      }
+      val flashSupported = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) ?: false
+      if (flashSupported) {
+        when (flashMode) {
+          "torch" -> {
+            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+          }
+          "on" -> {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
+          }
+          "auto" -> {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH)
+          }
+          else -> {
+            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+          }
+        }
+      }
+      if (filterExposureComp != null && (manualIso == null && manualExposureNs == null)) {
+        val compRange = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        if (compRange != null) {
+          builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+            filterExposureComp!!.coerceIn(compRange.lower, compRange.upper))
+        }
+      }
+      if (!activeLogProfile.isNullOrBlank() && activeLogProfile != "off" && activeLogProfile != "none") {
+        val maxCurvePoints = c.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 0
+        if (maxCurvePoints > 0) {
+          builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)
+          builder.set(CaptureRequest.TONEMAP_CURVE, buildLogTonemapCurve(activeLogProfile!!))
+        } else {
+          builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_FAST)
+        }
+        val edgeModes = c.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)?.toList().orEmpty()
+        if (edgeModes.contains(CaptureRequest.EDGE_MODE_OFF)) {
+          builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+        }
+        val nrModes = c.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)?.toList().orEmpty()
+        if (nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)) {
+          builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)
+        }
+      }
+    }
+
+    private fun kelvinToGains(k: Int): android.hardware.camera2.params.RggbChannelVector {
+      val t = k / 100.0
+      val red = if (t <= 66) 1.0 else (1.292936186 * Math.pow(t - 60, -0.1332047592))
+      val blue = if (t >= 66) 1.0 else (0.543206789 * Math.log(t - 10) - 1.196254089)
+      val green = 1.0
+      return android.hardware.camera2.params.RggbChannelVector(
+        red.toFloat().coerceIn(1f, 8f), green.toFloat(),
+        green.toFloat(), blue.toFloat().coerceIn(1f, 8f))
+    }
+
+
+
+    @Synchronized fun applyStabilization(videoEnabled: Boolean, opticalEnabled: Boolean) {
+      val device = camera ?: error("Camera preview is not ready.")
+      val characteristics = cameraManager.getCameraCharacteristics(device.id)
+      val builder = activeBuilder ?: error("Capture request is not ready.")
+      val eisModes = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)?.toList().orEmpty()
+      val oisModes = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.toList().orEmpty()
+      if (videoEnabled && !eisModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)) {
+        throw IllegalArgumentException("Electronic video stabilization is not supported by this camera.")
+      }
+      if (opticalEnabled && !oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
+        throw IllegalArgumentException("Optical stabilization is not supported by this camera.")
+      }
+      videoStabilizationEnabled = videoEnabled
+      opticalStabilizationEnabled = opticalEnabled
+      if (eisModes.isNotEmpty()) {
+        builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+          if (videoStabilizationEnabled) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+      }
+      if (oisModes.isNotEmpty()) {
+        builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+          if (opticalStabilizationEnabled) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+      }
+      val current = session ?: error("Capture session is not ready.")
+      current.setRepeatingRequest(builder.build(), telemetryCallback, cameraHandler)
+    }
+
+    @Synchronized fun applyZoom(requestedFactor: Float) {
+      val device = camera ?: error("Camera preview is not ready.")
+      val characteristics = cameraManager.getCameraCharacteristics(device.id)
+      val maxZoom = (characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceAtLeast(1f)
+      val factor = requestedFactor.coerceIn(1f, maxZoom)
+      val builder = activeBuilder ?: error("Capture request is not ready.")
+      if (Build.VERSION.SDK_INT >= 30) {
+        val ratioRange = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+        if (ratioRange != null) {
+          builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, factor.coerceIn(ratioRange.lower, ratioRange.upper))
+        } else {
+          applyCropZoom(builder, characteristics, factor)
+        }
+      } else {
+        applyCropZoom(builder, characteristics, factor)
+      }
+      val current = session ?: error("Capture session is not ready.")
+      current.setRepeatingRequest(builder.build(), telemetryCallback, cameraHandler)
+    }
+
+    private fun applyCropZoom(builder: CaptureRequest.Builder, characteristics: CameraCharacteristics, factor: Float) {
+      val active = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        ?: error("Camera does not report an active sensor array for zoom.")
+      val cropWidth = (active.width() / factor).toInt().coerceAtLeast(1)
+      val cropHeight = (active.height() / factor).toInt().coerceAtLeast(1)
+      val left = active.left + (active.width() - cropWidth) / 2
+      val top = active.top + (active.height() - cropHeight) / 2
+      builder.set(CaptureRequest.SCALER_CROP_REGION,
+        android.graphics.Rect(left, top, left + cropWidth, top + cropHeight))
+    }
+
+    private fun mapNormalizedToSensor(normX: Float, normY: Float, cropRect: Rect, sensorOrientation: Int, isFront: Boolean): Point {
+      val nx = normX.coerceIn(0f, 1f)
+      val ny = normY.coerceIn(0f, 1f)
+      val totalRotation = if (isFront) {
+        (sensorOrientation + currentUiRotation) % 360
+      } else {
+        (sensorOrientation - currentUiRotation + 360) % 360
+      }
+      val targetX: Float
+      val targetY: Float
+      when (totalRotation) {
+        90 -> {
+          targetX = ny
+          targetY = if (isFront) ny else (1f - nx)
+        }
+        180 -> {
+          targetX = 1f - nx
+          targetY = 1f - ny
+        }
+        270 -> {
+          targetX = 1f - ny
+          targetY = nx
+        }
+        else -> {
+          targetX = if (isFront) (1f - nx) else nx
+          targetY = ny
+        }
+      }
+      val px = (cropRect.left + targetX.coerceIn(0f, 1f) * cropRect.width()).toInt().coerceIn(cropRect.left, cropRect.right)
+      val py = (cropRect.top + targetY.coerceIn(0f, 1f) * cropRect.height()).toInt().coerceIn(cropRect.top, cropRect.bottom)
+      return Point(px, py)
+    }
+
+    @Synchronized fun triggerTapToFocus(normX: Float, normY: Float) {
+      val device = camera ?: return
+      val builder = activeBuilder ?: return
+      val current = session ?: return
+      val characteristics = cameraManager.getCameraCharacteristics(device.id)
+
+      val active = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        ?: Rect(0, 0, 1920, 1080)
+      val cropRect = if (Build.VERSION.SDK_INT >= 30 && builder.get(CaptureRequest.CONTROL_ZOOM_RATIO) != null) {
+        active
+      } else {
+        builder.get(CaptureRequest.SCALER_CROP_REGION) ?: active
+      }
+
+      val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+      val isFront = characteristics.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+
+      val point = mapNormalizedToSensor(normX, normY, cropRect, sensorOrientation, isFront)
+      val boxW = (cropRect.width() * 0.10f).toInt().coerceAtLeast(50)
+      val boxH = (cropRect.height() * 0.10f).toInt().coerceAtLeast(50)
+      val left = (point.x - boxW / 2).coerceIn(cropRect.left, (cropRect.right - boxW).coerceAtLeast(cropRect.left))
+      val top = (point.y - boxH / 2).coerceIn(cropRect.top, (cropRect.bottom - boxH).coerceAtLeast(cropRect.top))
+      val right = (left + boxW).coerceAtMost(cropRect.right)
+      val bottom = (top + boxH).coerceAtMost(cropRect.bottom)
+      val meteringRect = MeteringRectangle(left, top, right - left, bottom - top, MeteringRectangle.METERING_WEIGHT_MAX)
+
+      val maxAf = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+      val maxAe = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+
+      if (maxAf > 0) {
+        builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(meteringRect))
+      }
+      if (maxAe > 0) {
+        builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(meteringRect))
+      }
+
+      manualFocus = null
+      val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toList().orEmpty()
+      if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO)) {
+        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+      }
+      builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+      current.capture(builder.build(), null, cameraHandler)
+
+      builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+      current.setRepeatingRequest(builder.build(), telemetryCallback, cameraHandler)
+    }
+
+    @Synchronized fun resetFocus() {
+      val device = camera ?: return
+      val builder = activeBuilder ?: return
+      val current = session ?: return
+      val characteristics = cameraManager.getCameraCharacteristics(device.id)
+      val maxAf = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+      val maxAe = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+
+      builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+      current.capture(builder.build(), null, cameraHandler)
+
+      builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+      if (maxAf > 0) builder.set(CaptureRequest.CONTROL_AF_REGIONS, null)
+      if (maxAe > 0) builder.set(CaptureRequest.CONTROL_AE_REGIONS, null)
+
+      manualFocus = null
+      val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toList().orEmpty()
+      if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)) {
+        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+      } else if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
+        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+      }
+      current.setRepeatingRequest(builder.build(), telemetryCallback, cameraHandler)
+    }
+
+    @Synchronized fun applyControls(controls: com.facebook.react.bridge.ReadableMap) {
+      val device = camera ?: error("Camera preview is not ready.")
+      if (controls.hasKey("resetFocus") && controls.getBoolean("resetFocus")) {
+        resetFocus()
+        return
+      }
+      if (controls.hasKey("tapFocusX") && controls.hasKey("tapFocusY")) {
+        val tapX = controls.getDouble("tapFocusX").toFloat()
+        val tapY = controls.getDouble("tapFocusY").toFloat()
+        triggerTapToFocus(tapX, tapY)
+        return
+      }
+      if (controls.hasKey("iso")) {
+        val isoVal = controls.getInt("iso")
+        manualIso = if (isoVal <= 0) null else isoVal.coerceIn(50, 12800)
+      }
+      if (controls.hasKey("shutterMs")) {
+        val shutterVal = controls.getDouble("shutterMs")
+        manualExposureNs = if (shutterVal <= 0) null else (shutterVal * 1_000_000.0).toLong()
+      }
+      if (controls.hasKey("focus")) {
+        val focusVal = controls.getDouble("focus")
+        manualFocus = if (focusVal < 0) null else focusVal.toFloat().coerceIn(0f, 1f)
+      }
+      if (controls.hasKey("whiteBalanceKelvin")) {
+        val wbVal = controls.getInt("whiteBalanceKelvin")
+        manualWbKelvin = if (wbVal <= 0) null else wbVal
+      }
+      if (controls.hasKey("filterEffect")) {
+        val effect = controls.getString("filterEffect") ?: "none"
+        filterEffectMode = when (effect.lowercase()) {
+          "mono" -> CaptureRequest.CONTROL_EFFECT_MODE_MONO
+          "sepia" -> CaptureRequest.CONTROL_EFFECT_MODE_SEPIA
+          "aqua" -> CaptureRequest.CONTROL_EFFECT_MODE_AQUA
+          "negative" -> CaptureRequest.CONTROL_EFFECT_MODE_NEGATIVE
+          "solarize" -> CaptureRequest.CONTROL_EFFECT_MODE_SOLARIZE
+          else -> CaptureRequest.CONTROL_EFFECT_MODE_OFF
+        }
+      }
+      if (controls.hasKey("colorGains")) {
+        val gainsArray = controls.getArray("colorGains")
+        if (gainsArray != null && gainsArray.size() >= 3) {
+          val r = gainsArray.getDouble(0).toFloat().coerceIn(0.2f, 6.0f)
+          val g = gainsArray.getDouble(1).toFloat().coerceIn(0.2f, 6.0f)
+          val b = gainsArray.getDouble(2).toFloat().coerceIn(0.2f, 6.0f)
+          filterColorGains = android.hardware.camera2.params.RggbChannelVector(r, g, g, b)
+        } else {
+          filterColorGains = null
+        }
+      }
+      if (controls.hasKey("exposureComp")) {
+        filterExposureComp = controls.getInt("exposureComp")
+      }
+      if (controls.hasKey("flashMode")) {
+        flashMode = controls.getString("flashMode") ?: "off"
+      }
+      if (controls.hasKey("aeLocked")) {
+        aeLocked = controls.getBoolean("aeLocked")
+      }
+      if (controls.hasKey("logProfile")) {
+        val log = controls.getString("logProfile")
+        activeLogProfile = if (log.isNullOrBlank() || log == "off" || log == "none") null else log
+      }
+      val builder = activeBuilder ?: error("Capture request is not ready.")
+      configureManualControls(builder, device.id)
+      val current = session ?: error("Capture session is not ready.")
+      current.setRepeatingRequest(builder.build(), telemetryCallback, cameraHandler)
+    }
+
+    @Synchronized fun startRecording(options: com.facebook.react.bridge.ReadableMap?): String {
+      check(!isRecording && recordingStartError != "RECORDING_STARTING") { "A recording is already active or starting." }
+      val attemptId = ++recordingAttemptId
+      val startLatch = CountDownLatch(1)
+      recordingStartError = "RECORDING_STARTING"
+      val device = camera ?: run {
+        recordingStartError = null
+        error("Camera preview is not ready. Wait for the live preview before recording.")
+      }
+      val audioEnabled = options?.let { !it.hasKey("audioEnabled") || it.getBoolean("audioEnabled") } ?: true
+      if (options != null) {
+        if (options.hasKey("filterEffect")) {
+          val effect = options.getString("filterEffect") ?: "none"
+          filterEffectMode = when (effect.lowercase()) {
+            "mono" -> CaptureRequest.CONTROL_EFFECT_MODE_MONO
+            "sepia" -> CaptureRequest.CONTROL_EFFECT_MODE_SEPIA
+            "aqua" -> CaptureRequest.CONTROL_EFFECT_MODE_AQUA
+            "negative" -> CaptureRequest.CONTROL_EFFECT_MODE_NEGATIVE
+            "solarize" -> CaptureRequest.CONTROL_EFFECT_MODE_SOLARIZE
+            else -> CaptureRequest.CONTROL_EFFECT_MODE_OFF
+          }
+        }
+        if (options.hasKey("colorGains")) {
+          val gainsArray = options.getArray("colorGains")
+          if (gainsArray != null && gainsArray.size() >= 3) {
+            val r = gainsArray.getDouble(0).toFloat().coerceIn(0.2f, 6.0f)
+            val g = gainsArray.getDouble(1).toFloat().coerceIn(0.2f, 6.0f)
+            val b = gainsArray.getDouble(2).toFloat().coerceIn(0.2f, 6.0f)
+            filterColorGains = android.hardware.camera2.params.RggbChannelVector(r, g, g, b)
+          }
+        }
+        if (options.hasKey("exposureComp")) {
+          filterExposureComp = options.getInt("exposureComp")
+        }
+        if (options.hasKey("logProfile")) {
+          val log = options.getString("logProfile")
+          activeLogProfile = if (log.isNullOrBlank() || log == "off" || log == "none") null else log
+        }
+      }
+      if (audioEnabled && ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        recordingStartError = null
+        error("Microphone permission is required when audio recording is enabled.")
+      }
+      val characteristics = try {
+        cameraManager.getCameraCharacteristics(device.id)
+      } catch (e: Exception) {
+        recordingStartError = null
+        throw e
+      }
+      val sizes = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        ?.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
+      val requestedW = if (options?.hasKey("width") == true) options.getInt("width") else 1920
+      val requestedH = if (options?.hasKey("height") == true) options.getInt("height") else 1080
+      val size = sizes.firstOrNull { it.width == requestedW && it.height == requestedH }
+        ?: sizes.filter { it.width <= requestedW && it.height <= requestedH }
+          .maxByOrNull { it.width.toLong() * it.height }
+        ?: sizes.minByOrNull { kotlin.math.abs(it.width.toLong() * it.height - requestedW.toLong() * requestedH) }
+        ?: run { recordingStartError = null; error("This camera exposes no MediaRecorder output size.") }
+      val requestedFps = if (options?.hasKey("fps") == true) options.getInt("fps").coerceIn(1, 120) else 30
+      val supportedRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        ?.toList().orEmpty()
+      val fpsRange = supportedRanges.firstOrNull { it.lower == requestedFps && it.upper == requestedFps }
+        ?: supportedRanges.filter { requestedFps in it.lower..it.upper }
+          .minByOrNull { it.upper - it.lower }
+        ?: supportedRanges.minByOrNull { kotlin.math.abs(it.upper - requestedFps) }
+      val actualFps = if (fpsRange != null) requestedFps.coerceIn(fpsRange.lower, fpsRange.upper)
+        else requestedFps.coerceIn(1, 30)
+      val bitrate = if (options?.hasKey("bitrate") == true) options.getInt("bitrate").coerceIn(2_000_000, 150_000_000) else 12_000_000
+      val dir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
+      val file = File(dir, "CineCraft_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.mp4")
+      val mr = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else MediaRecorder()
+      try {
+        if (audioEnabled) mr.setAudioSource(MediaRecorder.AudioSource.MIC)
+        mr.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+        mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+        mr.setOutputFile(file.absolutePath)
+        val useHevc = options?.hasKey("codec") == true && options.getString("codec") == "HEVC"
+        if (useHevc && Build.VERSION.SDK_INT >= 24) {
+          mr.setVideoEncoder(MediaRecorder.VideoEncoder.HEVC)
+        } else {
+          mr.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+        }
+        if (audioEnabled) {
+          val requestedAudioInputId = options?.let { if (it.hasKey("audioInputId")) it.getString("audioInputId") else null }
+          if (!requestedAudioInputId.isNullOrBlank()) {
+            if (Build.VERSION.SDK_INT < 28) error("Explicit microphone routing requires Android 9 (API 28) or later.")
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+            val selectedInput = audioManager.getDevices(android.media.AudioManager.GET_DEVICES_INPUTS)
+              .firstOrNull { it.id.toString() == requestedAudioInputId }
+              ?: error("The selected audio input is no longer available. Refresh the input list.")
+            if (!mr.setPreferredDevice(selectedInput)) error("Android rejected the preferred microphone route. Choose System default.")
+          }
+          val audioBitrate = options?.let { if (it.hasKey("audioBitrate")) it.getInt("audioBitrate") else 128_000 }
+            ?.coerceIn(32_000, 320_000) ?: 128_000
+          val audioSampleRate = options?.let { if (it.hasKey("audioSampleRate")) it.getInt("audioSampleRate") else 48_000 }
+            ?.let { if (it == 44_100 || it == 48_000) it else 48_000 } ?: 48_000
+          val audioChannels = options?.let { if (it.hasKey("audioChannels")) it.getInt("audioChannels") else 2 }
+            ?.coerceIn(1, 2) ?: 2
+          mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+          mr.setAudioEncodingBitRate(audioBitrate)
+          mr.setAudioSamplingRate(audioSampleRate)
+          // MediaRecorder.setAudioChannels is available from API 29.
+          if (Build.VERSION.SDK_INT >= 29) mr.setAudioChannels(audioChannels)
+        }
+        mr.setVideoSize(size.width, size.height)
+        mr.setVideoFrameRate(actualFps)
+        mr.setVideoEncodingBitRate(bitrate)
+        val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val facingFront = characteristics.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+        val deviceDegrees = currentUiRotation
+        val totalRotation = if (facingFront) {
+          (sensorOrientation + deviceDegrees) % 360
+        } else {
+          (sensorOrientation - deviceDegrees + 360) % 360
+        }
+        mr.setOrientationHint(totalRotation)
+        mr.prepare()
+        val preview = previewSurface() ?: error("Preview surface is unavailable.")
+        val recordSurface = mr.surface
+        val outputs = mutableListOf(preview, recordSurface)
+        val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+          addTarget(preview); addTarget(recordSurface)
+          configureManualControls(this, device.id)
+          if (fpsRange != null) set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+        }
+        activeBuilder = request
+        session?.close()
+        session = null
+        device.createCaptureSession(outputs, object : CameraCaptureSession.StateCallback() {
+          override fun onConfigured(configured: CameraCaptureSession) {
+            if (attemptId != recordingAttemptId || recordingStartError != "RECORDING_STARTING") {
+              configured.close()
+              runCatching { mr.reset() }; runCatching { mr.release() }; file.delete()
+              startLatch.countDown()
+              return
+            }
+            try {
+              configured.setRepeatingRequest(request.build(), telemetryCallback, cameraHandler)
+              mr.start()
+              audioMeterHandler.removeCallbacks(audioMeterRunnable)
+              if (audioEnabled) audioMeterHandler.post(audioMeterRunnable)
+              session = configured
+              recorder = mr
+              recordingFile = file
+              recordingStartedAt = System.currentTimeMillis()
+              isRecording = true
+              recordingStartError = null
+            } catch (e: Exception) {
+              recordingStartError = e.message ?: "Unable to start the media recorder."
+              configured.close()
+              runCatching { mr.reset() }; runCatching { mr.release() }; file.delete()
+              createPreviewSession()
+            } finally {
+              startLatch.countDown()
+            }
+          }
+          override fun onConfigureFailed(failed: CameraCaptureSession) {
+            recordingStartError = "Camera rejected the requested recording output combination."
+            failed.close()
+            runCatching { mr.reset() }; runCatching { mr.release() }; file.delete()
+            createPreviewSession()
+            startLatch.countDown()
+          }
+        }, cameraHandler)
+        // Wait for the camera thread to either start the recorder or report failure.
+        val completed = startLatch.await(3, TimeUnit.SECONDS)
+        if (!completed) {
+          recordingAttemptId++
+          recordingStartError = null
+          isRecording = false
+          runCatching { session?.close() }; session = null
+          runCatching { mr.reset() }; runCatching { mr.release() }
+          file.delete()
+          createPreviewSession()
+          error("Timed out configuring the recording session. Try a lower resolution or frame rate.")
+        }
+        val startError = recordingStartError
+        check(isRecording && startError == null) {
+          startError ?: "Camera could not start the recording session. Try a lower resolution or frame rate."
+        }
+        return file.absolutePath
+      } catch (e: Exception) {
+        if (!isRecording) {
+          recordingAttemptId++
+          recordingStartError = null
+          runCatching { session?.close() }; session = null
+          runCatching { createPreviewSession() }
+        }
+        runCatching { mr.reset() }; runCatching { mr.release() }
+        if (!isRecording) file.delete()
+        throw e
+      }
+    }
+
+    @Synchronized fun stopRecording(): Map<String, Any> {
+      check(isRecording) { "No active recording session." }
+      audioMeterHandler.removeCallbacks(audioMeterRunnable)
+      val mr = recorder ?: error("Recorder state was lost.")
+      val file = recordingFile ?: error("Recording file was not created.")
+      val duration = System.currentTimeMillis() - recordingStartedAt
+      try { mr.stop() } catch (e: RuntimeException) {
+        file.delete()
+        isRecording = false
+        recorder = null
+        recordingFile = null
+        runCatching { mr.reset() }; runCatching { mr.release() }
+        runCatching { session?.close() }; session = null
+        recordingStartError = null
+        createPreviewSession()
+        throw IllegalStateException("Recording failed to finalise. Record for at least one second and check available storage.", e)
+      }
+      mr.reset(); mr.release()
+      recorder = null; recordingFile = null; isRecording = false
+      recordingStartError = null
+      // Camera2 requires session reconfiguration to detach the MediaRecorder surface.
+      // The preview surface is then reattached immediately in the preview-only session.
+      runCatching { session?.close() }; session = null
+      createPreviewSession()
+
+      // DIRECT NATIVE GALLERY SAVING: Save video immediately to MediaStore so it appears in Photos/Gallery
+      var galleryUriString: String? = null
+      if (Build.VERSION.SDK_INT >= 29) {
+        try {
+          val values = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.Video.Media.DISPLAY_NAME, file.name)
+            put(android.provider.MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(android.provider.MediaStore.Video.Media.RELATIVE_PATH, "Movies/CineCraft")
+            put(android.provider.MediaStore.Video.Media.IS_PENDING, 1)
+          }
+          val resolver = context.contentResolver
+          val itemUri = resolver.insert(android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+          if (itemUri != null) {
+            resolver.openOutputStream(itemUri)?.use { out ->
+              file.inputStream().use { input -> input.copyTo(out) }
+            }
+            values.clear()
+            values.put(android.provider.MediaStore.Video.Media.IS_PENDING, 0)
+            resolver.update(itemUri, values, null, null)
+            galleryUriString = itemUri.toString()
+          }
+        } catch (e: Exception) {
+          android.util.Log.e("CineCraft", "Direct gallery save failed: ${e.message}")
+        }
+      }
+      android.media.MediaScannerConnection.scanFile(
+        context,
+        arrayOf(file.absolutePath),
+        arrayOf("video/mp4")
+      ) { _, uri ->
+        if (galleryUriString == null && uri != null) {
+          galleryUriString = uri.toString()
+        }
+      }
+
+      val result = mutableMapOf<String, Any>(
+        "uri" to "file://${file.absolutePath}",
+        "durationMs" to duration,
+        "name" to file.name
+      )
+      if (galleryUriString != null) {
+        result["galleryUri"] = galleryUriString
+      }
+      return result
+    }
+
+    private fun closeCamera() {
+      audioMeterHandler.removeCallbacks(audioMeterRunnable)
+      if (isRecording) runCatching { stopRecording() }
+      runCatching { session?.close() }; session = null
+      runCatching { analysisReader?.close() }; analysisReader = null
+      runCatching { photoReader?.close() }; photoReader = null
+      photoDisabled = false
+      runCatching { camera?.close() }; camera = null
+    }
+
+    override fun onDetachedFromWindow() {
+      runCatching { context.removeLifecycleEventListener(this) }
+      stopHorizonUpdates()
+      if (activePreview === this) activePreview = null
+      closeCamera()
+      cameraThread.quitSafely()
+      super.onDetachedFromWindow()
+    }
+
+    companion object {
+      @Volatile var activePreview: PreviewContainer? = null
+    }
+  }
+}
