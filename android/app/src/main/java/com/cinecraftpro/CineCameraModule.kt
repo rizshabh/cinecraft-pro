@@ -29,6 +29,9 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
   private val rotationMatrix = FloatArray(9)
   private val orientationAngles = FloatArray(3)
   private var lastSensorEmissionTime = 0L
+  private var smoothedRoll = 0.0
+  private var smoothedPitch = 0.0
+  private var hasFirstSensorReading = false
 
   @ReactMethod fun getCapabilities(promise: Promise) {
     try {
@@ -258,6 +261,7 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
       }
       activeSensor = sensor
       horizonUpdatesEnabled = true
+      hasFirstSensorReading = false
       sm.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI)
 
       // Also forward to preview container if attached
@@ -291,62 +295,83 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
     @Suppress("DEPRECATION")
     val displayRotation = windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
 
-    var roll = 0.0
-    var pitch = 0.0
+    val upX: Double
+    val upY: Double
+    val upZ: Double
 
     if (event.sensor.type == Sensor.TYPE_ROTATION_VECTOR || event.sensor.type == Sensor.TYPE_GAME_ROTATION_VECTOR) {
       SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
-      val remappedMatrix = FloatArray(9)
-      when (displayRotation) {
-        Surface.ROTATION_90 -> {
-          SensorManager.remapCoordinateSystem(rotationMatrix, SensorManager.AXIS_Y, SensorManager.AXIS_MINUS_X, remappedMatrix)
-        }
-        Surface.ROTATION_270 -> {
-          SensorManager.remapCoordinateSystem(rotationMatrix, SensorManager.AXIS_MINUS_Y, SensorManager.AXIS_X, remappedMatrix)
-        }
-        Surface.ROTATION_180 -> {
-          SensorManager.remapCoordinateSystem(rotationMatrix, SensorManager.AXIS_MINUS_X, SensorManager.AXIS_MINUS_Y, remappedMatrix)
-        }
-        else -> {
-          System.arraycopy(rotationMatrix, 0, remappedMatrix, 0, 9)
-        }
-      }
-      SensorManager.getOrientation(remappedMatrix, orientationAngles)
-      // orientationAngles: [0] = yaw/azimuth, [1] = pitch, [2] = roll
-      roll = Math.toDegrees(orientationAngles[2].toDouble())
-      pitch = Math.toDegrees(orientationAngles[1].toDouble())
+      // v_world_z = R[6]*dev_x + R[7]*dev_y + R[8]*dev_z.
+      // World UP is [0, 0, 1]^T, so in device coordinates UP is row 2 of R: [R[6], R[7], R[8]]
+      upX = rotationMatrix[6].toDouble()
+      upY = rotationMatrix[7].toDouble()
+      upZ = rotationMatrix[8].toDouble()
+    } else if (event.sensor.type == Sensor.TYPE_GRAVITY) {
+      // Gravity points down towards Earth: UP = -gravity
+      upX = -event.values[0].toDouble()
+      upY = -event.values[1].toDouble()
+      upZ = -event.values[2].toDouble()
     } else {
-      // Accelerometer or Gravity fallback
-      val ax = event.values[0]
-      val ay = event.values[1]
-      val az = event.values[2]
-      val (scrX, scrY) = when (displayRotation) {
-        Surface.ROTATION_90 -> Pair(-ay, ax)
-        Surface.ROTATION_270 -> Pair(ay, -ax)
-        Surface.ROTATION_180 -> Pair(-ax, -ay)
-        else -> Pair(ax, ay)
-      }
-      roll = Math.toDegrees(kotlin.math.atan2(-scrX.toDouble(), scrY.toDouble()))
-      pitch = Math.toDegrees(kotlin.math.atan2(-scrY.toDouble(), kotlin.math.sqrt((scrX * scrX + az * az).toDouble())))
+      // Accelerometer when held stationary measures reaction force pointing UP
+      upX = event.values[0].toDouble()
+      upY = event.values[1].toDouble()
+      upZ = event.values[2].toDouble()
     }
 
-    val uiRotation = when (displayRotation) {
-      Surface.ROTATION_90 -> 90
-      Surface.ROTATION_270 -> 270
-      Surface.ROTATION_180 -> 180
-      else -> when {
-        roll in -135.0..-45.0 -> 90
-        roll in 45.0..135.0 -> 270
-        kotlin.math.abs(roll) > 135.0 -> 180
-        else -> 0
+    // In the phone's screen plane (X=right, Y=up), calculate angle of the phone relative to world UP.
+    // When upright, top of phone (+Y) points UP, so upX=0, upY=1 -> atan2(0, 1) = 0°.
+    val screenAngle = Math.toDegrees(kotlin.math.atan2(upX, upY))
+    val pitch = Math.toDegrees(kotlin.math.atan2(upZ, kotlin.math.sqrt(upX * upX + upY * upY)))
+
+    // Determine the device physical orientation quadrant and calculate relative balance roll
+    val uiRotation: Int
+    val relativeRoll: Double
+
+    when {
+      screenAngle in -135.0..-45.0 -> {
+        // Landscape Right (top points right)
+        uiRotation = 270
+        relativeRoll = -(screenAngle + 90.0)
+      }
+      screenAngle in 45.0..135.0 -> {
+        // Landscape Left (top points left)
+        uiRotation = 90
+        relativeRoll = -(screenAngle - 90.0)
+      }
+      kotlin.math.abs(screenAngle) > 135.0 -> {
+        // Inverted portrait
+        uiRotation = 180
+        relativeRoll = -(if (screenAngle > 0) screenAngle - 180.0 else screenAngle + 180.0)
+      }
+      else -> {
+        // Normal upright portrait
+        uiRotation = 0
+        relativeRoll = -screenAngle
       }
     }
+
+    val isFlat = kotlin.math.abs(pitch) > 75.0
+    val targetRoll = if (isFlat) 0.0 else relativeRoll
+
+    if (!hasFirstSensorReading) {
+      smoothedRoll = targetRoll
+      smoothedPitch = pitch
+      hasFirstSensorReading = true
+    } else {
+      val alpha = 0.30
+      smoothedRoll = smoothedRoll * (1.0 - alpha) + targetRoll * alpha
+      smoothedPitch = smoothedPitch * (1.0 - alpha) + pitch * alpha
+    }
+
+    val displayRoll = (Math.round(smoothedRoll * 10.0) / 10.0)
+    val displayPitch = (Math.round(smoothedPitch * 10.0) / 10.0)
 
     val payload = Arguments.createMap().apply {
-      putDouble("rollDegrees", roll)
-      putDouble("pitchDegrees", pitch)
+      putDouble("rollDegrees", displayRoll)
+      putDouble("rawRollDegrees", -screenAngle)
+      putDouble("pitchDegrees", displayPitch)
       putInt("uiRotationDegrees", uiRotation)
-      putBoolean("level", kotlin.math.abs(roll) <= 0.8)
+      putBoolean("level", kotlin.math.abs(displayRoll) <= 0.8)
       putDouble("timestampMs", now.toDouble())
     }
 

@@ -406,9 +406,8 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     return () => sub.remove();
   }, [selectedCamera, histogramActive, zebrasActive, peakingActive, falseColorActive]);
 
-  // Virtual Horizon Updates
+  // Virtual Horizon & Device Orientation Updates
   useEffect(() => {
-    if (!levelActive) return;
     let isSubscribed = true;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -442,7 +441,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
       sub.remove();
       CameraAPI.stopHorizonUpdates().catch(() => {});
     };
-  }, [levelActive]);
+  }, []);
 
   // Initialise Camera Hardware
   useEffect(() => {
@@ -973,7 +972,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     return null;
   };
 
-  const topInset = Platform.OS === 'android' ? Math.max(StatusBar.currentHeight ?? 0, 42) : 12;
+  const topInset = Platform.OS === 'android' ? Math.max(StatusBar.currentHeight ?? 0, 32) : 12;
   const bottomInset = Platform.OS === 'android' ? 10 : 4;
   const modalListMax = Math.max(160, Math.min(460, Math.round(height * 0.55)));
   const lastFilterable = recording; // filters are locked while recording
@@ -1021,7 +1020,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
 
   // ── Top bar (horizontal scrolling cinema pro strip: guaranteed zero overlaps) ──
   const topBar = (
-    <View style={[styles.topBar, {paddingTop: topInset + 4}]}>
+    <View style={styles.topBar}>
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
@@ -1289,9 +1288,11 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
             {/* Precision Angle Readout HUD */}
             <View style={[styles.levelAngleBadge, Math.abs(horizonRoll) <= 0.8 && styles.levelAngleBadgeLevel]}>
               <View style={[styles.levelStatusDot, Math.abs(horizonRoll) <= 0.8 && styles.levelStatusDotLevel]} />
-              <Text style={[styles.levelAngleText, Math.abs(horizonRoll) <= 0.8 && styles.levelAngleTextLevel]}>
-                {Math.abs(horizonRoll) <= 0.8 ? 'LEVEL 0.0°' : `${horizonRoll > 0 ? '+' : ''}${horizonRoll.toFixed(1)}°`}
-              </Text>
+              <Animated.View style={uiRotateStyle}>
+                <Text style={[styles.levelAngleText, Math.abs(horizonRoll) <= 0.8 && styles.levelAngleTextLevel]}>
+                  {Math.abs(horizonRoll) <= 0.8 ? 'LEVEL 0.0°' : `${horizonRoll > 0 ? '+' : ''}${horizonRoll.toFixed(1)}°`}
+                </Text>
+              </Animated.View>
             </View>
           </View>
         )}
@@ -1299,7 +1300,9 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         {/* Dynamic Zoom Badge on Viewfinder */}
         {dynamicZoomDisplay !== null && (
           <View style={styles.dynamicZoomBadge} pointerEvents="none">
-            <Text style={styles.dynamicZoomText}>{dynamicZoomDisplay.toFixed(1)}×</Text>
+            <Animated.View style={uiRotateStyle}>
+              <Text style={styles.dynamicZoomText}>{dynamicZoomDisplay.toFixed(1)}×</Text>
+            </Animated.View>
             <View style={styles.dynamicZoomBarWrap}>
               <View style={[styles.dynamicZoomBarFill, {width: `${Math.min(100, (dynamicZoomDisplay / 10) * 100)}%`}]} />
             </View>
@@ -1329,7 +1332,9 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
               <View style={styles.focusSunDial} />
             </View>
             <View style={styles.focusBadgeWrap}>
-              <Text style={styles.focusReticleLabel}>AF TARGET</Text>
+              <Animated.View style={uiRotateStyle}>
+                <Text style={styles.focusReticleLabel}>AF TARGET</Text>
+              </Animated.View>
             </View>
           </Animated.View>
         ) : null}
@@ -1338,191 +1343,126 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
 
         {countdown !== null && (
           <View pointerEvents="none" style={styles.countdownOverlay}>
-            <Text style={styles.countdownNumber}>{countdown}</Text>
+            <Animated.View style={uiRotateStyle}>
+              <Text style={styles.countdownNumber}>{countdown}</Text>
+            </Animated.View>
+          </View>
+        )}
+      </View>
+    </View>
+  );
+
+  // ── Floating HUD Middle: assist badges, histogram, pro pills (AF/AE/RAW), zoom ──
+  const hudMiddleView = (
+    <View style={styles.hudMiddleRoot} pointerEvents="box-none">
+      {/* Top assists (left) & histogram (right) */}
+      <View style={styles.hudTop} pointerEvents="box-none">
+        <View style={styles.hudBadgeColumn} pointerEvents="none">
+          {recording && (
+            <View style={styles.recBadge}>
+              <View style={styles.recDot} />
+              <Animated.View style={uiRotateStyle}>
+                <Text style={styles.recText}>{formatTimer(recordingSeconds)}</Text>
+              </Animated.View>
+            </View>
+          )}
+          {peakingActive && (
+            <View style={styles.assistBadge}>
+              <Animated.View style={uiRotateStyle}>
+                <Text style={styles.assistBadgeText}>PEAKING</Text>
+              </Animated.View>
+            </View>
+          )}
+          {zebrasActive && (
+            <View style={styles.assistBadge}>
+              <Animated.View style={uiRotateStyle}>
+                <Text style={styles.assistBadgeText}>ZEBRA 90%</Text>
+              </Animated.View>
+            </View>
+          )}
+          {falseColorActive && (
+            <View style={styles.assistBadge}>
+              <Animated.View style={uiRotateStyle}>
+                <Text style={styles.assistBadgeText}>FALSE COLOR</Text>
+              </Animated.View>
+            </View>
+          )}
+        </View>
+
+        {histogramActive && (
+          <View style={styles.histogramCard} pointerEvents="none">
+            <View style={styles.histBarsContainer}>{histogramBars}</View>
           </View>
         )}
       </View>
 
-      {/* HUD */}
-      <View style={styles.hud} pointerEvents="box-none">
-        {/* HUD top: status badges (left) · histogram (right) */}
-        <View style={styles.hudTop} pointerEvents="box-none">
-          <View style={styles.hudBadgeColumn} pointerEvents="none">
-            {recording && (
-              <View style={styles.recBadge}>
-                <View style={styles.recDot} />
-                <Text style={styles.recText}>{formatTimer(recordingSeconds)}</Text>
-              </View>
-            )}
-            {peakingActive && (
-              <View style={styles.assistBadge}><Text style={styles.assistBadgeText}>PEAKING</Text></View>
-            )}
-            {zebrasActive && (
-              <View style={styles.assistBadge}><Text style={styles.assistBadgeText}>ZEBRA 90%</Text></View>
-            )}
-            {falseColorActive && (
-              <View style={styles.assistBadge}><Text style={styles.assistBadgeText}>FALSE COLOR</Text></View>
-            )}
-          </View>
+      {/* Middle side controls: AF/AE/RAW on left, zoom steps on right, toast in center */}
+      <View style={styles.hudMiddle} pointerEvents="box-none">
+        <View style={styles.leftFloatingColumn}>
+          <Pressable
+            onPress={toggleFocusMode}
+            style={[styles.leftBadgePill, focusMode === 'mf' && styles.leftBadgePillActive]}
+          >
+            <Animated.View style={uiRotateStyle}>
+              <Text style={[styles.leftBadgeText, focusMode === 'mf' && styles.leftBadgeTextActive]}>
+                {focusMode.toUpperCase()}
+              </Text>
+            </Animated.View>
+          </Pressable>
+          <Pressable
+            onPress={toggleAeLock}
+            style={[styles.leftBadgePill, aeLocked && styles.leftBadgePillActive]}
+          >
+            <Animated.View style={uiRotateStyle}>
+              <Text style={[styles.leftBadgeText, aeLocked && styles.leftBadgeTextActive]}>
+                {aeLocked ? 'AE-L' : 'AE'}
+              </Text>
+            </Animated.View>
+          </Pressable>
+          <Pressable
+            onPress={toggleRaw}
+            style={[styles.leftBadgePill, rawActive && styles.leftBadgePillActive]}
+          >
+            <Animated.View style={uiRotateStyle}>
+              <Text style={[styles.leftBadgeText, rawActive && styles.leftBadgeTextActive]}>RAW</Text>
+            </Animated.View>
+          </Pressable>
+        </View>
 
-          {histogramActive && (
-            <View style={styles.histogramCard} pointerEvents="none">
-              <View style={styles.histBarsContainer}>{histogramBars}</View>
-            </View>
+        <View style={styles.toastSlot} pointerEvents="none">
+          {toastMessage && (
+            <Animated.View style={[styles.toastContainer, {opacity: toastOpacity}, uiRotateStyle]}>
+              <Text numberOfLines={2} style={styles.toastText}>{toastMessage}</Text>
+            </Animated.View>
           )}
         </View>
 
-        {/* HUD middle: pro toggles (left) · toast (center) · zoom (right) */}
-        <View style={styles.hudMiddle} pointerEvents="box-none">
-          <View style={styles.leftFloatingColumn}>
-            <Pressable
-              onPress={toggleFocusMode}
-              style={[styles.leftBadgePill, focusMode === 'mf' && styles.leftBadgePillActive]}
-            >
-              <Animated.View style={uiRotateStyle}>
-                <Text style={[styles.leftBadgeText, focusMode === 'mf' && styles.leftBadgeTextActive]}>
-                  {focusMode.toUpperCase()}
-                </Text>
-              </Animated.View>
-            </Pressable>
-            <Pressable
-              onPress={toggleAeLock}
-              style={[styles.leftBadgePill, aeLocked && styles.leftBadgePillActive]}
-            >
-              <Animated.View style={uiRotateStyle}>
-                <Text style={[styles.leftBadgeText, aeLocked && styles.leftBadgeTextActive]}>
-                  {aeLocked ? 'AE-L' : 'AE'}
-                </Text>
-              </Animated.View>
-            </Pressable>
-            <Pressable
-              onPress={toggleRaw}
-              style={[styles.leftBadgePill, rawActive && styles.leftBadgePillActive]}
-            >
-              <Animated.View style={uiRotateStyle}>
-                <Text style={[styles.leftBadgeText, rawActive && styles.leftBadgeTextActive]}>RAW</Text>
-              </Animated.View>
-            </Pressable>
-          </View>
-
-          <View style={styles.toastSlot} pointerEvents="none">
-            {toastMessage && (
-              <Animated.View style={[styles.toastContainer, {opacity: toastOpacity}]}>
-                <Text numberOfLines={2} style={styles.toastText}>{toastMessage}</Text>
-              </Animated.View>
-            )}
-          </View>
-
-          <View style={styles.zoomStepperContainer}>
-            {[5, 3, 2, 1, 0.5].map(step => {
-              const isActive = Math.abs(zoomFactor - step) < 0.2;
-              return (
-                <Pressable
-                  key={`zoom-${step}`}
-                  onPress={() => {
-                    selectZoom(step);
-                    showDynamicZoom(step);
-                  }}
-                  style={[styles.zoomStepBtn, isActive && styles.zoomStepBtnActive]}
-                >
-                  <Animated.View style={uiRotateStyle}>
-                    <Text style={[styles.zoomStepText, isActive && styles.zoomStepTextActive]}>
-                      {step === 0.5 ? '.5x' : `${step}x`}
-                    </Text>
-                  </Animated.View>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-
-        {/* HUD bottom: quick dial · filters · (landscape) telemetry */}
-        <View style={styles.hudBottom} pointerEvents="box-none">
-          {dialOptions && (
-            <View style={styles.quickDialContainer}>
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                keyboardShouldPersistTaps="handled"
-                contentContainerStyle={styles.quickDialScroll}
-              >
-                {dialOptions.map(opt => {
-                  const selected = dialCurrent === opt.value;
-                  return (
-                    <Pressable
-                      key={`${activeTelemetryParam}-${opt.label}`}
-                      onPress={() => applyDialOption(opt.value)}
-                      style={[styles.dialOptionChip, selected && styles.dialOptionChipActive]}
-                    >
-                      <Text style={[styles.dialOptionText, selected && styles.dialOptionTextActive]}>
-                        {opt.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-            </View>
-          )}
-
-          {filterDrawerOpen && (
-            <View
-              style={[styles.filterStripContainer, lastFilterable && styles.filterStripLocked]}
-              pointerEvents={lastFilterable ? 'none' : 'auto'}
-            >
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.categoryScroll}
-                style={styles.categoryScrollWrap}
-              >
-                {FILTER_CATEGORIES.map(cat => {
-                  const isCatActive = selectedCategory === cat;
-                  return (
-                    <Pressable
-                      key={`cat-${cat}`}
-                      onPress={() => setSelectedCategory(cat)}
-                      style={[styles.categoryChip, isCatActive && styles.categoryChipActive]}
-                    >
-                      <Text style={[styles.categoryChipText, isCatActive && styles.categoryChipTextActive]}>
-                        {cat}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-
-              <FlatList
-                horizontal
-                data={displayedFilters}
-                keyExtractor={item => item.id}
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.filterCardsScroll}
-                initialNumToRender={8}
-                windowSize={5}
-                renderItem={({item}) => {
-                  const isSelected = activeFilter.id === item.id;
-                  return (
-                    <Pressable
-                      onPress={() => handleSelectFilter(item)}
-                      style={[styles.filterCard, isSelected && styles.filterCardSelected]}
-                    >
-                      <View style={[styles.filterCardThumbnail, {backgroundColor: item.swatchColors[0]}, isSelected && styles.filterCardThumbSelected]}>
-                        <View style={[styles.filterCardGradientHalf, {backgroundColor: item.swatchColors[1]}]} />
-                        {isSelected && <View style={styles.filterActiveDot} />}
-                      </View>
-                      <Text numberOfLines={1} style={[styles.filterCardName, isSelected && styles.filterCardNameSelected]}>
-                        {item.name}
-                      </Text>
-                    </Pressable>
-                  );
+        <View style={styles.zoomStepperContainer}>
+          {[5, 3, 2, 1, 0.5].map(step => {
+            const isActive = Math.abs(zoomFactor - step) < 0.2;
+            return (
+              <Pressable
+                key={`zoom-${step}`}
+                onPress={() => {
+                  selectZoom(step);
+                  showDynamicZoom(step);
                 }}
-              />
-            </View>
-          )}
+                style={[styles.zoomStepBtn, isActive && styles.zoomStepBtnActive]}
+              >
+                <Animated.View style={uiRotateStyle}>
+                  <Text style={[styles.zoomStepText, isActive && styles.zoomStepTextActive]}>
+                    {step === 0.5 ? '.5x' : `${step}x`}
+                  </Text>
+                </Animated.View>
+              </Pressable>
+            );
+          })}
         </View>
       </View>
     </View>
   );
+
+
 
   // ── Mode bar ──
   const modeBar = (
@@ -1626,11 +1566,112 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     <View style={styles.container}>
       <StatusBar barStyle="light-content" backgroundColor="transparent" translucent />
 
-      <View style={[styles.portraitRoot, {paddingTop: 0}]}>
-        {topBar}
+      {/* Fullscreen Edge-to-Edge Camera Viewfinder */}
+      <View style={StyleSheet.absoluteFill}>
         {viewfinder}
-        <View style={[styles.bottomPanel, {paddingBottom: bottomInset}]}>
+      </View>
+
+      {/* Transparent Floating Pro Camera UI Overlay */}
+      <View style={styles.overlayRoot} pointerEvents="box-none">
+        <View style={[styles.topBarContainer, {paddingTop: topInset + 4}]} pointerEvents="box-none">
+          {topBar}
+        </View>
+
+        <View style={styles.overlayMiddle} pointerEvents="box-none">
+          {hudMiddleView}
+        </View>
+
+        <View style={[styles.bottomPanel, {paddingBottom: bottomInset + 8}]} pointerEvents="box-none">
+          {dialOptions && (
+            <View style={styles.quickDialContainer}>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={styles.quickDialScroll}
+              >
+                {dialOptions.map(opt => {
+                  const selected = dialCurrent === opt.value;
+                  return (
+                    <Pressable
+                      key={`${activeTelemetryParam}-${opt.label}`}
+                      onPress={() => applyDialOption(opt.value)}
+                      style={[styles.dialOptionChip, selected && styles.dialOptionChipActive]}
+                    >
+                      <Animated.View style={uiRotateStyle}>
+                        <Text style={[styles.dialOptionText, selected && styles.dialOptionTextActive]}>
+                          {opt.label}
+                        </Text>
+                      </Animated.View>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            </View>
+          )}
+
           {telemetryBar}
+
+          {filterDrawerOpen && (
+            <View
+              style={[styles.filterStripContainer, lastFilterable && styles.filterStripLocked]}
+              pointerEvents={lastFilterable ? 'none' : 'auto'}
+            >
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.categoryScroll}
+                style={styles.categoryScrollWrap}
+              >
+                {FILTER_CATEGORIES.map(cat => {
+                  const isCatActive = selectedCategory === cat;
+                  return (
+                    <Pressable
+                      key={`cat-${cat}`}
+                      onPress={() => setSelectedCategory(cat)}
+                      style={[styles.categoryChip, isCatActive && styles.categoryChipActive]}
+                    >
+                      <Animated.View style={uiRotateStyle}>
+                        <Text style={[styles.categoryChipText, isCatActive && styles.categoryChipTextActive]}>
+                          {cat}
+                        </Text>
+                      </Animated.View>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+
+              <FlatList
+                horizontal
+                data={displayedFilters}
+                keyExtractor={item => item.id}
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.filterCardsScroll}
+                initialNumToRender={8}
+                windowSize={5}
+                renderItem={({item}) => {
+                  const isSelected = activeFilter.id === item.id;
+                  return (
+                    <Pressable
+                      onPress={() => handleSelectFilter(item)}
+                      style={[styles.filterCard, isSelected && styles.filterCardSelected]}
+                    >
+                      <View style={[styles.filterCardThumbnail, {backgroundColor: item.swatchColors[0]}, isSelected && styles.filterCardThumbSelected]}>
+                        <View style={[styles.filterCardGradientHalf, {backgroundColor: item.swatchColors[1]}]} />
+                        {isSelected && <View style={styles.filterActiveDot} />}
+                      </View>
+                      <Animated.View style={uiRotateStyle}>
+                        <Text numberOfLines={1} style={[styles.filterCardName, isSelected && styles.filterCardNameSelected]}>
+                          {item.name}
+                        </Text>
+                      </Animated.View>
+                    </Pressable>
+                  );
+                }}
+              />
+            </View>
+          )}
+
           {modeBar}
           {bottomDeck}
         </View>
@@ -1981,12 +2022,9 @@ const styles = StyleSheet.create({
 
   // Viewfinder
   viewfinder: {
-    flex: 1,
-    minHeight: 0,
+    ...StyleSheet.absoluteFillObject,
     backgroundColor: '#000000',
     overflow: 'hidden',
-    borderRadius: 14,
-    marginHorizontal: 6,
   },
   loadingContainer: {
     flex: 1,
@@ -2503,7 +2541,25 @@ const styles = StyleSheet.create({
     fontWeight: '900',
   },
 
-  // Layout roots
+  // Floating Overlay Roots
+  overlayRoot: {
+    ...StyleSheet.absoluteFillObject,
+    justifyContent: 'space-between',
+  },
+  topBarContainer: {
+    zIndex: 20,
+  },
+  overlayMiddle: {
+    flex: 1,
+    justifyContent: 'space-between',
+    paddingHorizontal: 8,
+    paddingTop: 8,
+    paddingBottom: 4,
+  },
+  hudMiddleRoot: {
+    flex: 1,
+    justifyContent: 'space-between',
+  },
   portraitRoot: {
     flex: 1,
   },
@@ -2524,15 +2580,14 @@ const styles = StyleSheet.create({
   },
   bottomPanel: {
     paddingHorizontal: 12,
-    paddingTop: 8,
-    backgroundColor: '#000000',
+    paddingTop: 4,
+    backgroundColor: 'transparent',
+    zIndex: 20,
   },
 
   // Top Bar (Horizontal Scroll Cinema Pro Strip)
   topBar: {
-    backgroundColor: '#000000',
-    borderBottomWidth: 1,
-    borderBottomColor: 'rgba(255, 255, 255, 0.08)',
+    backgroundColor: 'transparent',
     zIndex: 20,
   },
   topBarScrollView: {
@@ -2551,9 +2606,9 @@ const styles = StyleSheet.create({
     minHeight: 32,
     paddingHorizontal: 11,
     borderRadius: 16,
-    backgroundColor: 'rgba(32, 32, 32, 0.9)',
+    backgroundColor: 'rgba(20, 24, 30, 0.72)',
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.16)',
+    borderColor: 'rgba(255, 255, 255, 0.20)',
   },
   topPillBtnActive: {
     backgroundColor: 'rgba(244, 180, 0, 0.22)',
@@ -2801,19 +2856,22 @@ const styles = StyleSheet.create({
   // Telemetry capsule
   telemetryBar: {
     flexDirection: 'row',
-    backgroundColor: 'rgba(12, 12, 12, 0.88)',
+    backgroundColor: 'rgba(18, 22, 28, 0.78)',
     borderRadius: 20,
-    paddingVertical: 6,
+    paddingVertical: 5,
     paddingHorizontal: 6,
     justifyContent: 'space-between',
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.12)',
+    borderColor: 'rgba(255, 255, 255, 0.18)',
+    marginVertical: 3,
   },
   telemetrySection: {
     flex: 1,
     alignItems: 'center',
+    justifyContent: 'center',
     paddingHorizontal: 2,
     paddingVertical: 2,
+    minHeight: 34,
   },
   telemetryLabel: {
     color: '#888888',
@@ -2874,16 +2932,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
   },
   filterCard: {
-    width: 64,
+    width: 58,
     alignItems: 'center',
-    marginRight: 8,
+    marginRight: 6,
   },
   filterCardSelected: {
     opacity: 1,
   },
   filterCardThumbnail: {
-    width: 60,
-    height: 44,
+    width: 54,
+    height: 38,
     borderRadius: 8,
     overflow: 'hidden',
     borderWidth: 1.5,
@@ -2902,20 +2960,20 @@ const styles = StyleSheet.create({
   },
   filterActiveDot: {
     position: 'absolute',
-    top: 4,
-    right: 4,
-    width: 8,
-    height: 8,
-    borderRadius: 4,
+    top: 3,
+    right: 3,
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
     backgroundColor: '#F4B400',
   },
   filterCardName: {
     color: '#DDDDDD',
-    fontSize: 10,
+    fontSize: 9,
     fontWeight: '600',
-    marginTop: 4,
+    marginTop: 2,
     textAlign: 'center',
-    width: 62,
+    width: 56,
   },
   filterCardNameSelected: {
     color: '#F4B400',
@@ -2927,7 +2985,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 4,
+    paddingVertical: 2,
   },
   modeBarLandscape: {
     flexDirection: 'column',
@@ -2935,11 +2993,13 @@ const styles = StyleSheet.create({
   },
   modePill: {
     paddingHorizontal: 16,
-    paddingVertical: 6,
+    paddingVertical: 5,
     borderRadius: 14,
     marginHorizontal: 4,
-    marginVertical: 2,
-    minHeight: 30,
+    marginVertical: 1,
+    minHeight: 28,
+    minWidth: 60,
+    alignItems: 'center',
     justifyContent: 'center',
   },
   modePillSelected: {
