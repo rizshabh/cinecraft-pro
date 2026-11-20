@@ -218,33 +218,38 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       @Suppress("DEPRECATION")
       val rotation = windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
       val matrix = android.graphics.Matrix()
-      val centerX = viewWidth / 2f
-      val centerY = viewHeight / 2f
+      val viewRect = android.graphics.RectF(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat())
+      val bufferRect = android.graphics.RectF(0f, 0f, previewSize.height.toFloat(), previewSize.width.toFloat())
+      val centerX = viewRect.centerX()
+      val centerY = viewRect.centerY()
 
-      val pw = previewSize.width.toFloat()
-      val ph = previewSize.height.toFloat()
-
-      when (rotation) {
-        Surface.ROTATION_90 -> {
-          val scale = maxOf(viewWidth.toFloat() / pw, viewHeight.toFloat() / ph)
-          matrix.postRotate(-90f, centerX, centerY)
-          matrix.postScale((ph * scale) / viewWidth.toFloat(), (pw * scale) / viewHeight.toFloat(), centerX, centerY)
-        }
-        Surface.ROTATION_270 -> {
-          val scale = maxOf(viewWidth.toFloat() / pw, viewHeight.toFloat() / ph)
-          matrix.postRotate(90f, centerX, centerY)
-          matrix.postScale((ph * scale) / viewWidth.toFloat(), (pw * scale) / viewHeight.toFloat(), centerX, centerY)
-        }
-        Surface.ROTATION_180 -> {
-          val scale = maxOf(viewWidth.toFloat() / ph, viewHeight.toFloat() / pw)
-          matrix.postRotate(180f, centerX, centerY)
-          matrix.postScale((ph * scale) / viewWidth.toFloat(), (pw * scale) / viewHeight.toFloat(), centerX, centerY)
-        }
-        else -> {
-          // Portrait (ROTATION_0)
-          val scale = maxOf(viewWidth.toFloat() / ph, viewHeight.toFloat() / pw)
-          matrix.postScale((ph * scale) / viewWidth.toFloat(), (pw * scale) / viewHeight.toFloat(), centerX, centerY)
-        }
+      if (Surface.ROTATION_90 == rotation || Surface.ROTATION_270 == rotation) {
+        bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
+        matrix.setRectToRect(viewRect, bufferRect, android.graphics.Matrix.ScaleToFit.FILL)
+        val scale = maxOf(
+          viewHeight.toFloat() / previewSize.height.toFloat(),
+          viewWidth.toFloat() / previewSize.width.toFloat()
+        )
+        matrix.postScale(scale, scale, centerX, centerY)
+        matrix.postRotate((90 * (rotation - 2)).toFloat(), centerX, centerY)
+      } else if (Surface.ROTATION_180 == rotation) {
+        bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
+        matrix.setRectToRect(viewRect, bufferRect, android.graphics.Matrix.ScaleToFit.FILL)
+        val scale = maxOf(
+          viewWidth.toFloat() / previewSize.height.toFloat(),
+          viewHeight.toFloat() / previewSize.width.toFloat()
+        )
+        matrix.postScale(scale, scale, centerX, centerY)
+        matrix.postRotate(180f, centerX, centerY)
+      } else {
+        // Surface.ROTATION_0 (Portrait)
+        bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
+        matrix.setRectToRect(viewRect, bufferRect, android.graphics.Matrix.ScaleToFit.FILL)
+        val scale = maxOf(
+          viewWidth.toFloat() / previewSize.height.toFloat(),
+          viewHeight.toFloat() / previewSize.width.toFloat()
+        )
+        matrix.postScale(scale, scale, centerX, centerY)
       }
       texture.setTransform(matrix)
     }
@@ -326,16 +331,6 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         }
       }
       currentUiRotation = uiRotation
-      val isLevel = kotlin.math.abs(roll) <= 0.8
-      val payload = com.facebook.react.bridge.Arguments.createMap().apply {
-        putDouble("rollDegrees", roll)
-        putDouble("pitchDegrees", pitch)
-        putInt("uiRotationDegrees", uiRotation)
-        putBoolean("level", isLevel)
-        putDouble("timestampMs", System.currentTimeMillis().toDouble())
-      }
-      context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
-        .emit("CineCameraHorizon", payload)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}

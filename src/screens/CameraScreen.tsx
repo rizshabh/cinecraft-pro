@@ -941,14 +941,14 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     return null;
   };
 
-  const topInset = Platform.OS === 'android' ? Math.max(StatusBar.currentHeight ?? 0, 36) : 10;
+  const topInset = Platform.OS === 'android' ? Math.max(StatusBar.currentHeight ?? 0, 42) : 12;
   const bottomInset = Platform.OS === 'android' ? 10 : 4;
   const modalListMax = Math.max(160, Math.min(460, Math.round(height * 0.55)));
   const lastFilterable = recording; // filters are locked while recording
 
   // ── Top bar (horizontal scrolling cinema pro strip: guaranteed zero overlaps) ──
   const topBar = (
-    <View style={[styles.topBar, {paddingTop: isLandscape ? 6 : topInset + 4}]}>
+    <View style={[styles.topBar, {paddingTop: isLandscape ? 8 : topInset + 4}]}>
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
@@ -1300,7 +1300,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
           </View>
 
           <View style={styles.zoomStepperContainer}>
-            {[5, 3, 2, 1, 0.6].map(step => {
+            {[5, 3, 2, 1, 0.5].map(step => {
               const isActive = Math.abs(zoomFactor - step) < 0.2;
               return (
                 <Pressable
@@ -1312,7 +1312,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
                   style={[styles.zoomStepBtn, isActive && styles.zoomStepBtnActive]}
                 >
                   <Text style={[styles.zoomStepText, isActive && styles.zoomStepTextActive]}>
-                    {step === 0.6 ? '.6x' : `${step}x`}
+                    {step === 0.5 ? '.5x' : `${step}x`}
                   </Text>
                 </Pressable>
               );
@@ -1547,7 +1547,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
 
   return (
     <View style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor="transparent" translucent />
+      <StatusBar barStyle="light-content" backgroundColor="transparent" translucent hidden={isLandscape} />
 
       {isLandscape ? (
         <View style={styles.landscapeRoot}>

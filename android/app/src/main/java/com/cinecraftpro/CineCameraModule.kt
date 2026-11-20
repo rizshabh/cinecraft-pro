@@ -286,12 +286,31 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
     if (now - lastSensorEmissionTime < 35) return // Rate limit ~30 FPS
     lastSensorEmissionTime = now
 
+    val windowManager = ctx.getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager
+    @Suppress("DEPRECATION")
+    val displayRotation = windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+
     var roll = 0.0
     var pitch = 0.0
 
     if (event.sensor.type == Sensor.TYPE_ROTATION_VECTOR || event.sensor.type == Sensor.TYPE_GAME_ROTATION_VECTOR) {
       SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
-      SensorManager.getOrientation(rotationMatrix, orientationAngles)
+      val remappedMatrix = FloatArray(9)
+      when (displayRotation) {
+        Surface.ROTATION_90 -> {
+          SensorManager.remapCoordinateSystem(rotationMatrix, SensorManager.AXIS_Y, SensorManager.AXIS_MINUS_X, remappedMatrix)
+        }
+        Surface.ROTATION_270 -> {
+          SensorManager.remapCoordinateSystem(rotationMatrix, SensorManager.AXIS_MINUS_Y, SensorManager.AXIS_X, remappedMatrix)
+        }
+        Surface.ROTATION_180 -> {
+          SensorManager.remapCoordinateSystem(rotationMatrix, SensorManager.AXIS_MINUS_X, SensorManager.AXIS_MINUS_Y, remappedMatrix)
+        }
+        else -> {
+          System.arraycopy(rotationMatrix, 0, remappedMatrix, 0, 9)
+        }
+      }
+      SensorManager.getOrientation(remappedMatrix, orientationAngles)
       // orientationAngles: [0] = yaw/azimuth, [1] = pitch, [2] = roll
       roll = Math.toDegrees(orientationAngles[2].toDouble())
       pitch = Math.toDegrees(orientationAngles[1].toDouble())
@@ -300,15 +319,26 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
       val ax = event.values[0]
       val ay = event.values[1]
       val az = event.values[2]
-      roll = Math.toDegrees(kotlin.math.atan2(-ax.toDouble(), ay.toDouble()))
-      pitch = Math.toDegrees(kotlin.math.atan2(-ay.toDouble(), kotlin.math.sqrt((ax * ax + az * az).toDouble())))
+      val (scrX, scrY) = when (displayRotation) {
+        Surface.ROTATION_90 -> Pair(-ay, ax)
+        Surface.ROTATION_270 -> Pair(ay, -ax)
+        Surface.ROTATION_180 -> Pair(-ax, -ay)
+        else -> Pair(ax, ay)
+      }
+      roll = Math.toDegrees(kotlin.math.atan2(-scrX.toDouble(), scrY.toDouble()))
+      pitch = Math.toDegrees(kotlin.math.atan2(-scrY.toDouble(), kotlin.math.sqrt((scrX * scrX + az * az).toDouble())))
     }
 
-    val uiRotation = when {
-      roll in -135.0..-45.0 -> 90
-      roll in 45.0..135.0 -> 270
-      kotlin.math.abs(roll) > 135.0 -> 180
-      else -> 0
+    val uiRotation = when (displayRotation) {
+      Surface.ROTATION_90 -> 90
+      Surface.ROTATION_270 -> 270
+      Surface.ROTATION_180 -> 180
+      else -> when {
+        roll in -135.0..-45.0 -> 90
+        roll in 45.0..135.0 -> 270
+        kotlin.math.abs(roll) > 135.0 -> 180
+        else -> 0
+      }
     }
 
     val payload = Arguments.createMap().apply {
