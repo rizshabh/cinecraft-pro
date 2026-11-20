@@ -400,8 +400,8 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
       last = now;
       const roll = typeof reading.rollDegrees === 'number' && !isNaN(reading.rollDegrees) ? reading.rollDegrees : 0;
       const pitch = typeof reading.pitchDegrees === 'number' && !isNaN(reading.pitchDegrees) ? reading.pitchDegrees : 0;
-      setHorizonRoll(cur => (Math.abs(cur - roll) < 0.2 ? cur : roll));
-      setHorizonPitch(cur => (Math.abs(cur - pitch) < 0.2 ? cur : pitch));
+      setHorizonRoll(roll);
+      setHorizonPitch(pitch);
     });
 
     return () => {
@@ -583,8 +583,17 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   };
 
   // Zoom Quick Switch / Pinch Zoom: Works during preview & recording
+  // minZoom: use hardware wide-angle limit when available (CONTROL_ZOOM_RATIO_RANGE lower < 1 on API 30+)
+  const minZoom = useMemo(() => {
+    if (!capabilities) return 1;
+    const cam = capabilities.cameras.find(c => c.id === selectedCamera) ?? capabilities.cameras[0];
+    // The JS capabilities object doesn't expose minZoomFactor directly;
+    // 0.5x is a safe lower bound — the native layer clamps to the actual hardware min.
+    return (cam as any)?.minZoomFactor ?? 0.5;
+  }, [capabilities, selectedCamera]);
+
   const selectZoom = useCallback(async (factor: number) => {
-    const clamped = Math.max(1, Math.min(10, Math.round(factor * 10) / 10));
+    const clamped = Math.max(minZoom, Math.min(10, Math.round(factor * 10) / 10));
     setZoomFactor(clamped);
     const now = Date.now();
     if (now - lastZoomCallRef.current > 40) {
@@ -593,7 +602,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         await CameraAPI.setZoom(clamped);
       } catch {}
     }
-  }, []);
+  }, [minZoom]);
 
   // Multi-Touch Pinch & Tap-to-Focus PanResponder
   const viewfinderPanResponder = useMemo(() => PanResponder.create({
@@ -624,8 +633,8 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         const currentDist = Math.hypot(dx, dy);
         if (pinchStartDistRef.current && pinchStartDistRef.current > 10) {
           const scale = currentDist / pinchStartDistRef.current;
-          const targetZoom = Math.max(1.0, Math.min(10.0, Math.round(pinchStartZoomRef.current * scale * 10) / 10));
-          if (Math.abs(targetZoom - zoomFactorRef.current) >= 0.1) {
+          const targetZoom = Math.max(minZoom, Math.min(10.0, Math.round(pinchStartZoomRef.current * scale * 10) / 10));
+          if (Math.abs(targetZoom - zoomFactorRef.current) >= 0.05) {
             selectZoom(targetZoom);
             showDynamicZoom(targetZoom);
           }
@@ -712,6 +721,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         const savedUri = result.galleryUri ?? result.uri;
         setLastMediaUri(savedUri);
         if (autoOneGoLut) {
+          appliedLutRef.current = selectedLut;
           showToast(`ONE-GO: ${selectedLut.name.toUpperCase()} APPLIED & SAVED`);
         } else {
           showToast('PHOTO SAVED TO MEDIA LIBRARY');

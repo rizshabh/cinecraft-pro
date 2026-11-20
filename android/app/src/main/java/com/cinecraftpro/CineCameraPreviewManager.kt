@@ -409,7 +409,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         ?: sizes.firstOrNull { it.width in 1280..1920 }
         ?: sizes.firstOrNull() ?: Size(1920, 1080)
       st.setDefaultBufferSize(previewSize.width, previewSize.height)
-      configureTransform(width, height)
+      configureTransform(texture.width, texture.height)
       return Surface(st)
     }
 
@@ -837,16 +837,20 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       val device = camera ?: error("Camera preview is not ready.")
       val characteristics = cameraManager.getCameraCharacteristics(device.id)
       val maxZoom = (characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceAtLeast(1f)
-      val factor = requestedFactor.coerceIn(1f, maxZoom)
       val builder = activeBuilder ?: error("Capture request is not ready.")
       if (Build.VERSION.SDK_INT >= 30) {
         val ratioRange = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
         if (ratioRange != null) {
-          builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, factor.coerceIn(ratioRange.lower, ratioRange.upper))
+          // Use full hardware range — includes sub-1x wide-angle on supported devices
+          val factor = requestedFactor.coerceIn(ratioRange.lower, ratioRange.upper)
+          builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, factor)
         } else {
+          // Legacy crop zoom: min is always 1x (full sensor)
+          val factor = requestedFactor.coerceIn(1f, maxZoom)
           applyCropZoom(builder, characteristics, factor)
         }
       } else {
+        val factor = requestedFactor.coerceIn(1f, maxZoom)
         applyCropZoom(builder, characteristics, factor)
       }
       val current = session ?: error("Capture session is not ready.")
