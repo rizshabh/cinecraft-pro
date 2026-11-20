@@ -134,7 +134,7 @@ const RETICLE = 58;
 const SENSOR_UI_INTERVAL_MS = 250; // throttle high-rate native events so the UI stays smooth
 
 type FlashMode = 'off' | 'auto' | 'on' | 'torch';
-type CaptureMode = 'photo' | 'video' | 'pro';
+type CaptureMode = 'photo' | 'video';
 type TelemetryParam = 'iso' | 'shutter' | 'ev' | 'wb' | 'focus';
 
 export interface CameraScreenProps {
@@ -144,6 +144,35 @@ export interface CameraScreenProps {
 export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const {width, height} = useWindowDimensions();
   const isLandscape = width > height;
+
+  const [deviceUiRotation, setDeviceUiRotation] = useState<number>(0);
+  const uiRotationAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    let target = 0;
+    if (deviceUiRotation === 90) target = 90;
+    else if (deviceUiRotation === 270) target = -90;
+    else if (deviceUiRotation === 180) target = 180;
+    else target = 0;
+
+    Animated.spring(uiRotationAnim, {
+      toValue: target,
+      friction: 8,
+      tension: 40,
+      useNativeDriver: true,
+    }).start();
+  }, [deviceUiRotation]);
+
+  const uiRotateStyle = useMemo(() => ({
+    transform: [
+      {
+        rotate: uiRotationAnim.interpolate({
+          inputRange: [-90, 0, 90, 180],
+          outputRange: ['-90deg', '0deg', '90deg', '180deg'],
+        }),
+      },
+    ],
+  }), [uiRotationAnim]);
 
   const [capabilities, setCapabilities] = useState<CameraCapabilities | null>(null);
   const [selectedCamera, setSelectedCamera] = useState<string | undefined>();
@@ -402,6 +431,9 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
       const pitch = typeof reading.pitchDegrees === 'number' && !isNaN(reading.pitchDegrees) ? reading.pitchDegrees : 0;
       setHorizonRoll(roll);
       setHorizonPitch(pitch);
+      if (typeof reading.uiRotationDegrees === 'number') {
+        setDeviceUiRotation(reading.uiRotationDegrees);
+      }
     });
 
     return () => {
@@ -946,29 +978,81 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const modalListMax = Math.max(160, Math.min(460, Math.round(height * 0.55)));
   const lastFilterable = recording; // filters are locked while recording
 
+  const handleResetAllDefaults = async () => {
+    setManualIso(null);
+    setManualShutterMs(null);
+    setManualWbKelvin(null);
+    setManualFocus(null);
+    setExposureComp(0);
+    setZoomFactor(1);
+    zoomFactorRef.current = 1;
+    try { await CameraAPI.setZoom(1); } catch {}
+    try { await CameraAPI.resetFocus(); } catch {}
+    setFocusBox(null);
+    setAeLocked(false);
+    setFlashMode('off');
+    setLogActive(false);
+    setSelectedLogProfile(CINEMA_LOG_PROFILES[0]);
+    setActiveFilter(CAPCUT_FILTER_PRESETS[0]);
+    setSelectedLut(CINEMA_LUT_PRESETS[0]);
+    appliedLutRef.current = CINEMA_LUT_PRESETS[0];
+    setGridType('thirds');
+    setLevelActive(true);
+    setHistogramActive(true);
+    setZebrasActive(false);
+    setPeakingActive(false);
+    setFalseColorActive(false);
+    setTimerSetting(0);
+    await syncManualControls({
+      filter: CAPCUT_FILTER_PRESETS[0],
+      iso: null,
+      shutterMs: null,
+      wb: null,
+      focus: null,
+      ev: 0,
+      flash: 'off',
+      aeLock: false,
+      log: false,
+      logProfile: 'off',
+    });
+    setSettingsModalOpen(false);
+    showToast('ALL SETTINGS RESET TO FACTORY DEFAULTS');
+  };
+
   // ── Top bar (horizontal scrolling cinema pro strip: guaranteed zero overlaps) ──
   const topBar = (
-    <View style={[styles.topBar, {paddingTop: isLandscape ? 8 : topInset + 4}]}>
+    <View style={[styles.topBar, {paddingTop: topInset + 4}]}>
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={styles.topBarScroll}
         style={styles.topBarScrollView}
       >
+        {/* Reset All Settings Button */}
+        <Pressable onPress={handleResetAllDefaults} hitSlop={6} style={[styles.topPillBtn, styles.topPillBtnReset]}>
+          <Animated.View style={uiRotateStyle}>
+            <Text style={[styles.topPillText, styles.topPillTextReset]}>RESET</Text>
+          </Animated.View>
+        </Pressable>
+
         {/* Flash Mode */}
         <Pressable
           onPress={cycleFlash}
           hitSlop={6}
           style={[styles.topPillBtn, flashMode !== 'off' && styles.topPillBtnActive]}
         >
-          <Text style={[styles.topPillText, flashMode !== 'off' && styles.topPillTextActive]}>
-            {flashMode === 'torch' ? 'TORCH' : flashMode === 'on' ? 'FLASH ON' : flashMode === 'auto' ? 'FLASH AUTO' : 'FLASH'}
-          </Text>
+          <Animated.View style={uiRotateStyle}>
+            <Text style={[styles.topPillText, flashMode !== 'off' && styles.topPillTextActive]}>
+              {flashMode === 'torch' ? 'TORCH' : flashMode === 'on' ? 'FLASH ON' : flashMode === 'auto' ? 'FLASH AUTO' : 'FLASH'}
+            </Text>
+          </Animated.View>
         </Pressable>
 
         {/* Quality / Resolution & FPS */}
         <Pressable onPress={() => setQualityModalOpen(true)} hitSlop={6} style={styles.topQualityPill}>
-          <Text numberOfLines={1} style={styles.topQualityPillText}>{selectedQuality.label} ▾</Text>
+          <Animated.View style={uiRotateStyle}>
+            <Text numberOfLines={1} style={styles.topQualityPillText}>{selectedQuality.label} ▾</Text>
+          </Animated.View>
         </Pressable>
 
         {/* Electronic Horizon / Level Toggle */}
@@ -982,14 +1066,18 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
           style={[styles.topPillBtn, levelActive && styles.topPillBtnActive]}
         >
           <View style={[styles.topPillStatusDot, levelActive && (Math.abs(horizonRoll) <= 0.8 ? styles.topPillDotGreen : styles.topPillDotAmber)]} />
-          <Text style={[styles.topPillText, levelActive && styles.topPillTextActive]}>
-            LEVEL {levelActive ? (Math.abs(horizonRoll) <= 0.8 ? 'OK' : `${Math.abs(horizonRoll).toFixed(0)}°`) : 'OFF'}
-          </Text>
+          <Animated.View style={uiRotateStyle}>
+            <Text style={[styles.topPillText, levelActive && styles.topPillTextActive]}>
+              LEVEL {levelActive ? (Math.abs(horizonRoll) <= 0.8 ? 'OK' : `${Math.abs(horizonRoll).toFixed(0)}°`) : 'OFF'}
+            </Text>
+          </Animated.View>
         </Pressable>
 
         {/* HDR */}
         <Pressable onPress={toggleHdr} hitSlop={6} style={[styles.topPillBtn, hdrActive && styles.topPillBtnActive]}>
-          <Text style={[styles.topPillText, hdrActive && styles.topPillTextActive]}>HDR</Text>
+          <Animated.View style={uiRotateStyle}>
+            <Text style={[styles.topPillText, hdrActive && styles.topPillTextActive]}>HDR</Text>
+          </Animated.View>
         </Pressable>
 
         {/* LOG */}
@@ -999,9 +1087,11 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
           hitSlop={6}
           style={[styles.topPillBtn, logActive && styles.topPillBtnActive]}
         >
-          <Text style={[styles.topPillText, logActive && styles.topPillTextActive]}>
-            {logActive ? selectedLogProfile.name.replace(/Sony|ARRI|Canon|DJI/g, '').trim().toUpperCase() : 'LOG'}
-          </Text>
+          <Animated.View style={uiRotateStyle}>
+            <Text style={[styles.topPillText, logActive && styles.topPillTextActive]}>
+              {logActive ? selectedLogProfile.name.replace(/Sony|ARRI|Canon|DJI/g, '').trim().toUpperCase() : 'LOG'}
+            </Text>
+          </Animated.View>
         </Pressable>
 
         {/* One-Go Workflow */}
@@ -1014,7 +1104,9 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
           hitSlop={6}
           style={[styles.topPillBtn, autoOneGoLut && styles.topPillBtnActive]}
         >
-          <Text style={[styles.topPillText, autoOneGoLut && styles.topPillTextActive]}>ONE-GO</Text>
+          <Animated.View style={uiRotateStyle}>
+            <Text style={[styles.topPillText, autoOneGoLut && styles.topPillTextActive]}>ONE-GO</Text>
+          </Animated.View>
         </Pressable>
 
         {/* Composition Grid */}
@@ -1023,9 +1115,11 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
           hitSlop={6}
           style={[styles.topPillBtn, gridType !== 'off' && styles.topPillBtnActive]}
         >
-          <Text style={[styles.topPillText, gridType !== 'off' && styles.topPillTextActive]}>
-            GRID {GRID_OPTIONS.find(g => g.type === gridType)?.icon ?? '3×3'}
-          </Text>
+          <Animated.View style={uiRotateStyle}>
+            <Text style={[styles.topPillText, gridType !== 'off' && styles.topPillTextActive]}>
+              GRID {GRID_OPTIONS.find(g => g.type === gridType)?.icon ?? '3×3'}
+            </Text>
+          </Animated.View>
         </Pressable>
 
         {/* LUT Presets Drawer */}
@@ -1034,14 +1128,18 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
           hitSlop={6}
           style={[styles.topPillBtn, filterDrawerOpen && styles.topPillBtnActive]}
         >
-          <Text style={[styles.topPillText, filterDrawerOpen && styles.topPillTextActive]}>
-            LUT {selectedLut.name.slice(0, 8)}
-          </Text>
+          <Animated.View style={uiRotateStyle}>
+            <Text style={[styles.topPillText, filterDrawerOpen && styles.topPillTextActive]}>
+              LUT {selectedLut.name.slice(0, 8)}
+            </Text>
+          </Animated.View>
         </Pressable>
 
         {/* Settings */}
         <Pressable onPress={() => setSettingsModalOpen(true)} hitSlop={6} style={styles.topPillBtn}>
-          <Text style={styles.topPillText}>SETTING</Text>
+          <Animated.View style={uiRotateStyle}>
+            <Text style={styles.topPillText}>SETTING</Text>
+          </Animated.View>
         </Pressable>
       </ScrollView>
     </View>
@@ -1051,38 +1149,48 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const telemetryBar = (
     <View style={styles.telemetryBar}>
       <Pressable onPress={() => handleTelemetryTap('iso')} style={styles.telemetrySection}>
-        <Text style={[styles.telemetryLabel, activeTelemetryParam === 'iso' && styles.telemetryLabelActive]}>ISO</Text>
-        <Text numberOfLines={1} style={styles.telemetryValue}>{manualIso ?? telemetry?.iso ?? 'AUTO'}</Text>
+        <Animated.View style={uiRotateStyle}>
+          <Text style={[styles.telemetryLabel, activeTelemetryParam === 'iso' && styles.telemetryLabelActive]}>ISO</Text>
+          <Text numberOfLines={1} style={styles.telemetryValue}>{manualIso ?? telemetry?.iso ?? 'AUTO'}</Text>
+        </Animated.View>
       </Pressable>
 
       <Pressable onPress={() => handleTelemetryTap('shutter')} style={styles.telemetrySection}>
-        <Text style={[styles.telemetryLabel, activeTelemetryParam === 'shutter' && styles.telemetryLabelActive]}>S</Text>
-        <Text numberOfLines={1} style={styles.telemetryValue}>
-          {manualShutterMs
-            ? `1/${Math.round(1000 / manualShutterMs)}`
-            : telemetry?.exposureMs
-            ? `1/${Math.round(1000 / telemetry.exposureMs)}`
-            : 'AUTO'}
-        </Text>
+        <Animated.View style={uiRotateStyle}>
+          <Text style={[styles.telemetryLabel, activeTelemetryParam === 'shutter' && styles.telemetryLabelActive]}>S</Text>
+          <Text numberOfLines={1} style={styles.telemetryValue}>
+            {manualShutterMs
+              ? `1/${Math.round(1000 / manualShutterMs)}`
+              : telemetry?.exposureMs
+              ? `1/${Math.round(1000 / telemetry.exposureMs)}`
+              : 'AUTO'}
+          </Text>
+        </Animated.View>
       </Pressable>
 
       <Pressable onPress={() => handleTelemetryTap('ev')} style={styles.telemetrySection}>
-        <Text style={[styles.telemetryLabel, activeTelemetryParam === 'ev' && styles.telemetryLabelActive]}>EV</Text>
-        <Text numberOfLines={1} style={styles.telemetryValue}>
-          {exposureComp >= 0 ? `+${exposureComp.toFixed(1)}` : exposureComp.toFixed(1)}
-        </Text>
+        <Animated.View style={uiRotateStyle}>
+          <Text style={[styles.telemetryLabel, activeTelemetryParam === 'ev' && styles.telemetryLabelActive]}>EV</Text>
+          <Text numberOfLines={1} style={styles.telemetryValue}>
+            {exposureComp >= 0 ? `+${exposureComp.toFixed(1)}` : exposureComp.toFixed(1)}
+          </Text>
+        </Animated.View>
       </Pressable>
 
       <Pressable onPress={() => handleTelemetryTap('wb')} style={styles.telemetrySection}>
-        <Text style={[styles.telemetryLabel, activeTelemetryParam === 'wb' && styles.telemetryLabelActive]}>WB</Text>
-        <Text numberOfLines={1} style={styles.telemetryValue}>{manualWbKelvin ? `${manualWbKelvin}K` : 'AUTO'}</Text>
+        <Animated.View style={uiRotateStyle}>
+          <Text style={[styles.telemetryLabel, activeTelemetryParam === 'wb' && styles.telemetryLabelActive]}>WB</Text>
+          <Text numberOfLines={1} style={styles.telemetryValue}>{manualWbKelvin ? `${manualWbKelvin}K` : 'AUTO'}</Text>
+        </Animated.View>
       </Pressable>
 
       <Pressable onPress={() => handleTelemetryTap('focus')} style={styles.telemetrySection}>
-        <Text style={[styles.telemetryLabel, activeTelemetryParam === 'focus' && styles.telemetryLabelActive]}>MF</Text>
-        <Text numberOfLines={1} style={styles.telemetryValue}>
-          {manualFocus !== null ? (manualFocus === 0 ? '∞' : `${(manualFocus * 100).toFixed(0)}%`) : 'AF-C'}
-        </Text>
+        <Animated.View style={uiRotateStyle}>
+          <Text style={[styles.telemetryLabel, activeTelemetryParam === 'focus' && styles.telemetryLabelActive]}>MF</Text>
+          <Text numberOfLines={1} style={styles.telemetryValue}>
+            {manualFocus !== null ? (manualFocus === 0 ? '∞' : `${(manualFocus * 100).toFixed(0)}%`) : 'AF-C'}
+          </Text>
+        </Animated.View>
       </Pressable>
     </View>
   );
@@ -1271,23 +1379,29 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
               onPress={toggleFocusMode}
               style={[styles.leftBadgePill, focusMode === 'mf' && styles.leftBadgePillActive]}
             >
-              <Text style={[styles.leftBadgeText, focusMode === 'mf' && styles.leftBadgeTextActive]}>
-                {focusMode.toUpperCase()}
-              </Text>
+              <Animated.View style={uiRotateStyle}>
+                <Text style={[styles.leftBadgeText, focusMode === 'mf' && styles.leftBadgeTextActive]}>
+                  {focusMode.toUpperCase()}
+                </Text>
+              </Animated.View>
             </Pressable>
             <Pressable
               onPress={toggleAeLock}
               style={[styles.leftBadgePill, aeLocked && styles.leftBadgePillActive]}
             >
-              <Text style={[styles.leftBadgeText, aeLocked && styles.leftBadgeTextActive]}>
-                {aeLocked ? 'AE-L' : 'AE'}
-              </Text>
+              <Animated.View style={uiRotateStyle}>
+                <Text style={[styles.leftBadgeText, aeLocked && styles.leftBadgeTextActive]}>
+                  {aeLocked ? 'AE-L' : 'AE'}
+                </Text>
+              </Animated.View>
             </Pressable>
             <Pressable
               onPress={toggleRaw}
               style={[styles.leftBadgePill, rawActive && styles.leftBadgePillActive]}
             >
-              <Text style={[styles.leftBadgeText, rawActive && styles.leftBadgeTextActive]}>RAW</Text>
+              <Animated.View style={uiRotateStyle}>
+                <Text style={[styles.leftBadgeText, rawActive && styles.leftBadgeTextActive]}>RAW</Text>
+              </Animated.View>
             </Pressable>
           </View>
 
@@ -1311,9 +1425,11 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
                   }}
                   style={[styles.zoomStepBtn, isActive && styles.zoomStepBtnActive]}
                 >
-                  <Text style={[styles.zoomStepText, isActive && styles.zoomStepTextActive]}>
-                    {step === 0.5 ? '.5x' : `${step}x`}
-                  </Text>
+                  <Animated.View style={uiRotateStyle}>
+                    <Text style={[styles.zoomStepText, isActive && styles.zoomStepTextActive]}>
+                      {step === 0.5 ? '.5x' : `${step}x`}
+                    </Text>
+                  </Animated.View>
                 </Pressable>
               );
             })}
@@ -1403,8 +1519,6 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
               />
             </View>
           )}
-
-          {isLandscape && telemetryBar}
         </View>
       </View>
     </View>
@@ -1412,8 +1526,8 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
 
   // ── Mode bar ──
   const modeBar = (
-    <View style={[styles.modeBarContainer, isLandscape && styles.modeBarLandscape]}>
-      {(['photo', 'video', 'pro'] as CaptureMode[]).map(mode => {
+    <View style={styles.modeBarContainer}>
+      {(['photo', 'video'] as CaptureMode[]).map(mode => {
         const isSelected = captureMode === mode;
         return (
           <Pressable
@@ -1422,9 +1536,11 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
             onPress={() => setCaptureMode(mode)}
             style={[styles.modePill, isSelected && styles.modePillSelected]}
           >
-            <Text style={[styles.modeText, isSelected && styles.modeTextSelected]}>
-              {mode.charAt(0).toUpperCase() + mode.slice(1)}
-            </Text>
+            <Animated.View style={uiRotateStyle}>
+              <Text style={[styles.modeText, isSelected && styles.modeTextSelected]}>
+                {mode.charAt(0).toUpperCase() + mode.slice(1)}
+              </Text>
+            </Animated.View>
           </Pressable>
         );
       })}
@@ -1433,7 +1549,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
 
   // ── Bottom deck: gallery · shutter · flip ──
   const bottomDeck = (
-    <View style={[styles.bottomDeck, isLandscape && styles.bottomDeckLandscape]}>
+    <View style={styles.bottomDeck}>
       <Pressable
         onPress={() => {
           if (lastMediaUri) {
@@ -1450,13 +1566,15 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         }}
         style={styles.galleryThumbnailBtn}
       >
-        {lastMediaUri ? (
-          <Image source={{uri: lastMediaUri}} style={styles.galleryThumbnailImg} />
-        ) : (
-          <View style={styles.galleryPlaceholderBox}>
-            <Text style={styles.galleryPlaceholderText}>REC</Text>
-          </View>
-        )}
+        <Animated.View style={uiRotateStyle}>
+          {lastMediaUri ? (
+            <Image source={{uri: lastMediaUri}} style={styles.galleryThumbnailImg} />
+          ) : (
+            <View style={styles.galleryPlaceholderBox}>
+              <Text style={styles.galleryPlaceholderText}>REC</Text>
+            </View>
+          )}
+        </Animated.View>
       </Pressable>
 
       <Pressable
@@ -1465,13 +1583,11 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         style={[styles.shutterOuterRing, recording && styles.shutterOuterRingRecording, busy && styles.shutterBusy]}
       >
         {recording ? (
-          <View style={styles.recordingSquare} />
+          <Animated.View style={[styles.recordingSquare, uiRotateStyle]} />
         ) : captureMode === 'photo' ? (
-          <View style={styles.shutterPhotoInner} />
-        ) : captureMode === 'pro' ? (
-          <View style={styles.shutterProInner} />
+          <Animated.View style={[styles.shutterPhotoInner, uiRotateStyle]} />
         ) : (
-          <View style={styles.shutterVideoInner} />
+          <Animated.View style={[styles.shutterVideoInner, uiRotateStyle]} />
         )}
       </Pressable>
 
@@ -1480,7 +1596,9 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         disabled={recording}
         style={[styles.flipCameraBtn, recording && styles.disabledBtn]}
       >
-        <Text style={styles.flipCameraIcon}>FLIP</Text>
+        <Animated.View style={uiRotateStyle}>
+          <Text style={styles.flipCameraIcon}>FLIP</Text>
+        </Animated.View>
       </Pressable>
     </View>
   );
@@ -1504,73 +1622,19 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     showToast(`ONE-GO: ${selectedLut.name.toUpperCase()} APPLIED & SAVED`);
   };
 
-  const handleResetAllDefaults = async () => {
-    setManualIso(null);
-    setManualShutterMs(null);
-    setManualWbKelvin(null);
-    setManualFocus(null);
-    setExposureComp(0);
-    setZoomFactor(1);
-    zoomFactorRef.current = 1;
-    try { await CameraAPI.setZoom(1); } catch {}
-    try { await CameraAPI.resetFocus(); } catch {}
-    setFocusBox(null);
-    setAeLocked(false);
-    setFlashMode('off');
-    setLogActive(false);
-    setSelectedLogProfile(CINEMA_LOG_PROFILES[0]);
-    setActiveFilter(CAPCUT_FILTER_PRESETS[0]);
-    setSelectedLut(CINEMA_LUT_PRESETS[0]);
-    appliedLutRef.current = CINEMA_LUT_PRESETS[0];
-    setGridType('thirds');
-    setLevelActive(true);
-    setHistogramActive(true);
-    setZebrasActive(false);
-    setPeakingActive(false);
-    setFalseColorActive(false);
-    setTimerSetting(0);
-    await syncManualControls({
-      filter: CAPCUT_FILTER_PRESETS[0],
-      iso: null,
-      shutterMs: null,
-      wb: null,
-      focus: null,
-      ev: 0,
-      flash: 'off',
-      aeLock: false,
-      log: false,
-      logProfile: 'off',
-    });
-    setSettingsModalOpen(false);
-    showToast('ALL SETTINGS RESET TO FACTORY DEFAULTS');
-  };
-
   return (
     <View style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor="transparent" translucent hidden={isLandscape} />
+      <StatusBar barStyle="light-content" backgroundColor="transparent" translucent />
 
-      {isLandscape ? (
-        <View style={styles.landscapeRoot}>
-          <View style={styles.landscapeMain}>
-            {topBar}
-            {viewfinder}
-          </View>
-          <View style={[styles.landscapeRail, {paddingBottom: bottomInset}]}>
-            {modeBar}
-            {bottomDeck}
-          </View>
+      <View style={[styles.portraitRoot, {paddingTop: 0}]}>
+        {topBar}
+        {viewfinder}
+        <View style={[styles.bottomPanel, {paddingBottom: bottomInset}]}>
+          {telemetryBar}
+          {modeBar}
+          {bottomDeck}
         </View>
-      ) : (
-        <View style={[styles.portraitRoot, {paddingTop: 0}]}>
-          {topBar}
-          {viewfinder}
-          <View style={[styles.bottomPanel, {paddingBottom: bottomInset}]}>
-            {telemetryBar}
-            {modeBar}
-            {bottomDeck}
-          </View>
-        </View>
-      )}
+      </View>
 
       {/* HARDWARE RESOLUTION & FPS SELECTOR MODAL */}
       <Modal
@@ -1622,6 +1686,10 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         <Pressable style={styles.modalBackdrop} onPress={() => setSettingsModalOpen(false)}>
           <Pressable style={[styles.modalCard, {paddingBottom: 20 + bottomInset}]} onPress={() => {}}>
             <Text style={styles.modalTitle}>Pro Camera & Composition Tools</Text>
+
+            <Pressable onPress={handleResetAllDefaults} style={styles.resetModalBtn}>
+              <Text style={styles.resetModalBtnText}>↺ RESET ALL SETTINGS TO DEFAULT</Text>
+            </Pressable>
 
             <ScrollView style={{maxHeight: modalListMax}}>
               <View style={styles.settingsSectionHeader}>
@@ -2491,6 +2559,10 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(244, 180, 0, 0.22)',
     borderColor: '#F4B400',
   },
+  topPillBtnReset: {
+    backgroundColor: 'rgba(255, 68, 68, 0.18)',
+    borderColor: 'rgba(255, 68, 68, 0.6)',
+  },
   topPillText: {
     color: 'rgba(255, 255, 255, 0.85)',
     fontSize: 11,
@@ -2500,6 +2572,26 @@ const styles = StyleSheet.create({
   topPillTextActive: {
     color: '#F4B400',
     fontWeight: '800',
+  },
+  topPillTextReset: {
+    color: '#FF7777',
+    fontWeight: '800',
+  },
+  resetModalBtn: {
+    backgroundColor: 'rgba(255, 68, 68, 0.15)',
+    borderColor: '#FF5555',
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingVertical: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 14,
+  },
+  resetModalBtnText: {
+    color: '#FF6666',
+    fontSize: 13,
+    fontWeight: '800',
+    letterSpacing: 0.6,
   },
   topQualityPill: {
     minHeight: 32,
