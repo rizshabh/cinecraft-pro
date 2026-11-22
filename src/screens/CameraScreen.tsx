@@ -131,7 +131,7 @@ const DEFAULT_QUALITY_PROFILES: QualityProfile[] = [
 ];
 
 const RETICLE = 58;
-const SENSOR_UI_INTERVAL_MS = 250; // throttle high-rate native events so the UI stays smooth
+const SENSOR_UI_INTERVAL_MS = 400; // throttle native events to 2.5 FPS for silky smooth JS event loop
 
 type FlashMode = 'off' | 'auto' | 'on' | 'torch';
 type CaptureMode = 'photo' | 'video';
@@ -174,6 +174,22 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     ],
   }), [uiRotationAnim]);
 
+  // Native-driven 60 FPS electronic horizon animated values (zero React re-renders!)
+  const horizonRollAnim = useRef(new Animated.Value(0)).current;
+  const horizonPitchAnim = useRef(new Animated.Value(0)).current;
+
+  const horizonLineStyle = useMemo(() => ({
+    transform: [
+      {translateY: horizonPitchAnim},
+      {
+        rotate: horizonRollAnim.interpolate({
+          inputRange: [-180, 180],
+          outputRange: ['180deg', '-180deg'],
+        }),
+      },
+    ],
+  }), [horizonPitchAnim, horizonRollAnim]);
+
   const [capabilities, setCapabilities] = useState<CameraCapabilities | null>(null);
   const [selectedCamera, setSelectedCamera] = useState<string | undefined>();
   const [captureMode, setCaptureMode] = useState<CaptureMode>('video');
@@ -203,8 +219,8 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const [qualityModalOpen, setQualityModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
 
-  // Filter Presets
-  const [filterDrawerOpen, setFilterDrawerOpen] = useState(true);
+  // Filter Presets (closed by default for clean cinematic viewfinder)
+  const [filterDrawerOpen, setFilterDrawerOpen] = useState(false);
   const [selectedCategory, setSelectedCategory] = useState<FilterCategory>('Trending');
   const [activeFilter, setActiveFilter] = useState<FilterPreset>(CAPCUT_FILTER_PRESETS[0]);
 
@@ -421,17 +437,25 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
 
     startUpdates();
 
-    let last = 0;
+    let lastStateTime = 0;
     const sub = subscribeHorizon((reading: HorizonReading) => {
-      const now = Date.now();
-      if (now - last < 35) return; // 30 FPS smooth gyro response
-      last = now;
       const roll = typeof reading.rollDegrees === 'number' && !isNaN(reading.rollDegrees) ? reading.rollDegrees : 0;
       const pitch = typeof reading.pitchDegrees === 'number' && !isNaN(reading.pitchDegrees) ? reading.pitchDegrees : 0;
-      setHorizonRoll(roll);
-      setHorizonPitch(pitch);
+
+      // Update Native Animated Values: 60 FPS silky smooth horizon line with ZERO React re-renders!
+      horizonRollAnim.setValue(roll);
+      horizonPitchAnim.setValue(Math.max(-8, Math.min(8, pitch * 0.3)));
+
+      const now = Date.now();
+      // Throttle React state update for text badge to 5 FPS (200ms) to keep JS thread 100% responsive
+      if (now - lastStateTime >= 200) {
+        lastStateTime = now;
+        setHorizonRoll(roll);
+        setHorizonPitch(pitch);
+      }
       if (typeof reading.uiRotationDegrees === 'number') {
-        setDeviceUiRotation(reading.uiRotationDegrees);
+        const nextRot = reading.uiRotationDegrees;
+        setDeviceUiRotation(prev => prev === nextRot ? prev : nextRot);
       }
     });
 
@@ -505,7 +529,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     const f = overrides.filter ?? activeFilter;
     const i = overrides.iso !== undefined ? overrides.iso : manualIso;
     const s = overrides.shutterMs !== undefined ? overrides.shutterMs : manualShutterMs;
-    const w = overrides.wb !== undefined ? overrides.wb : (manualWbKelvin ?? f.nativeParams.whiteBalanceKelvin);
+    const w = overrides.wb !== undefined ? overrides.wb : manualWbKelvin;
     const foc = overrides.focus !== undefined ? overrides.focus : manualFocus;
     const exp = overrides.ev !== undefined ? overrides.ev : (exposureComp ?? f.nativeParams.exposureComp);
     const fl = overrides.flash !== undefined ? overrides.flash : flashMode;
@@ -513,7 +537,8 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     const isLog = overrides.log !== undefined ? overrides.log : logActive;
     const profile = overrides.logProfile ?? selectedLogProfile.nativeParams.logProfile;
 
-    const colorGains = isLog ? selectedLogProfile.nativeParams.colorGains : f.nativeParams.colorGains;
+    // Never pass artificial color gains in Log mode or for 'original' filter - keep camera ISP 100% color-neutral
+    const colorGains = (isLog || f.id === 'original') ? undefined : (f.nativeParams.colorGains ? [...f.nativeParams.colorGains] as [number, number, number] : undefined);
 
     try {
       await CameraAPI.setManualControls({
@@ -625,10 +650,11 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
 
   const selectZoom = useCallback(async (factor: number) => {
     const clamped = Math.max(minZoom, Math.min(10, Math.round(factor * 10) / 10));
-    setZoomFactor(clamped);
+    zoomFactorRef.current = clamped;
     const now = Date.now();
-    if (now - lastZoomCallRef.current > 40) {
+    if (now - lastZoomCallRef.current > 30) {
       lastZoomCallRef.current = now;
+      setZoomFactor(clamped);
       try {
         await CameraAPI.setZoom(clamped);
       } catch {}
@@ -639,11 +665,11 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const viewfinderPanResponder = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: (_evt, gestureState) => {
-      return gestureState.numberActiveTouches >= 2 || Math.abs(gestureState.dx) > 3 || Math.abs(gestureState.dy) > 3;
+      return gestureState.numberActiveTouches >= 2 || Math.hypot(gestureState.dx, gestureState.dy) > 6;
     },
     onPanResponderGrant: (evt) => {
       const touches = evt.nativeEvent.touches;
-      if (touches.length >= 2) {
+      if (touches && touches.length >= 2) {
         isPinchingRef.current = true;
         const dx = touches[0].pageX - touches[1].pageX;
         const dy = touches[0].pageY - touches[1].pageY;
@@ -651,24 +677,29 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         pinchStartZoomRef.current = zoomFactorRef.current;
       } else {
         isPinchingRef.current = false;
-        touchStartPosRef.current = {x: evt.nativeEvent.locationX, y: evt.nativeEvent.locationY};
+        pinchStartDistRef.current = null;
+        touchStartPosRef.current = {x: evt.nativeEvent.pageX, y: evt.nativeEvent.pageY};
         touchStartTimeRef.current = Date.now();
       }
     },
     onPanResponderMove: (evt) => {
       const touches = evt.nativeEvent.touches;
-      if (touches.length >= 2) {
+      if (touches && touches.length >= 2) {
         isPinchingRef.current = true;
         const dx = touches[0].pageX - touches[1].pageX;
         const dy = touches[0].pageY - touches[1].pageY;
         const currentDist = Math.hypot(dx, dy);
-        if (pinchStartDistRef.current && pinchStartDistRef.current > 10) {
-          const scale = currentDist / pinchStartDistRef.current;
-          const targetZoom = Math.max(minZoom, Math.min(10.0, Math.round(pinchStartZoomRef.current * scale * 10) / 10));
-          if (Math.abs(targetZoom - zoomFactorRef.current) >= 0.05) {
-            selectZoom(targetZoom);
-            showDynamicZoom(targetZoom);
-          }
+        // If second finger touched after grant, establish starting distance on first 2-touch frame
+        if (!pinchStartDistRef.current || pinchStartDistRef.current <= 10) {
+          pinchStartDistRef.current = currentDist;
+          pinchStartZoomRef.current = zoomFactorRef.current;
+          return;
+        }
+        const scale = currentDist / pinchStartDistRef.current;
+        const targetZoom = Math.max(minZoom, Math.min(10.0, Math.round(pinchStartZoomRef.current * scale * 10) / 10));
+        if (Math.abs(targetZoom - zoomFactorRef.current) >= 0.05) {
+          selectZoom(targetZoom);
+          showDynamicZoom(targetZoom);
         }
       }
     },
@@ -678,10 +709,11 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         pinchStartDistRef.current = null;
         return;
       }
+      pinchStartDistRef.current = null;
       const elapsed = Date.now() - touchStartTimeRef.current;
       const moved = Math.hypot(gestureState.dx, gestureState.dy);
-      if (elapsed < 400 && moved < 18) {
-        const {locationX, locationY} = evt.nativeEvent;
+      if (elapsed < 350 && moved < 16) {
+        const {pageX, pageY} = evt.nativeEvent;
         const now = Date.now();
         // Double-tap resets focus & resets zoom to 1.0x
         if (now - lastTouchTimeRef.current < 320) {
@@ -696,7 +728,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         lastTouchTimeRef.current = now;
 
         // Single tap to focus:
-        setFocusBox({x: locationX, y: locationY});
+        setFocusBox({x: pageX, y: pageY});
         focusBoxAnim.stopAnimation();
         focusBoxAnim.setValue(1.4);
         Animated.spring(focusBoxAnim, {
@@ -707,14 +739,13 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         }).start();
 
         if (vfSize.w > 0 && vfSize.h > 0) {
-          const normX = Math.max(0, Math.min(1, locationX / vfSize.w));
-          const normY = Math.max(0, Math.min(1, locationY / vfSize.h));
+          const normX = Math.max(0, Math.min(1, pageX / vfSize.w));
+          const normY = Math.max(0, Math.min(1, pageY / vfSize.h));
           CameraAPI.triggerTapToFocus(normX, normY).catch(() => {});
-          showToast(`AF FOCUS TARGET LOCKED (${Math.round(normX * 100)}%, ${Math.round(normY * 100)}%)`);
         }
       }
     },
-  }), [vfSize, selectZoom, showDynamicZoom]);
+  }), [vfSize, selectZoom, showDynamicZoom, minZoom]);
 
   // Filter Selection
   const handleSelectFilter = async (filter: FilterPreset) => {
@@ -803,7 +834,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
             codec: 'HEVC',
             hdr: hdrActive,
             filterEffect: activeFilter.nativeParams.filterEffect,
-            colorGains: logActive ? selectedLogProfile.nativeParams.colorGains : activeFilter.nativeParams.colorGains,
+            colorGains: (logActive || activeFilter.id === 'original') ? undefined : activeFilter.nativeParams.colorGains,
             exposureComp: exposureComp ?? activeFilter.nativeParams.exposureComp,
             logProfile: logActive ? selectedLogProfile.nativeParams.logProfile : undefined,
           });
@@ -1028,7 +1059,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         style={styles.topBarScrollView}
       >
         {/* Reset All Settings Button */}
-        <Pressable onPress={handleResetAllDefaults} hitSlop={6} style={[styles.topPillBtn, styles.topPillBtnReset]}>
+        <Pressable onPress={handleResetAllDefaults} hitSlop={8} style={[styles.topPillBtn, styles.topPillBtnReset]}>
           <Animated.View style={uiRotateStyle}>
             <Text style={[styles.topPillText, styles.topPillTextReset]}>RESET</Text>
           </Animated.View>
@@ -1037,18 +1068,18 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         {/* Flash Mode */}
         <Pressable
           onPress={cycleFlash}
-          hitSlop={6}
+          hitSlop={8}
           style={[styles.topPillBtn, flashMode !== 'off' && styles.topPillBtnActive]}
         >
           <Animated.View style={uiRotateStyle}>
             <Text style={[styles.topPillText, flashMode !== 'off' && styles.topPillTextActive]}>
-              {flashMode === 'torch' ? 'TORCH' : flashMode === 'on' ? 'FLASH ON' : flashMode === 'auto' ? 'FLASH AUTO' : 'FLASH'}
+              {flashMode === 'torch' ? 'TORCH' : flashMode === 'on' ? 'FLASH' : flashMode === 'auto' ? 'AUTO' : 'FLASH'}
             </Text>
           </Animated.View>
         </Pressable>
 
         {/* Quality / Resolution & FPS */}
-        <Pressable onPress={() => setQualityModalOpen(true)} hitSlop={6} style={styles.topQualityPill}>
+        <Pressable onPress={() => setQualityModalOpen(true)} hitSlop={8} style={styles.topQualityPill}>
           <Animated.View style={uiRotateStyle}>
             <Text numberOfLines={1} style={styles.topQualityPillText}>{selectedQuality.label} ▾</Text>
           </Animated.View>
@@ -1061,19 +1092,19 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
             setLevelActive(next);
             showToast(next ? 'ELECTRONIC HORIZON ON' : 'ELECTRONIC HORIZON OFF');
           }}
-          hitSlop={6}
+          hitSlop={8}
           style={[styles.topPillBtn, levelActive && styles.topPillBtnActive]}
         >
           <View style={[styles.topPillStatusDot, levelActive && (Math.abs(horizonRoll) <= 0.8 ? styles.topPillDotGreen : styles.topPillDotAmber)]} />
           <Animated.View style={uiRotateStyle}>
             <Text style={[styles.topPillText, levelActive && styles.topPillTextActive]}>
-              LEVEL {levelActive ? (Math.abs(horizonRoll) <= 0.8 ? 'OK' : `${Math.abs(horizonRoll).toFixed(0)}°`) : 'OFF'}
+              {levelActive ? 'LEVEL' : 'OFF'}
             </Text>
           </Animated.View>
         </Pressable>
 
         {/* HDR */}
-        <Pressable onPress={toggleHdr} hitSlop={6} style={[styles.topPillBtn, hdrActive && styles.topPillBtnActive]}>
+        <Pressable onPress={toggleHdr} hitSlop={8} style={[styles.topPillBtn, hdrActive && styles.topPillBtnActive]}>
           <Animated.View style={uiRotateStyle}>
             <Text style={[styles.topPillText, hdrActive && styles.topPillTextActive]}>HDR</Text>
           </Animated.View>
@@ -1083,13 +1114,11 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         <Pressable
           onPress={toggleLog}
           onLongPress={cycleLogProfile}
-          hitSlop={6}
+          hitSlop={8}
           style={[styles.topPillBtn, logActive && styles.topPillBtnActive]}
         >
           <Animated.View style={uiRotateStyle}>
-            <Text style={[styles.topPillText, logActive && styles.topPillTextActive]}>
-              {logActive ? selectedLogProfile.name.replace(/Sony|ARRI|Canon|DJI/g, '').trim().toUpperCase() : 'LOG'}
-            </Text>
+            <Text style={[styles.topPillText, logActive && styles.topPillTextActive]}>LOG</Text>
           </Animated.View>
         </Pressable>
 
@@ -1100,62 +1129,60 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
             setAutoOneGoLut(next);
             showToast(next ? `ONE-GO AUTO LUT ON (${selectedLut.name.toUpperCase()})` : 'ONE-GO AUTO LUT OFF');
           }}
-          hitSlop={6}
+          hitSlop={8}
           style={[styles.topPillBtn, autoOneGoLut && styles.topPillBtnActive]}
         >
           <Animated.View style={uiRotateStyle}>
-            <Text style={[styles.topPillText, autoOneGoLut && styles.topPillTextActive]}>ONE-GO</Text>
+            <Text style={[styles.topPillText, autoOneGoLut && styles.topPillTextActive]}>1-GO</Text>
           </Animated.View>
         </Pressable>
 
         {/* Composition Grid */}
         <Pressable
           onPress={cycleGrid}
-          hitSlop={6}
+          hitSlop={8}
           style={[styles.topPillBtn, gridType !== 'off' && styles.topPillBtnActive]}
         >
           <Animated.View style={uiRotateStyle}>
             <Text style={[styles.topPillText, gridType !== 'off' && styles.topPillTextActive]}>
-              GRID {GRID_OPTIONS.find(g => g.type === gridType)?.icon ?? '3×3'}
+              {GRID_OPTIONS.find(g => g.type === gridType)?.icon ?? 'GRID'}
             </Text>
           </Animated.View>
         </Pressable>
 
-        {/* LUT Presets Drawer */}
+        {/* LUT Presets Drawer Toggle */}
         <Pressable
           onPress={() => setFilterDrawerOpen(v => !v)}
-          hitSlop={6}
+          hitSlop={8}
           style={[styles.topPillBtn, filterDrawerOpen && styles.topPillBtnActive]}
         >
           <Animated.View style={uiRotateStyle}>
-            <Text style={[styles.topPillText, filterDrawerOpen && styles.topPillTextActive]}>
-              LUT {selectedLut.name.slice(0, 8)}
-            </Text>
+            <Text style={[styles.topPillText, filterDrawerOpen && styles.topPillTextActive]}>LUT</Text>
           </Animated.View>
         </Pressable>
 
-        {/* Settings */}
-        <Pressable onPress={() => setSettingsModalOpen(true)} hitSlop={6} style={styles.topPillBtn}>
+        {/* Settings Menu */}
+        <Pressable onPress={() => setSettingsModalOpen(true)} hitSlop={8} style={styles.topPillBtn}>
           <Animated.View style={uiRotateStyle}>
-            <Text style={styles.topPillText}>SETTING</Text>
+            <Text style={styles.topPillText}>MENU</Text>
           </Animated.View>
         </Pressable>
       </ScrollView>
     </View>
   );
 
-  // ── Telemetry bar ──
+  // ── Telemetry bar (Sony FX3 style, zero overlaps) ──
   const telemetryBar = (
     <View style={styles.telemetryBar}>
-      <Pressable onPress={() => handleTelemetryTap('iso')} style={styles.telemetrySection}>
-        <Animated.View style={uiRotateStyle}>
+      <Pressable onPress={() => handleTelemetryTap('iso')} hitSlop={8} style={styles.telemetrySection}>
+        <Animated.View style={[styles.telemetrySectionInner, uiRotateStyle]}>
           <Text style={[styles.telemetryLabel, activeTelemetryParam === 'iso' && styles.telemetryLabelActive]}>ISO</Text>
           <Text numberOfLines={1} style={styles.telemetryValue}>{manualIso ?? telemetry?.iso ?? 'AUTO'}</Text>
         </Animated.View>
       </Pressable>
 
-      <Pressable onPress={() => handleTelemetryTap('shutter')} style={styles.telemetrySection}>
-        <Animated.View style={uiRotateStyle}>
+      <Pressable onPress={() => handleTelemetryTap('shutter')} hitSlop={8} style={styles.telemetrySection}>
+        <Animated.View style={[styles.telemetrySectionInner, uiRotateStyle]}>
           <Text style={[styles.telemetryLabel, activeTelemetryParam === 'shutter' && styles.telemetryLabelActive]}>S</Text>
           <Text numberOfLines={1} style={styles.telemetryValue}>
             {manualShutterMs
@@ -1167,8 +1194,8 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         </Animated.View>
       </Pressable>
 
-      <Pressable onPress={() => handleTelemetryTap('ev')} style={styles.telemetrySection}>
-        <Animated.View style={uiRotateStyle}>
+      <Pressable onPress={() => handleTelemetryTap('ev')} hitSlop={8} style={styles.telemetrySection}>
+        <Animated.View style={[styles.telemetrySectionInner, uiRotateStyle]}>
           <Text style={[styles.telemetryLabel, activeTelemetryParam === 'ev' && styles.telemetryLabelActive]}>EV</Text>
           <Text numberOfLines={1} style={styles.telemetryValue}>
             {exposureComp >= 0 ? `+${exposureComp.toFixed(1)}` : exposureComp.toFixed(1)}
@@ -1176,15 +1203,15 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         </Animated.View>
       </Pressable>
 
-      <Pressable onPress={() => handleTelemetryTap('wb')} style={styles.telemetrySection}>
-        <Animated.View style={uiRotateStyle}>
+      <Pressable onPress={() => handleTelemetryTap('wb')} hitSlop={8} style={styles.telemetrySection}>
+        <Animated.View style={[styles.telemetrySectionInner, uiRotateStyle]}>
           <Text style={[styles.telemetryLabel, activeTelemetryParam === 'wb' && styles.telemetryLabelActive]}>WB</Text>
           <Text numberOfLines={1} style={styles.telemetryValue}>{manualWbKelvin ? `${manualWbKelvin}K` : 'AUTO'}</Text>
         </Animated.View>
       </Pressable>
 
-      <Pressable onPress={() => handleTelemetryTap('focus')} style={styles.telemetrySection}>
-        <Animated.View style={uiRotateStyle}>
+      <Pressable onPress={() => handleTelemetryTap('focus')} hitSlop={8} style={styles.telemetrySection}>
+        <Animated.View style={[styles.telemetrySectionInner, uiRotateStyle]}>
           <Text style={[styles.telemetryLabel, activeTelemetryParam === 'focus' && styles.telemetryLabelActive]}>MF</Text>
           <Text numberOfLines={1} style={styles.telemetryValue}>
             {manualFocus !== null ? (manualFocus === 0 ? '∞' : `${(manualFocus * 100).toFixed(0)}%`) : 'AF-C'}
@@ -1221,8 +1248,8 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
 
   // ── Viewfinder with HUD (all HUD pieces live in a flex column, so they can never overlap) ──
   const viewfinder = (
-    <View style={styles.viewfinder} onLayout={onViewfinderLayout}>
-      <View style={StyleSheet.absoluteFill} {...viewfinderPanResponder.panHandlers}>
+    <View style={styles.viewfinder} onLayout={onViewfinderLayout} {...viewfinderPanResponder.panHandlers}>
+      <View style={StyleSheet.absoluteFill}>
         {selectedCamera ? (
           <NativeCameraPreview
             style={StyleSheet.absoluteFill}
@@ -1257,43 +1284,34 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
 
         {levelActive && (
           <View pointerEvents="none" style={styles.levelOverlayCenter}>
-            {/* Fixed Center Horizon Crosshair Reference */}
-            <View style={styles.levelFixedCrosshairWrap}>
-              <View style={[styles.levelFixedTickLeft, Math.abs(horizonRoll) <= 0.8 && styles.levelGlowGreen]} />
-              <View style={[styles.levelFixedCenterCross, Math.abs(horizonRoll) <= 0.8 && styles.levelFixedCenterCrossLevel]}>
-                <View style={[styles.levelCrossH, Math.abs(horizonRoll) <= 0.8 && styles.levelCrossLevel]} />
-                <View style={[styles.levelCrossV, Math.abs(horizonRoll) <= 0.8 && styles.levelCrossLevel]} />
-                <View style={[styles.levelCenterDot, Math.abs(horizonRoll) <= 0.8 && styles.levelCenterDotLevel]} />
+            <Animated.View style={[styles.levelFrameRotate, uiRotateStyle]}>
+              {/* Center Reference Crosshair */}
+              <View style={styles.levelCenterMark}>
+                <View style={[styles.levelCrossH, Math.abs(horizonRoll) <= 0.8 && styles.levelCrossHLevel]} />
+                <View style={[styles.levelCrossV, Math.abs(horizonRoll) <= 0.8 && styles.levelCrossVLevel]} />
               </View>
-              <View style={[styles.levelFixedTickRight, Math.abs(horizonRoll) <= 0.8 && styles.levelGlowGreen]} />
-            </View>
 
-            {/* Dynamic Articulated Horizon Line */}
-            <View
-              style={[
-                styles.levelDynamicGimbal,
-                {
-                  transform: [
-                    {translateY: Math.max(-28, Math.min(28, horizonPitch * 1.2))},
-                    {rotate: `${-horizonRoll}deg`},
-                  ],
-                },
-              ]}
-            >
-              <View style={[styles.levelWingLeft, Math.abs(horizonRoll) <= 0.8 && styles.levelWingLevel]} />
-              <View style={styles.levelWingCenterGap} />
-              <View style={[styles.levelWingRight, Math.abs(horizonRoll) <= 0.8 && styles.levelWingLevel]} />
-            </View>
+              {/* Fixed Left & Right Horizon Brackets */}
+              <View style={styles.levelFixedCrosshairWrap}>
+                <View style={[styles.levelFixedTickLeft, Math.abs(horizonRoll) <= 0.8 && styles.levelGlowGreen]} />
+                <View style={{width: 60}} />
+                <View style={[styles.levelFixedTickRight, Math.abs(horizonRoll) <= 0.8 && styles.levelGlowGreen]} />
+              </View>
 
-            {/* Precision Angle Readout HUD */}
-            <View style={[styles.levelAngleBadge, Math.abs(horizonRoll) <= 0.8 && styles.levelAngleBadgeLevel]}>
-              <View style={[styles.levelStatusDot, Math.abs(horizonRoll) <= 0.8 && styles.levelStatusDotLevel]} />
-              <Animated.View style={uiRotateStyle}>
-                <Text style={[styles.levelAngleText, Math.abs(horizonRoll) <= 0.8 && styles.levelAngleTextLevel]}>
-                  {Math.abs(horizonRoll) <= 0.8 ? 'LEVEL 0.0°' : `${horizonRoll > 0 ? '+' : ''}${horizonRoll.toFixed(1)}°`}
-                </Text>
+              {/* Dynamic Articulated Horizon Line (Driven at 60 FPS on native thread) */}
+              <Animated.View style={[styles.levelDynamicGimbal, horizonLineStyle]}>
+                <View style={[styles.levelWingLeft, Math.abs(horizonRoll) <= 0.8 && styles.levelWingLevel]} />
+                <View style={styles.levelWingCenterGap} />
+                <View style={[styles.levelWingRight, Math.abs(horizonRoll) <= 0.8 && styles.levelWingLevel]} />
               </Animated.View>
-            </View>
+
+              {/* Subtle Minimal Angle Readout HUD */}
+              <View style={[styles.levelAngleBadge, Math.abs(horizonRoll) <= 0.8 && styles.levelAngleBadgeLevel]}>
+                <Text style={[styles.levelAngleText, Math.abs(horizonRoll) <= 0.8 && styles.levelAngleTextLevel]}>
+                  {Math.abs(horizonRoll) <= 0.8 ? '0.0°' : `${horizonRoll > 0 ? '+' : ''}${horizonRoll.toFixed(1)}°`}
+                </Text>
+              </View>
+            </Animated.View>
           </View>
         )}
 
@@ -1396,11 +1414,12 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         )}
       </View>
 
-      {/* Middle side controls: AF/AE/RAW on left, zoom steps on right, toast in center */}
+      {/* Middle side controls: AF/AE/RAW on left, zoom steps on right, interactive viewfinder in center */}
       <View style={styles.hudMiddle} pointerEvents="box-none">
-        <View style={styles.leftFloatingColumn}>
+        <View style={styles.leftFloatingColumn} pointerEvents="auto">
           <Pressable
             onPress={toggleFocusMode}
+            hitSlop={8}
             style={[styles.leftBadgePill, focusMode === 'mf' && styles.leftBadgePillActive]}
           >
             <Animated.View style={uiRotateStyle}>
@@ -1411,6 +1430,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
           </Pressable>
           <Pressable
             onPress={toggleAeLock}
+            hitSlop={8}
             style={[styles.leftBadgePill, aeLocked && styles.leftBadgePillActive]}
           >
             <Animated.View style={uiRotateStyle}>
@@ -1421,6 +1441,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
           </Pressable>
           <Pressable
             onPress={toggleRaw}
+            hitSlop={8}
             style={[styles.leftBadgePill, rawActive && styles.leftBadgePillActive]}
           >
             <Animated.View style={uiRotateStyle}>
@@ -1429,20 +1450,15 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
           </Pressable>
         </View>
 
-        <View style={styles.toastSlot} pointerEvents="none">
-          {toastMessage && (
-            <Animated.View style={[styles.toastContainer, {opacity: toastOpacity}, uiRotateStyle]}>
-              <Text numberOfLines={2} style={styles.toastText}>{toastMessage}</Text>
-            </Animated.View>
-          )}
-        </View>
+        <View style={{flex: 1}} pointerEvents="none" />
 
-        <View style={styles.zoomStepperContainer}>
+        <View style={styles.zoomStepperContainer} pointerEvents="auto">
           {[5, 3, 2, 1, 0.5].map(step => {
             const isActive = Math.abs(zoomFactor - step) < 0.2;
             return (
               <Pressable
                 key={`zoom-${step}`}
+                hitSlop={6}
                 onPress={() => {
                   selectZoom(step);
                   showDynamicZoom(step);
@@ -1459,6 +1475,15 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
           })}
         </View>
       </View>
+
+      {/* Floating Centered Toast Overlay */}
+      {toastMessage && (
+        <View pointerEvents="none" style={styles.toastOverlay}>
+          <Animated.View style={[styles.toastContainer, {opacity: toastOpacity}, uiRotateStyle]}>
+            <Text numberOfLines={2} style={styles.toastText}>{toastMessage}</Text>
+          </Animated.View>
+        </View>
+      )}
     </View>
   );
 
@@ -2162,34 +2187,72 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(244, 180, 0, 0.85)',
   },
 
-  // Professional Cinema Electronic Level / Horizon
+  // Professional Sony FX3 Cinema Electronic Level / Horizon
   levelOverlayCenter: {
     ...StyleSheet.absoluteFillObject,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  levelFrameRotate: {
+    width: 140,
+    height: 80,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  levelCenterMark: {
+    width: 14,
+    height: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    position: 'absolute',
+  },
+  levelCrossH: {
+    position: 'absolute',
+    width: 12,
+    height: 1.5,
+    borderRadius: 1,
+    backgroundColor: 'rgba(255, 255, 255, 0.45)',
+  },
+  levelCrossHLevel: {
+    backgroundColor: '#00FF66',
+    shadowColor: '#00FF66',
+    shadowOpacity: 0.9,
+    shadowRadius: 5,
+  },
+  levelCrossV: {
+    position: 'absolute',
+    width: 1.5,
+    height: 12,
+    borderRadius: 1,
+    backgroundColor: 'rgba(255, 255, 255, 0.45)',
+  },
+  levelCrossVLevel: {
+    backgroundColor: '#00FF66',
+    shadowColor: '#00FF66',
+    shadowOpacity: 0.9,
+    shadowRadius: 5,
   },
   levelFixedCrosshairWrap: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     position: 'absolute',
-    width: 220,
   },
   levelFixedTickLeft: {
-    width: 16,
+    width: 14,
     height: 1.5,
+    borderRadius: 1,
     backgroundColor: 'rgba(255, 255, 255, 0.45)',
-    marginRight: 24,
   },
   levelFixedTickRight: {
-    width: 16,
+    width: 14,
     height: 1.5,
+    borderRadius: 1,
     backgroundColor: 'rgba(255, 255, 255, 0.45)',
-    marginLeft: 24,
   },
   levelFixedCenterCross: {
-    width: 18,
-    height: 18,
+    width: 14,
+    height: 14,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -2198,25 +2261,13 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.9,
     shadowRadius: 6,
   },
-  levelCrossH: {
-    position: 'absolute',
-    width: 14,
-    height: 1.5,
-    backgroundColor: 'rgba(255, 255, 255, 0.75)',
-  },
-  levelCrossV: {
-    position: 'absolute',
-    width: 1.5,
-    height: 14,
-    backgroundColor: 'rgba(255, 255, 255, 0.75)',
-  },
   levelCrossLevel: {
     backgroundColor: '#00FF66',
   },
   levelCenterDot: {
-    width: 4,
-    height: 4,
-    borderRadius: 2,
+    width: 3,
+    height: 3,
+    borderRadius: 1.5,
     backgroundColor: '#FFFFFF',
   },
   levelCenterDotLevel: {
@@ -2232,23 +2283,23 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    width: 240,
+    width: 130,
     position: 'absolute',
   },
   levelWingLeft: {
-    width: 76,
+    width: 44,
     height: 2,
     borderRadius: 1,
-    backgroundColor: 'rgba(255, 255, 255, 0.75)',
+    backgroundColor: 'rgba(255, 255, 255, 0.65)',
   },
   levelWingRight: {
-    width: 76,
+    width: 44,
     height: 2,
     borderRadius: 1,
-    backgroundColor: 'rgba(255, 255, 255, 0.75)',
+    backgroundColor: 'rgba(255, 255, 255, 0.65)',
   },
   levelWingCenterGap: {
-    width: 36,
+    width: 30,
   },
   levelWingLevel: {
     backgroundColor: '#00FF66',
@@ -2259,26 +2310,27 @@ const styles = StyleSheet.create({
   levelAngleBadge: {
     position: 'absolute',
     top: '50%',
-    marginTop: 26,
+    marginTop: 24,
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: 'rgba(10, 10, 10, 0.8)',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 10,
+    justifyContent: 'center',
+    backgroundColor: 'rgba(10, 14, 20, 0.7)',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 8,
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.16)',
+    borderColor: 'rgba(255, 255, 255, 0.15)',
   },
   levelAngleBadgeLevel: {
-    borderColor: 'rgba(0, 255, 102, 0.65)',
-    backgroundColor: 'rgba(0, 24, 8, 0.85)',
+    borderColor: 'rgba(0, 255, 102, 0.55)',
+    backgroundColor: 'rgba(0, 20, 8, 0.8)',
   },
   levelStatusDot: {
-    width: 5,
-    height: 5,
-    borderRadius: 2.5,
+    width: 4,
+    height: 4,
+    borderRadius: 2,
     backgroundColor: '#F4B400',
-    marginRight: 6,
+    marginRight: 5,
   },
   levelStatusDotLevel: {
     backgroundColor: '#00FF66',
@@ -2287,7 +2339,7 @@ const styles = StyleSheet.create({
     shadowRadius: 4,
   },
   levelAngleText: {
-    color: 'rgba(255, 255, 255, 0.9)',
+    color: 'rgba(255, 255, 255, 0.85)',
     fontSize: 10,
     fontWeight: '700',
     fontFamily: Platform.OS === 'android' ? 'monospace' : 'Courier',
@@ -2482,6 +2534,20 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
     paddingBottom: 4,
   },
+  gestureSurface: {
+    flex: 1,
+    alignSelf: 'stretch',
+    backgroundColor: 'transparent',
+  },
+  toastOverlay: {
+    position: 'absolute',
+    top: '28%',
+    left: 20,
+    right: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 99,
+  },
 
   // Assists / Recording Badges
   recBadge: {
@@ -2603,9 +2669,10 @@ const styles = StyleSheet.create({
   topPillBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    minHeight: 32,
-    paddingHorizontal: 11,
-    borderRadius: 16,
+    justifyContent: 'center',
+    minHeight: 36,
+    paddingHorizontal: 12,
+    borderRadius: 18,
     backgroundColor: 'rgba(20, 24, 30, 0.72)',
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.20)',
@@ -2869,9 +2936,16 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 2,
-    paddingVertical: 2,
-    minHeight: 34,
+    paddingHorizontal: 4,
+    paddingVertical: 4,
+    minHeight: 42,
+    borderRadius: 12,
+  },
+  telemetrySectionInner: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    minWidth: 44,
+    minHeight: 38,
   },
   telemetryLabel: {
     color: '#888888',

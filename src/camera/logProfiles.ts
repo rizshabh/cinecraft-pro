@@ -7,7 +7,7 @@ export interface CinemaLogProfile {
   tagline: string;
   nativeParams: {
     logProfile: 'slog3' | 'logc' | 'clog' | 'dlog' | 'flat';
-    colorGains: [number, number, number];
+    colorGains?: [number, number, number];
   };
 }
 
@@ -21,7 +21,6 @@ export const CINEMA_LOG_PROFILES: CinemaLogProfile[] = [
     tagline: 'Sony Venice / FX CineAlta profile with lifted shadows and 15 stops latitude',
     nativeParams: {
       logProfile: 'slog3',
-      colorGains: [1.08, 1.0, 1.12],
     },
   },
   {
@@ -33,7 +32,6 @@ export const CINEMA_LOG_PROFILES: CinemaLogProfile[] = [
     tagline: 'Hollywood gold standard logarithmic curve with organic shoulder roll-off',
     nativeParams: {
       logProfile: 'logc',
-      colorGains: [1.05, 1.0, 1.08],
     },
   },
   {
@@ -45,7 +43,6 @@ export const CINEMA_LOG_PROFILES: CinemaLogProfile[] = [
     tagline: 'Canon Cinema EOS curve engineered for skin tones and maximum shadow latitude',
     nativeParams: {
       logProfile: 'clog',
-      colorGains: [1.04, 1.0, 1.06],
     },
   },
   {
@@ -57,7 +54,6 @@ export const CINEMA_LOG_PROFILES: CinemaLogProfile[] = [
     tagline: 'Calibrated flat profile for high-detail gimbal and mobile sensor recording',
     nativeParams: {
       logProfile: 'dlog',
-      colorGains: [1.02, 1.0, 1.03],
     },
   },
   {
@@ -69,7 +65,6 @@ export const CINEMA_LOG_PROFILES: CinemaLogProfile[] = [
     tagline: 'Universal wide latitude sensor curve with zero digital sharpening halos',
     nativeParams: {
       logProfile: 'flat',
-      colorGains: [1.0, 1.0, 1.0],
     },
   },
 ];

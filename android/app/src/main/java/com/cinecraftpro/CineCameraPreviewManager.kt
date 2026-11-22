@@ -147,6 +147,14 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
     private var currentUiRotation: Int = 0
     private var previewSize: Size = Size(1920, 1080)
     private var activeLogProfile: String? = null
+    private val cachedLumaBins = IntArray(64)
+    private val cachedRedBins = IntArray(32)
+    private val cachedGreenBins = IntArray(32)
+    private val cachedBlueBins = IntArray(32)
+    private val cachedWaveform = IntArray(32 * 24)
+    private val cachedZebraMask = IntArray(32 * 18)
+    private val cachedFocusMask = IntArray(32 * 18)
+    private val cachedFalseColorMask = IntArray(32 * 18)
 
     private fun buildLogTonemapCurve(profileType: String): android.hardware.camera2.params.TonemapCurve {
       val points = 32
@@ -392,7 +400,9 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       val map = cameraManager.getCameraCharacteristics(device.id)
         .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
       val sizes = map.getOutputSizes(android.graphics.ImageFormat.YUV_420_888)?.toList().orEmpty()
-      val size = sizes.firstOrNull { it.width >= 320 && it.height >= 180 }
+      // Always pick a compact resolution (320x240 or 640x360) for low-overhead telemetry analysis
+      val size = sizes.filter { it.width in 240..640 && it.height in 140..480 }
+        .minByOrNull { it.width * it.height }
         ?: sizes.minByOrNull { it.width * it.height } ?: return null
       val reader = ImageReader.newInstance(size.width, size.height,
         android.graphics.ImageFormat.YUV_420_888, 2)
@@ -412,7 +422,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
 
     private fun analyzeLumaFrame(image: Image) {
       val now = android.os.SystemClock.elapsedRealtime()
-      if (now - lastAnalysisEmitMs < 200) return
+      if (now - lastAnalysisEmitMs < 350) return
       lastAnalysisEmitMs = now
       if (image.planes.size < 3) return
 
@@ -431,28 +441,26 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       val vRowStride = vPlane.rowStride
       val vPixelStride = vPlane.pixelStride
 
-      val lumaBins = IntArray(64)
-      val redBins = IntArray(32)
-      val greenBins = IntArray(32)
-      val blueBins = IntArray(32)
-      // A compact 32 x 24 waveform grid: horizontal position x luma level.
-      val waveform = IntArray(32 * 24)
-      // Coarse viewfinder masks derived from the same sampled preview frame.
+      cachedLumaBins.fill(0)
+      cachedRedBins.fill(0)
+      cachedGreenBins.fill(0)
+      cachedBlueBins.fill(0)
+      cachedWaveform.fill(0)
+      cachedZebraMask.fill(0)
+      cachedFocusMask.fill(0)
+      cachedFalseColorMask.fill(0)
+
       val overlayWidth = 32
       val overlayHeight = 18
-      val zebraMask = IntArray(overlayWidth * overlayHeight)
-      val focusMask = IntArray(overlayWidth * overlayHeight)
-      // False-colour bands: 1 deep shadows, 2 shadows, 3 midtones, 4 highlights, 5 hot highlights.
-      val falseColorMask = IntArray(overlayWidth * overlayHeight)
       var samples = 0
       var shadows = 0
       var highlights = 0
       var sum = 0L
-      val stepX = maxOf(1, width / 192)
-      val stepY = maxOf(1, height / 108)
+      val stepX = maxOf(1, width / 64)
+      val stepY = maxOf(1, height / 36)
 
       for (y in 0 until height step stepY) {
-        var previousLuma: Int? = null
+        var previousLuma = -1
         for (x in 0 until width step stepX) {
           val yi = y * yRowStride + x * yPixelStride
           val ui = (y / 2) * uRowStride + (x / 2) * uPixelStride
@@ -468,21 +476,20 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
           val g = ((298 * c - 100 * uu - 208 * vv + 128) shr 8).coerceIn(0, 255)
           val b = ((298 * c + 516 * uu + 128) shr 8).coerceIn(0, 255)
 
-          lumaBins[(yy * 64 / 256).coerceIn(0, 63)]++
-          redBins[r * 32 / 256]++
-          greenBins[g * 32 / 256]++
-          blueBins[b * 32 / 256]++
+          cachedLumaBins[(yy * 64 / 256).coerceIn(0, 63)]++
+          cachedRedBins[r * 32 / 256]++
+          cachedGreenBins[g * 32 / 256]++
+          cachedBlueBins[b * 32 / 256]++
           val column = (x * 32 / width).coerceIn(0, 31)
           val level = (yy * 24 / 256).coerceIn(0, 23)
-          waveform[level * 32 + column]++
+          cachedWaveform[level * 32 + column]++
           val overlayColumn = (x * overlayWidth / width).coerceIn(0, overlayWidth - 1)
           val overlayRow = (y * overlayHeight / height).coerceIn(0, overlayHeight - 1)
           val overlayIndex = overlayRow * overlayWidth + overlayColumn
           // Zebra threshold is a preview-luma warning, not a sensor-clipping guarantee.
-          if (yy >= zebraThreshold) zebraMask[overlayIndex] = 1
-          val prior = previousLuma
-          if (prior != null && kotlin.math.abs(yy - prior) >= focusThreshold) focusMask[overlayIndex] = 1
-          falseColorMask[overlayIndex] = when {
+          if (yy >= zebraThreshold) cachedZebraMask[overlayIndex] = 1
+          if (previousLuma >= 0 && kotlin.math.abs(yy - previousLuma) >= focusThreshold) cachedFocusMask[overlayIndex] = 1
+          cachedFalseColorMask[overlayIndex] = when {
             yy < 32 -> 1
             yy < 75 -> 2
             yy < 170 -> 3
@@ -500,20 +507,22 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
 
       fun intArrayToWritable(values: IntArray): com.facebook.react.bridge.WritableArray {
         val array = com.facebook.react.bridge.Arguments.createArray()
-        values.forEach { array.pushInt(it) }
+        for (i in 0 until values.size) {
+          array.pushInt(values[i])
+        }
         return array
       }
 
       val payload = com.facebook.react.bridge.Arguments.createMap().apply {
         putString("cameraId", camera?.id)
-        putArray("histogram", intArrayToWritable(lumaBins))
-        putArray("redHistogram", intArrayToWritable(redBins))
-        putArray("greenHistogram", intArrayToWritable(greenBins))
-        putArray("blueHistogram", intArrayToWritable(blueBins))
-        putArray("waveform", intArrayToWritable(waveform))
-        putArray("zebraMask", intArrayToWritable(zebraMask))
-        putArray("focusPeakingMask", intArrayToWritable(focusMask))
-        putArray("falseColorMask", intArrayToWritable(falseColorMask))
+        putArray("histogram", intArrayToWritable(cachedLumaBins))
+        putArray("redHistogram", intArrayToWritable(cachedRedBins))
+        putArray("greenHistogram", intArrayToWritable(cachedGreenBins))
+        putArray("blueHistogram", intArrayToWritable(cachedBlueBins))
+        putArray("waveform", intArrayToWritable(cachedWaveform))
+        putArray("zebraMask", intArrayToWritable(cachedZebraMask))
+        putArray("focusPeakingMask", intArrayToWritable(cachedFocusMask))
+        putArray("falseColorMask", intArrayToWritable(cachedFalseColorMask))
         putInt("zebraThreshold", zebraThreshold)
         putInt("focusThreshold", focusThreshold)
         putInt("overlayWidth", overlayWidth)
@@ -707,18 +716,31 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         builder.set(CaptureRequest.CONTROL_EFFECT_MODE, CaptureRequest.CONTROL_EFFECT_MODE_OFF)
       }
 
-      if (filterColorGains != null) {
+      // White Balance & Color Correction
+      // When in Log mode or default/auto mode, use factory-calibrated hardware AWB for pure color neutrality (zero green tint).
+      val isLog = !activeLogProfile.isNullOrBlank() && activeLogProfile != "off" && activeLogProfile != "none"
+      if (manualWbKelvin != null) {
+        val kelvin = manualWbKelvin!!.coerceIn(2500, 8000)
+        val awbModes = c.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)?.toList().orEmpty()
+        val targetMode = when {
+          kelvin <= 3400 && awbModes.contains(CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT) -> CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT
+          kelvin in 3401..4400 && awbModes.contains(CaptureRequest.CONTROL_AWB_MODE_WARM_FLUORESCENT) -> CaptureRequest.CONTROL_AWB_MODE_WARM_FLUORESCENT
+          kelvin in 4401..5100 && awbModes.contains(CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT) -> CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT
+          kelvin in 5101..6100 && awbModes.contains(CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT) -> CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
+          kelvin in 6101..7200 && awbModes.contains(CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT) -> CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT
+          kelvin > 7200 && awbModes.contains(CaptureRequest.CONTROL_AWB_MODE_SHADE) -> CaptureRequest.CONTROL_AWB_MODE_SHADE
+          else -> CaptureRequest.CONTROL_AWB_MODE_AUTO
+        }
+        builder.set(CaptureRequest.CONTROL_AWB_MODE, targetMode)
+        builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY)
+      } else if (!isLog && filterColorGains != null) {
         builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
         builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
         builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, filterColorGains)
-      } else if (manualWbKelvin != null) {
-        val kelvin = manualWbKelvin!!.coerceIn(2500, 8000)
-        val gains = kelvinToGains(kelvin)
-        builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
-        builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
-        builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, gains)
       } else {
+        // Pure neutral Auto White Balance calibrated by hardware ISP
         builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+        builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY)
       }
 
       if (aeLocked) {
@@ -1039,7 +1061,12 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
             else -> CaptureRequest.CONTROL_EFFECT_MODE_OFF
           }
         }
-        if (options.hasKey("colorGains")) {
+        if (options.hasKey("logProfile")) {
+          val log = options.getString("logProfile")
+          activeLogProfile = if (log.isNullOrBlank() || log == "off" || log == "none") null else log
+        }
+        val isLogRec = !activeLogProfile.isNullOrBlank()
+        if (!isLogRec && options.hasKey("colorGains")) {
           val gainsArray = options.getArray("colorGains")
           if (gainsArray != null && gainsArray.size() >= 3) {
             val r = gainsArray.getDouble(0).toFloat().coerceIn(0.2f, 6.0f)
@@ -1047,13 +1074,11 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
             val b = gainsArray.getDouble(2).toFloat().coerceIn(0.2f, 6.0f)
             filterColorGains = android.hardware.camera2.params.RggbChannelVector(r, g, g, b)
           }
+        } else if (isLogRec) {
+          filterColorGains = null
         }
         if (options.hasKey("exposureComp")) {
           filterExposureComp = options.getInt("exposureComp")
-        }
-        if (options.hasKey("logProfile")) {
-          val log = options.getString("logProfile")
-          activeLogProfile = if (log.isNullOrBlank() || log == "off" || log == "none") null else log
         }
       }
       if (audioEnabled && ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {

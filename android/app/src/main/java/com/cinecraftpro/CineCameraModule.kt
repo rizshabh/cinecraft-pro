@@ -32,6 +32,8 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
   private var smoothedRoll = 0.0
   private var smoothedPitch = 0.0
   private var hasFirstSensorReading = false
+  // Hysteresis-debounced UI orientation: only flip quadrant when well past the threshold
+  private var lastUiRotation = 0
 
   @ReactMethod fun getCapabilities(promise: Promise) {
     try {
@@ -262,6 +264,7 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
       activeSensor = sensor
       horizonUpdatesEnabled = true
       hasFirstSensorReading = false
+      lastUiRotation = 0
       sm.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI)
 
       // Also forward to preview container if attached
@@ -323,31 +326,40 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
     val screenAngle = Math.toDegrees(kotlin.math.atan2(upX, upY))
     val pitch = Math.toDegrees(kotlin.math.atan2(upZ, kotlin.math.sqrt(upX * upX + upY * upY)))
 
-    // Determine the device physical orientation quadrant and calculate relative balance roll
+    // Determine the device physical orientation quadrant with HYSTERESIS to avoid flicker.
+    // Enter a new quadrant only when angle exceeds ±60°, leave only when below ±30°.
     val uiRotation: Int
     val relativeRoll: Double
 
-    when {
-      screenAngle in -135.0..-45.0 -> {
-        // Landscape Right (top points right)
-        uiRotation = 270
-        relativeRoll = -(screenAngle + 90.0)
-      }
-      screenAngle in 45.0..135.0 -> {
-        // Landscape Left (top points left)
-        uiRotation = 90
-        relativeRoll = -(screenAngle - 90.0)
-      }
-      kotlin.math.abs(screenAngle) > 135.0 -> {
-        // Inverted portrait
-        uiRotation = 180
-        relativeRoll = -(if (screenAngle > 0) screenAngle - 180.0 else screenAngle + 180.0)
-      }
-      else -> {
-        // Normal upright portrait
-        uiRotation = 0
-        relativeRoll = -screenAngle
-      }
+    val enterThreshold = 60.0  // must exceed this to enter landscape/inverted
+    val exitThreshold  = 30.0  // must drop below this to return to portrait
+
+    val candidateRotation = when {
+      screenAngle < -(180.0 - enterThreshold) || screenAngle > (180.0 - enterThreshold) -> 180
+      screenAngle < -enterThreshold -> 270
+      screenAngle > enterThreshold  -> 90
+      else -> 0
+    }
+
+    // Apply hysteresis: only commit to the new quadrant if it's already set,
+    // OR if the angle is convincingly past the entry threshold.
+    uiRotation = when {
+      candidateRotation == lastUiRotation -> lastUiRotation  // stable, stay
+      // Switching away from portrait (0) needs to clear enterThreshold
+      lastUiRotation == 0 && kotlin.math.abs(screenAngle) > enterThreshold -> candidateRotation
+      // Switching back to portrait needs to drop below exitThreshold
+      candidateRotation == 0 && kotlin.math.abs(screenAngle) < exitThreshold -> 0
+      // Switching between landscape quadrants: require > enterThreshold
+      lastUiRotation != 0 && candidateRotation != 0 && kotlin.math.abs(kotlin.math.abs(screenAngle) - 90.0) < (90.0 - enterThreshold) -> candidateRotation
+      else -> lastUiRotation  // not convinced yet, hold last
+    }
+    lastUiRotation = uiRotation
+
+    relativeRoll = when (uiRotation) {
+      270  -> -(screenAngle + 90.0)
+      90   -> -(screenAngle - 90.0)
+      180  -> -(if (screenAngle > 0) screenAngle - 180.0 else screenAngle + 180.0)
+      else -> -screenAngle
     }
 
     val isFlat = kotlin.math.abs(pitch) > 75.0

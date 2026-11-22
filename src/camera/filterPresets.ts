@@ -40,9 +40,7 @@ export const CAPCUT_FILTER_PRESETS: FilterPreset[] = [
     swatchColors: ['#555555', '#222222'],
     nativeParams: {
       filterEffect: 'none',
-      colorGains: [1.0, 1.0, 1.0],
       exposureComp: 0,
-      whiteBalanceKelvin: 5500,
     },
   },
   {
