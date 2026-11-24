@@ -2,7 +2,7 @@ import React, {useCallback, useEffect, useMemo, useState, useRef} from 'react';
 import {
   View, Text, Pressable, StyleSheet, ScrollView,
   PermissionsAndroid, Platform, StatusBar,
-  useWindowDimensions, Animated, Image, Linking, Modal, FlatList,
+  useWindowDimensions, Animated, Image, Modal, FlatList,
   PanResponder,
   type LayoutChangeEvent,
 } from 'react-native';
@@ -18,17 +18,17 @@ import type {CameraCapabilities} from '../types/camera';
 import {
   CAPCUT_FILTER_PRESETS,
   FILTER_CATEGORIES,
+  isNeutralFilter,
   type FilterPreset,
   type FilterCategory,
 } from '../camera/filterPresets';
+import {buildToneCurves, type ToneCurves} from '../camera/filterGrade';
 import {
   CINEMA_LUT_PRESETS,
-  getLutPresetById,
   type CinemaLutPreset,
 } from '../camera/lutPresets';
 import {
   CINEMA_LOG_PROFILES,
-  getLogProfileById,
   type CinemaLogProfile,
 } from '../camera/logProfiles';
 
@@ -130,12 +130,34 @@ const DEFAULT_QUALITY_PROFILES: QualityProfile[] = [
   {label: '720p 30', width: 1280, height: 720, fps: 30, desc: 'HD 720p Lightweight (8 Mbps)', bitrate: 8_000_000},
 ];
 
-const RETICLE = 58;
+// Tone curves are deterministic per filter, so build each one once.
+const TONE_CURVE_CACHE = new Map<string, ToneCurves>();
+function getToneCurves(filter: FilterPreset): ToneCurves {
+  let curves = TONE_CURVE_CACHE.get(filter.id);
+  if (!curves) {
+    curves = buildToneCurves(filter.grade);
+    TONE_CURVE_CACHE.set(filter.id, curves);
+  }
+  return curves;
+}
+
+const ACCENT = '#FFC53D';
+const RETICLE = 64;
 const SENSOR_UI_INTERVAL_MS = 400; // throttle native events to 2.5 FPS for silky smooth JS event loop
 
 type FlashMode = 'off' | 'auto' | 'on' | 'torch';
 type CaptureMode = 'photo' | 'video';
 type TelemetryParam = 'iso' | 'shutter' | 'ev' | 'wb' | 'focus';
+type CapturedMedia = {uri: string; isVideo: boolean; durationMs?: number};
+type RoundButtonOptions = {
+  active?: boolean;
+  disabled?: boolean;
+  /** Small status dot colour shown under the label. */
+  dot?: string;
+  /** Accessibility label (defaults to the visible label). */
+  a11y?: string;
+  onLongPress?: () => void;
+};
 
 export interface CameraScreenProps {
   onOpenEditor?: (uri: string | null, durationMs?: number, lutId?: string) => void;
@@ -202,18 +224,16 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const [hdrActive, setHdrActive] = useState(false);
   const [logActive, setLogActive] = useState(false);
   const [selectedLogProfile, setSelectedLogProfile] = useState<CinemaLogProfile>(CINEMA_LOG_PROFILES[0]);
-  const [rawActive, setRawActive] = useState(false);
   const [aeLocked, setAeLocked] = useState(false);
   const [focusMode, setFocusMode] = useState<'af' | 'mf'>('af');
 
-  // Cinema LUT & One-Go Workflow
+  // Cinema LUT preview (applied later in the editor)
   const [selectedLut, setSelectedLut] = useState<CinemaLutPreset>(CINEMA_LUT_PRESETS[0]);
   const appliedLutRef = useRef<CinemaLutPreset>(CINEMA_LUT_PRESETS[0]);
-  const [autoOneGoLut, setAutoOneGoLut] = useState<boolean>(false);
   const [postShotReviewVisible, setPostShotReviewVisible] = useState<boolean>(false);
   const [postShotCompareMode, setPostShotCompareMode] = useState<'lut' | 'log'>('lut');
   const [postShotLutIntensity, setPostShotLutIntensity] = useState<number>(1.0);
-  const [postShotMedia, setPostShotMedia] = useState<{uri: string; isVideo: boolean; durationMs?: number} | null>(null);
+  const [postShotMedia, setPostShotMedia] = useState<CapturedMedia | null>(null);
 
   // Modals
   const [qualityModalOpen, setQualityModalOpen] = useState(false);
@@ -245,6 +265,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const lastTouchTimeRef = useRef<number>(0);
   const isPinchingRef = useRef<boolean>(false);
   const lastZoomCallRef = useRef<number>(0);
+  const zoomFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const showDynamicZoom = useCallback((factor: number) => {
     setDynamicZoomDisplay(factor);
@@ -283,11 +304,16 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const toastSeqRef = useRef(0);
 
   // Recent Media & Toast
-  const [lastMediaUri, setLastMediaUri] = useState<string | null>(null);
+  const [lastMedia, setLastMedia] = useState<CapturedMedia | null>(null);
+  const thumbScaleAnim = useRef(new Animated.Value(1)).current;
+  // Pops the gallery thumbnail when a new shot lands
+  const bumpThumbnail = useCallback(() => {
+    thumbScaleAnim.setValue(0.6);
+    Animated.spring(thumbScaleAnim, {toValue: 1, friction: 5, tension: 120, useNativeDriver: true}).start();
+  }, [thumbScaleAnim]);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastOpacity = useRef(new Animated.Value(0)).current;
   const [photoFlash, setPhotoFlash] = useState(false);
-
   // Derive Hardware-Adaptive Profiles dynamically based on camera characteristics
   const hardwareQualityProfiles = useMemo<QualityProfile[]>(() => {
     if (!capabilities) return DEFAULT_QUALITY_PROFILES;
@@ -374,6 +400,23 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
       setSelectedQuality(hardwareQualityProfiles[0]);
     }
   }, [hardwareQualityProfiles]);
+
+  // Pulsing REC indicator while recording
+  const recDotAnim = useRef(new Animated.Value(1)).current;
+  useEffect(() => {
+    if (!recording) {
+      recDotAnim.setValue(1);
+      return;
+    }
+    const pulse = Animated.loop(
+      Animated.sequence([
+        Animated.timing(recDotAnim, {toValue: 0.2, duration: 600, useNativeDriver: true}),
+        Animated.timing(recDotAnim, {toValue: 1, duration: 600, useNativeDriver: true}),
+      ]),
+    );
+    pulse.start();
+    return () => pulse.stop();
+  }, [recording, recDotAnim]);
 
   // Recording Timer
   useEffect(() => {
@@ -531,25 +574,26 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     const s = overrides.shutterMs !== undefined ? overrides.shutterMs : manualShutterMs;
     const w = overrides.wb !== undefined ? overrides.wb : manualWbKelvin;
     const foc = overrides.focus !== undefined ? overrides.focus : manualFocus;
-    const exp = overrides.ev !== undefined ? overrides.ev : (exposureComp ?? f.nativeParams.exposureComp);
+    const exp = overrides.ev !== undefined ? overrides.ev : exposureComp;
     const fl = overrides.flash !== undefined ? overrides.flash : flashMode;
     const lock = overrides.aeLock !== undefined ? overrides.aeLock : aeLocked;
     const isLog = overrides.log !== undefined ? overrides.log : logActive;
     const profile = overrides.logProfile ?? selectedLogProfile.nativeParams.logProfile;
 
-    // Never pass artificial color gains in Log mode or for 'original' filter - keep camera ISP 100% color-neutral
-    const colorGains = (isLog || f.id === 'original') ? undefined : (f.nativeParams.colorGains ? [...f.nativeParams.colorGains] as [number, number, number] : undefined);
+    // Looks are rendered in-camera as tone curves. LOG owns the tone curve, and neutral looks keep the ISP untouched.
+    const toneCurve = isLog || isNeutralFilter(f) || Object.keys(f.grade).length === 0 ? null : getToneCurves(f);
 
     try {
+      // Explicit "unset" sentinels (0 / -1) so the native side clears previous manual values.
       await CameraAPI.setManualControls({
         cameraId: selectedCamera,
-        iso: i ?? undefined,
-        shutterMs: s ?? undefined,
-        focus: foc ?? undefined,
-        whiteBalanceKelvin: w ?? undefined,
-        filterEffect: f.nativeParams.filterEffect,
-        colorGains: colorGains,
-        exposureComp: exp ?? undefined,
+        iso: i ?? 0,
+        shutterMs: s ?? 0,
+        focus: foc ?? -1,
+        whiteBalanceKelvin: w ?? 0,
+        filterEffect: isLog ? 'none' : f.nativeParams.filterEffect,
+        toneCurve,
+        exposureComp: exp ?? 0,
         flashMode: fl,
         aeLocked: lock,
         logProfile: isLog ? profile : 'off',
@@ -559,15 +603,16 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     }
   };
 
-  // Flash Toggle Cycle: off -> auto -> on -> torch
+  // Flash: video toggles the torch; photo cycles off -> auto -> on -> torch
   const cycleFlash = async () => {
-    const next: FlashMode =
-      flashMode === 'off' ? 'auto' :
-      flashMode === 'auto' ? 'on' :
-      flashMode === 'on' ? 'torch' : 'off';
+    const next: FlashMode = captureMode === 'video'
+      ? (flashMode === 'off' ? 'torch' : 'off')
+      : flashMode === 'off' ? 'auto'
+        : flashMode === 'auto' ? 'on'
+        : flashMode === 'on' ? 'torch' : 'off';
     setFlashMode(next);
     await syncManualControls({flash: next});
-    showToast(`Flash: ${next.toUpperCase()}`);
+    showToast(next === 'off' ? 'Flash off' : next === 'torch' ? 'Torch on' : `Flash ${next}`);
   };
 
   // Grid quick-cycle
@@ -581,36 +626,32 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const toggleHdr = () => {
     const next = !hdrActive;
     setHdrActive(next);
-    showToast(next ? 'HDR 10-BIT ENABLED' : 'HDR STANDARD RANGE');
+    showToast(next ? 'HDR on' : 'HDR off');
   };
 
   // LOG Profile Toggle
   const toggleLog = async () => {
     const next = !logActive;
+    if (next && !toneCurveSupported) {
+      showToast('LOG isn’t supported by this camera');
+      return;
+    }
     setLogActive(next);
     await syncManualControls({log: next});
-    showToast(next ? `CINE-LOG ACTIVE: ${selectedLogProfile.name.toUpperCase()} (FLAT SENSOR)` : 'REC.709 STANDARD COLOR');
+    showToast(next ? `${selectedLogProfile.name} · grey ${selectedLogProfile.middleGreyPercent}%` : 'LOG off · Rec.709');
   };
 
   const cycleLogProfile = async () => {
     const idx = (CINEMA_LOG_PROFILES.findIndex(p => p.id === selectedLogProfile.id) + 1) % CINEMA_LOG_PROFILES.length;
     const nextProfile = CINEMA_LOG_PROFILES[idx];
     setSelectedLogProfile(nextProfile);
-    if (logActive) {
-      await syncManualControls({log: true, logProfile: nextProfile.nativeParams.logProfile});
-      showToast(`LOG PROFILE: ${nextProfile.name.toUpperCase()} (${nextProfile.latitudeStops} STOPS)`);
-    } else {
-      setLogActive(true);
-      await syncManualControls({log: true, logProfile: nextProfile.nativeParams.logProfile});
-      showToast(`LOG ACTIVE: ${nextProfile.name.toUpperCase()} (${nextProfile.latitudeStops} STOPS)`);
+    if (!toneCurveSupported) {
+      showToast('LOG isn’t supported by this camera');
+      return;
     }
-  };
-
-  // RAW Capture Toggle
-  const toggleRaw = () => {
-    const next = !rawActive;
-    setRawActive(next);
-    showToast(next ? 'RAW DNG CAPTURE ACTIVE' : 'JPEG QUALITY 95');
+    setLogActive(true);
+    await syncManualControls({log: true, logProfile: nextProfile.nativeParams.logProfile});
+    showToast(`${nextProfile.name} · grey ${nextProfile.middleGreyPercent}%`);
   };
 
   // AE Lock Toggle
@@ -618,7 +659,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     const next = !aeLocked;
     setAeLocked(next);
     await syncManualControls({aeLock: next});
-    showToast(next ? 'EXPOSURE LOCKED (AE-L)' : 'AE AUTO TRACKING');
+    showToast(next ? 'Exposure locked' : 'Exposure auto');
   };
 
   // AF / MF Toggle
@@ -628,38 +669,76 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
       setManualFocus(0.5);
       await syncManualControls({focus: 0.5});
       setActiveTelemetryParam('focus');
-      showToast('MANUAL FOCUS (MF) ACTIVE');
+      showToast('Manual focus');
     } else {
       setFocusMode('af');
       setManualFocus(null);
       await syncManualControls({focus: null});
       if (activeTelemetryParam === 'focus') setActiveTelemetryParam(null);
-      showToast('CONTINUOUS AUTO FOCUS (AF-C)');
+      showToast('Continuous autofocus');
     }
   };
 
-  // Zoom Quick Switch / Pinch Zoom: Works during preview & recording
-  // minZoom: use hardware wide-angle limit when available (CONTROL_ZOOM_RATIO_RANGE lower < 1 on API 30+)
-  const minZoom = useMemo(() => {
-    if (!capabilities) return 1;
-    const cam = capabilities.cameras.find(c => c.id === selectedCamera) ?? capabilities.cameras[0];
-    // The JS capabilities object doesn't expose minZoomFactor directly;
-    // 0.5x is a safe lower bound — the native layer clamps to the actual hardware min.
-    return (cam as any)?.minZoomFactor ?? 0.5;
-  }, [capabilities, selectedCamera]);
-
-  const selectZoom = useCallback(async (factor: number) => {
-    const clamped = Math.max(minZoom, Math.min(10, Math.round(factor * 10) / 10));
-    zoomFactorRef.current = clamped;
-    const now = Date.now();
-    if (now - lastZoomCallRef.current > 30) {
-      lastZoomCallRef.current = now;
-      setZoomFactor(clamped);
-      try {
-        await CameraAPI.setZoom(clamped);
-      } catch {}
+  // Hardware capabilities of the active camera
+  const currentCamera = useMemo(
+    () => capabilities?.cameras.find(c => c.id === selectedCamera) ?? capabilities?.cameras[0],
+    [capabilities, selectedCamera],
+  );
+  // In-camera looks and LOG need a CONTRAST_CURVE tone map (Android Camera2)
+  const toneCurveSupported = Platform.OS === 'android' && currentCamera?.supportsToneCurve !== false;
+  const supportedEffects = currentCamera?.supportedEffects;
+  const canRenderFilter = useCallback((filter: FilterPreset) => {
+    if (isNeutralFilter(filter)) return true;
+    if (Platform.OS !== 'android') return false;
+    if (filter.nativeParams.filterEffect !== 'none') {
+      // Hardware colour effect (mono/sepia/...): must be in the camera's supported list
+      return !supportedEffects || supportedEffects.includes(filter.nativeParams.filterEffect);
     }
-  }, [minZoom]);
+    return toneCurveSupported;
+  }, [supportedEffects, toneCurveSupported]);
+
+  // Zoom range reported by the camera (CONTROL_ZOOM_RATIO_RANGE); UI zoom is capped at 10x
+  const minZoom = currentCamera?.minZoomFactor ?? 1;
+  const maxZoom = Math.min(10, Math.max(1, currentCamera?.maxZoomFactor ?? 8));
+  const zoomStops = useMemo(() => {
+    const stops: number[] = [];
+    if (minZoom <= 0.6) stops.push(0.5);
+    stops.push(1);
+    if (maxZoom >= 2) stops.push(2);
+    if (maxZoom >= 3) stops.push(3);
+    if (maxZoom >= 5) stops.push(5);
+    return stops.reverse();
+  }, [minZoom, maxZoom]);
+
+  // Switching lenses starts again at 1x with focus reset
+  useEffect(() => {
+    zoomFactorRef.current = 1;
+    setZoomFactor(1);
+    setFocusBox(null);
+  }, [selectedCamera]);
+
+  // Zoom Quick Switch / Pinch Zoom: Works during preview & recording.
+  // Native zoom calls are throttled to ~30 Hz with a trailing flush so the final value always lands.
+  const selectZoom = useCallback(async (factor: number) => {
+    const clamped = Math.max(minZoom, Math.min(maxZoom, Math.round(factor * 10) / 10));
+    zoomFactorRef.current = clamped;
+    const flush = () => {
+      lastZoomCallRef.current = Date.now();
+      zoomFlushTimerRef.current = null;
+      const z = zoomFactorRef.current;
+      setZoomFactor(z);
+      CameraAPI.setZoom(z).catch(() => {});
+    };
+    if (Date.now() - lastZoomCallRef.current > 33) {
+      if (zoomFlushTimerRef.current) {
+        clearTimeout(zoomFlushTimerRef.current);
+        zoomFlushTimerRef.current = null;
+      }
+      flush();
+    } else if (!zoomFlushTimerRef.current) {
+      zoomFlushTimerRef.current = setTimeout(flush, 34);
+    }
+  }, [minZoom, maxZoom]);
 
   // Multi-Touch Pinch & Tap-to-Focus PanResponder
   const viewfinderPanResponder = useMemo(() => PanResponder.create({
@@ -722,7 +801,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
           showDynamicZoom(1.0);
           CameraAPI.resetFocus().catch(() => {});
           setFocusBox(null);
-          showToast('AF CONTINUOUS TRACKING RESET (1.0x)');
+          showToast('Focus & zoom reset');
           return;
         }
         lastTouchTimeRef.current = now;
@@ -747,10 +826,11 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     },
   }), [vfSize, selectZoom, showDynamicZoom, minZoom]);
 
-  // Filter Selection
+  // Filter Selection: tapping the active look again returns to Original
   const handleSelectFilter = async (filter: FilterPreset) => {
-    setActiveFilter(filter);
-    await syncManualControls({filter});
+    const next = filter.id === activeFilter.id && !isNeutralFilter(filter) ? CAPCUT_FILTER_PRESETS[0] : filter;
+    setActiveFilter(next);
+    await syncManualControls({filter: next});
   };
 
   // Telemetry Tap to Open Quick Slider
@@ -780,39 +860,26 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         setTimeout(() => setPhotoFlash(false), 100);
 
         const result = await CameraAPI.capturePhoto({saveToGallery: true});
-        const savedUri = result.galleryUri ?? result.uri;
-        setLastMediaUri(savedUri);
-        if (autoOneGoLut) {
-          appliedLutRef.current = selectedLut;
-          showToast(`ONE-GO: ${selectedLut.name.toUpperCase()} APPLIED & SAVED`);
-        } else {
-          showToast('PHOTO SAVED TO MEDIA LIBRARY');
-          appliedLutRef.current = selectedLut;
-          setPostShotMedia({uri: savedUri, isVideo: false});
-          setPostShotReviewVisible(true);
-        }
+        setLastMedia({uri: result.uri ?? result.galleryUri, isVideo: false});
+        appliedLutRef.current = selectedLut;
+        bumpThumbnail();
+        if (result.galleryError) showToast('Saved to app storage (gallery unavailable)');
       } catch (e: any) {
         showToast(`Capture failed: ${e?.message ?? 'Error taking photo'}`);
       } finally {
         setBusy(false);
       }
     } else {
-      // VIDEO or PRO MODE RECORDING
+      // VIDEO RECORDING
       if (recording) {
         try {
           const result = await CameraAPI.stopRecording();
-          const recDurationMs = recordingSeconds * 1000;
+          const durationMs = result.durationMs ?? recordingSeconds * 1000;
           setRecording(false);
-          const savedUri = result.galleryUri ?? result.uri;
-          setLastMediaUri(savedUri);
-          if (autoOneGoLut) {
-            showToast(`ONE-GO: ${selectedLut.name.toUpperCase()} ATTACHED & SAVED`);
-          } else {
-            showToast('VIDEO SAVED TO MEDIA LIBRARY');
-            appliedLutRef.current = selectedLut;
-            setPostShotMedia({uri: savedUri, isVideo: true, durationMs: recDurationMs});
-            setPostShotReviewVisible(true);
-          }
+          setLastMedia({uri: result.uri ?? result.galleryUri, isVideo: true, durationMs});
+          appliedLutRef.current = selectedLut;
+          bumpThumbnail();
+          showToast(`Saved · ${formatTimer(Math.round(durationMs / 1000))}`);
         } catch (e: any) {
           showToast(`Stop failed: ${e?.message ?? 'Error saving'}`);
           setRecording(false);
@@ -832,11 +899,11 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
             audioBitrate: 320_000,
             audioSampleRate: 48_000,
             codec: 'HEVC',
-            hdr: hdrActive,
-            filterEffect: activeFilter.nativeParams.filterEffect,
-            colorGains: (logActive || activeFilter.id === 'original') ? undefined : activeFilter.nativeParams.colorGains,
-            exposureComp: exposureComp ?? activeFilter.nativeParams.exposureComp,
-            logProfile: logActive ? selectedLogProfile.nativeParams.logProfile : undefined,
+            // HDR recording is not implemented on Android yet
+            hdr: hdrActive && Platform.OS !== 'android',
+            filterEffect: logActive ? 'none' : activeFilter.nativeParams.filterEffect,
+            exposureComp,
+            logProfile: logActive ? selectedLogProfile.nativeParams.logProfile : 'off',
           });
           setRecording(true);
         } catch (e: any) {
@@ -886,30 +953,36 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
-  // Mini RGB / Luminance Histogram Bars (memoised: only rebuilt when analysis data changes)
+  // Luminance histogram: native bins re-binned to <= 32 bars, sqrt-scaled; edge bars turn red when clipping
   const histogramBars = useMemo(() => {
-    const hist = frameAnalysis?.histogram || [];
-    const count = 22;
-    const bars = [];
-    const step = Math.max(1, Math.floor(hist.length / count));
+    const hist = frameAnalysis?.histogram;
+    if (!hist || hist.length === 0) return null;
+    const count = Math.min(32, hist.length);
+    const step = hist.length / count;
+    const bins: number[] = [];
     for (let i = 0; i < count; i++) {
-      const rawVal = hist[i * step] ?? Math.sin((i / count) * Math.PI) * 80 + 20;
-      const heightPercent = Math.min(100, Math.max(10, (rawVal / 120) * 100));
-      bars.push(
+      let sum = 0;
+      for (let j = Math.floor(i * step); j < Math.floor((i + 1) * step); j++) {
+        sum += hist[j] ?? 0;
+      }
+      bins.push(sum);
+    }
+    const peak = Math.max(1, ...bins);
+    return bins.map((value, i) => {
+      const clipped = (i === 0 || i === count - 1) && value / peak > 0.35;
+      return (
         <View
           key={`bar-${i}`}
           style={[
             styles.histBar,
-            {
-              height: `${heightPercent}%`,
-              backgroundColor: i < 7 ? '#64B5F6' : i > 15 ? '#FFB74D' : '#81C784',
-            },
+            {height: `${Math.max(3, Math.sqrt(value / peak) * 100)}%`},
+            clipped && styles.histBarClipped,
           ]}
-        />,
+        />
       );
-    }
-    return bars;
+    });
   }, [frameAnalysis]);
+
 
   // Render Composition Grid based on gridType
   const renderCompositionGrid = () => {
@@ -1006,7 +1079,6 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const topInset = Platform.OS === 'android' ? Math.max(StatusBar.currentHeight ?? 0, 32) : 12;
   const bottomInset = Platform.OS === 'android' ? 10 : 4;
   const modalListMax = Math.max(160, Math.min(460, Math.round(height * 0.55)));
-  const lastFilterable = recording; // filters are locked while recording
 
   const handleResetAllDefaults = async () => {
     setManualIso(null);
@@ -1046,178 +1118,158 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
       logProfile: 'off',
     });
     setSettingsModalOpen(false);
-    showToast('ALL SETTINGS RESET TO FACTORY DEFAULTS');
+    showToast('All settings reset');
   };
 
-  // ── Top bar (horizontal scrolling cinema pro strip: guaranteed zero overlaps) ──
+  // Round glass control button used by the top bar and the side rail
+  const renderRoundButton = (label: string, onPress: () => void, opts: RoundButtonOptions = {}) => (
+    <Pressable
+      key={opts.a11y ?? label}
+      onPress={onPress}
+      onLongPress={opts.onLongPress}
+      disabled={opts.disabled}
+      hitSlop={6}
+      accessibilityRole="button"
+      accessibilityLabel={opts.a11y ?? label}
+      accessibilityState={{selected: !!opts.active, disabled: !!opts.disabled}}
+      style={({pressed}) => [
+        styles.roundBtn,
+        opts.active && styles.roundBtnActive,
+        pressed && styles.pressedScale,
+        opts.disabled && styles.disabledBtn,
+      ]}
+    >
+      <Animated.View style={[styles.roundBtnInner, uiRotateStyle]}>
+        <Text numberOfLines={1} style={[styles.roundBtnText, opts.active && styles.roundBtnTextActive]}>
+          {label}
+        </Text>
+      </Animated.View>
+      {opts.dot ? <View style={[styles.roundBtnDot, {backgroundColor: opts.dot}]} /> : null}
+    </Pressable>
+  );
+
+  // "4K 30" -> resolution "4K" + frame rate "30"
+  const qualityParts = selectedQuality.label.split(' ');
+  const qualityRes = qualityParts.slice(0, -1).join(' ') || selectedQuality.label;
+  const qualityFps = qualityParts.length > 1 ? qualityParts[qualityParts.length - 1] : '';
+  const isLevel = Math.abs(horizonRoll) <= 0.8;
+  const filterActive = !isNeutralFilter(activeFilter);
+
+  // ── Top bar: one row of round controls ──
   const topBar = (
-    <View style={styles.topBar}>
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={styles.topBarScroll}
-        style={styles.topBarScrollView}
+    <View style={styles.topBarRow}>
+      {renderRoundButton(
+        flashMode === 'torch' ? 'TORCH' : flashMode === 'on' ? 'ON' : flashMode === 'auto' ? 'AUTO' : 'FLASH',
+        cycleFlash,
+        {active: flashMode !== 'off', a11y: `Flash ${flashMode}`, disabled: !currentCamera?.supportsFlash},
+      )}
+
+      {/* Quality / Resolution & FPS */}
+      <Pressable
+        onPress={() => setQualityModalOpen(true)}
+        disabled={recording}
+        hitSlop={6}
+        accessibilityRole="button"
+        accessibilityLabel={`Video format ${selectedQuality.label}`}
+        style={({pressed}) => [styles.qualityBtn, pressed && styles.pressedScale, recording && styles.disabledBtn]}
       >
-        {/* Reset All Settings Button */}
-        <Pressable onPress={handleResetAllDefaults} hitSlop={8} style={[styles.topPillBtn, styles.topPillBtnReset]}>
-          <Animated.View style={uiRotateStyle}>
-            <Text style={[styles.topPillText, styles.topPillTextReset]}>RESET</Text>
-          </Animated.View>
-        </Pressable>
+        <Animated.View style={[styles.qualityBtnInner, uiRotateStyle]}>
+          <Text numberOfLines={1} style={styles.qualityRes}>{qualityRes}</Text>
+          {qualityFps ? <Text numberOfLines={1} style={styles.qualityFps}>{qualityFps}</Text> : null}
+        </Animated.View>
+      </Pressable>
 
-        {/* Flash Mode */}
-        <Pressable
-          onPress={cycleFlash}
-          hitSlop={8}
-          style={[styles.topPillBtn, flashMode !== 'off' && styles.topPillBtnActive]}
-        >
-          <Animated.View style={uiRotateStyle}>
-            <Text style={[styles.topPillText, flashMode !== 'off' && styles.topPillTextActive]}>
-              {flashMode === 'torch' ? 'TORCH' : flashMode === 'on' ? 'FLASH' : flashMode === 'auto' ? 'AUTO' : 'FLASH'}
-            </Text>
-          </Animated.View>
-        </Pressable>
+      {/* HDR video is not implemented on Android yet */}
+      {Platform.OS !== 'android' && renderRoundButton('HDR', toggleHdr, {active: hdrActive, disabled: recording})}
 
-        {/* Quality / Resolution & FPS */}
-        <Pressable onPress={() => setQualityModalOpen(true)} hitSlop={8} style={styles.topQualityPill}>
-          <Animated.View style={uiRotateStyle}>
-            <Text numberOfLines={1} style={styles.topQualityPillText}>{selectedQuality.label} ▾</Text>
-          </Animated.View>
-        </Pressable>
+      {renderRoundButton('LOG', toggleLog, {
+        active: logActive,
+        onLongPress: cycleLogProfile,
+        disabled: recording,
+        a11y: 'Log profile',
+      })}
 
-        {/* Electronic Horizon / Level Toggle */}
-        <Pressable
-          onPress={() => {
-            const next = !levelActive;
-            setLevelActive(next);
-            showToast(next ? 'ELECTRONIC HORIZON ON' : 'ELECTRONIC HORIZON OFF');
-          }}
-          hitSlop={8}
-          style={[styles.topPillBtn, levelActive && styles.topPillBtnActive]}
-        >
-          <View style={[styles.topPillStatusDot, levelActive && (Math.abs(horizonRoll) <= 0.8 ? styles.topPillDotGreen : styles.topPillDotAmber)]} />
-          <Animated.View style={uiRotateStyle}>
-            <Text style={[styles.topPillText, levelActive && styles.topPillTextActive]}>
-              {levelActive ? 'LEVEL' : 'OFF'}
-            </Text>
-          </Animated.View>
-        </Pressable>
+      {renderRoundButton(
+        'LEVEL',
+        () => {
+          const next = !levelActive;
+          setLevelActive(next);
+          showToast(next ? 'Level on' : 'Level off');
+        },
+        {active: levelActive, dot: levelActive ? (isLevel ? '#34E37A' : ACCENT) : undefined, a11y: 'Electronic level'},
+      )}
 
-        {/* HDR */}
-        <Pressable onPress={toggleHdr} hitSlop={8} style={[styles.topPillBtn, hdrActive && styles.topPillBtnActive]}>
-          <Animated.View style={uiRotateStyle}>
-            <Text style={[styles.topPillText, hdrActive && styles.topPillTextActive]}>HDR</Text>
-          </Animated.View>
-        </Pressable>
+      {renderRoundButton(GRID_OPTIONS.find(g => g.type === gridType)?.icon ?? 'GRID', cycleGrid, {
+        active: gridType !== 'off',
+        a11y: 'Composition grid',
+      })}
 
-        {/* LOG */}
-        <Pressable
-          onPress={toggleLog}
-          onLongPress={cycleLogProfile}
-          hitSlop={8}
-          style={[styles.topPillBtn, logActive && styles.topPillBtnActive]}
-        >
-          <Animated.View style={uiRotateStyle}>
-            <Text style={[styles.topPillText, logActive && styles.topPillTextActive]}>LOG</Text>
-          </Animated.View>
-        </Pressable>
+      {renderRoundButton('LOOK', () => setFilterDrawerOpen(v => !v), {
+        active: filterDrawerOpen || filterActive,
+        dot: filterActive ? ACCENT : undefined,
+        a11y: 'Filters',
+      })}
 
-        {/* One-Go Workflow */}
-        <Pressable
-          onPress={() => {
-            const next = !autoOneGoLut;
-            setAutoOneGoLut(next);
-            showToast(next ? `ONE-GO AUTO LUT ON (${selectedLut.name.toUpperCase()})` : 'ONE-GO AUTO LUT OFF');
-          }}
-          hitSlop={8}
-          style={[styles.topPillBtn, autoOneGoLut && styles.topPillBtnActive]}
-        >
-          <Animated.View style={uiRotateStyle}>
-            <Text style={[styles.topPillText, autoOneGoLut && styles.topPillTextActive]}>1-GO</Text>
-          </Animated.View>
-        </Pressable>
-
-        {/* Composition Grid */}
-        <Pressable
-          onPress={cycleGrid}
-          hitSlop={8}
-          style={[styles.topPillBtn, gridType !== 'off' && styles.topPillBtnActive]}
-        >
-          <Animated.View style={uiRotateStyle}>
-            <Text style={[styles.topPillText, gridType !== 'off' && styles.topPillTextActive]}>
-              {GRID_OPTIONS.find(g => g.type === gridType)?.icon ?? 'GRID'}
-            </Text>
-          </Animated.View>
-        </Pressable>
-
-        {/* LUT Presets Drawer Toggle */}
-        <Pressable
-          onPress={() => setFilterDrawerOpen(v => !v)}
-          hitSlop={8}
-          style={[styles.topPillBtn, filterDrawerOpen && styles.topPillBtnActive]}
-        >
-          <Animated.View style={uiRotateStyle}>
-            <Text style={[styles.topPillText, filterDrawerOpen && styles.topPillTextActive]}>LUT</Text>
-          </Animated.View>
-        </Pressable>
-
-        {/* Settings Menu */}
-        <Pressable onPress={() => setSettingsModalOpen(true)} hitSlop={8} style={styles.topPillBtn}>
-          <Animated.View style={uiRotateStyle}>
-            <Text style={styles.topPillText}>MENU</Text>
-          </Animated.View>
-        </Pressable>
-      </ScrollView>
+      {renderRoundButton('•••', () => setSettingsModalOpen(true), {a11y: 'Settings'})}
     </View>
   );
 
-  // ── Telemetry bar (Sony FX3 style, zero overlaps) ──
+  // ── Telemetry bar ──
+  const shutterValue = manualShutterMs
+    ? `1/${Math.round(1000 / manualShutterMs)}`
+    : telemetry?.exposureMs
+    ? telemetry.exposureMs >= 1000
+      ? `${(telemetry.exposureMs / 1000).toFixed(1)}"`
+      : `1/${Math.round(1000 / telemetry.exposureMs)}`
+    : '—';
+
+  const telemetryItems: {param: TelemetryParam; label: string; value: string; manual: boolean}[] = [
+    {param: 'iso', label: 'ISO', value: String(manualIso ?? telemetry?.iso ?? '—'), manual: manualIso !== null},
+    {param: 'shutter', label: 'SHUTTER', value: shutterValue, manual: manualShutterMs !== null},
+    {
+      param: 'ev',
+      label: 'EV',
+      value: exposureComp > 0 ? `+${exposureComp.toFixed(1)}` : exposureComp.toFixed(1),
+      manual: exposureComp !== 0,
+    },
+    {param: 'wb', label: 'WB', value: manualWbKelvin ? `${manualWbKelvin}K` : 'AWB', manual: manualWbKelvin !== null},
+    {
+      param: 'focus',
+      label: 'FOCUS',
+      value: manualFocus !== null ? (manualFocus === 0 ? '∞' : `${Math.round(manualFocus * 100)}%`) : 'AF',
+      manual: manualFocus !== null,
+    },
+  ];
+
   const telemetryBar = (
     <View style={styles.telemetryBar}>
-      <Pressable onPress={() => handleTelemetryTap('iso')} hitSlop={8} style={styles.telemetrySection}>
-        <Animated.View style={[styles.telemetrySectionInner, uiRotateStyle]}>
-          <Text style={[styles.telemetryLabel, activeTelemetryParam === 'iso' && styles.telemetryLabelActive]}>ISO</Text>
-          <Text numberOfLines={1} style={styles.telemetryValue}>{manualIso ?? telemetry?.iso ?? 'AUTO'}</Text>
-        </Animated.View>
-      </Pressable>
-
-      <Pressable onPress={() => handleTelemetryTap('shutter')} hitSlop={8} style={styles.telemetrySection}>
-        <Animated.View style={[styles.telemetrySectionInner, uiRotateStyle]}>
-          <Text style={[styles.telemetryLabel, activeTelemetryParam === 'shutter' && styles.telemetryLabelActive]}>S</Text>
-          <Text numberOfLines={1} style={styles.telemetryValue}>
-            {manualShutterMs
-              ? `1/${Math.round(1000 / manualShutterMs)}`
-              : telemetry?.exposureMs
-              ? `1/${Math.round(1000 / telemetry.exposureMs)}`
-              : 'AUTO'}
-          </Text>
-        </Animated.View>
-      </Pressable>
-
-      <Pressable onPress={() => handleTelemetryTap('ev')} hitSlop={8} style={styles.telemetrySection}>
-        <Animated.View style={[styles.telemetrySectionInner, uiRotateStyle]}>
-          <Text style={[styles.telemetryLabel, activeTelemetryParam === 'ev' && styles.telemetryLabelActive]}>EV</Text>
-          <Text numberOfLines={1} style={styles.telemetryValue}>
-            {exposureComp >= 0 ? `+${exposureComp.toFixed(1)}` : exposureComp.toFixed(1)}
-          </Text>
-        </Animated.View>
-      </Pressable>
-
-      <Pressable onPress={() => handleTelemetryTap('wb')} hitSlop={8} style={styles.telemetrySection}>
-        <Animated.View style={[styles.telemetrySectionInner, uiRotateStyle]}>
-          <Text style={[styles.telemetryLabel, activeTelemetryParam === 'wb' && styles.telemetryLabelActive]}>WB</Text>
-          <Text numberOfLines={1} style={styles.telemetryValue}>{manualWbKelvin ? `${manualWbKelvin}K` : 'AUTO'}</Text>
-        </Animated.View>
-      </Pressable>
-
-      <Pressable onPress={() => handleTelemetryTap('focus')} hitSlop={8} style={styles.telemetrySection}>
-        <Animated.View style={[styles.telemetrySectionInner, uiRotateStyle]}>
-          <Text style={[styles.telemetryLabel, activeTelemetryParam === 'focus' && styles.telemetryLabelActive]}>MF</Text>
-          <Text numberOfLines={1} style={styles.telemetryValue}>
-            {manualFocus !== null ? (manualFocus === 0 ? '∞' : `${(manualFocus * 100).toFixed(0)}%`) : 'AF-C'}
-          </Text>
-        </Animated.View>
-      </Pressable>
+      {telemetryItems.map(item => {
+        const open = activeTelemetryParam === item.param;
+        return (
+          <Pressable
+            key={item.param}
+            onPress={() => handleTelemetryTap(item.param)}
+            hitSlop={4}
+            accessibilityRole="button"
+            accessibilityLabel={`${item.label} ${item.value}`}
+            accessibilityState={{expanded: open}}
+            style={({pressed}) => [styles.telemetrySection, open && styles.telemetrySectionOpen, pressed && styles.pressedDim]}
+          >
+            <Animated.View style={[styles.telemetrySectionInner, uiRotateStyle]}>
+              <Text numberOfLines={1} style={[styles.telemetryLabel, open && styles.telemetryLabelActive]}>
+                {item.label}
+              </Text>
+              <Text
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                style={[styles.telemetryValue, item.manual && styles.telemetryValueManual]}
+              >
+                {item.value}
+              </Text>
+            </Animated.View>
+          </Pressable>
+        );
+      })}
     </View>
   );
 
@@ -1263,23 +1315,6 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
           </View>
         )}
 
-        {activeFilter.previewOverlay && (
-          <View
-            pointerEvents="none"
-            style={[
-              StyleSheet.absoluteFill,
-              {
-                backgroundColor: activeFilter.previewOverlay.tintColor,
-                opacity: activeFilter.previewOverlay.opacity,
-              },
-            ]}
-          />
-        )}
-
-        {logActive && (
-          <View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.logOverlay]} />
-        )}
-
         {renderCompositionGrid()}
 
         {levelActive && (
@@ -1318,16 +1353,19 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         {/* Dynamic Zoom Badge on Viewfinder */}
         {dynamicZoomDisplay !== null && (
           <View style={styles.dynamicZoomBadge} pointerEvents="none">
-            <Animated.View style={uiRotateStyle}>
-              <Text style={styles.dynamicZoomText}>{dynamicZoomDisplay.toFixed(1)}×</Text>
-            </Animated.View>
+            <Text style={styles.dynamicZoomText}>{dynamicZoomDisplay.toFixed(1)}×</Text>
             <View style={styles.dynamicZoomBarWrap}>
-              <View style={[styles.dynamicZoomBarFill, {width: `${Math.min(100, (dynamicZoomDisplay / 10) * 100)}%`}]} />
+              <View
+                style={[
+                  styles.dynamicZoomBarFill,
+                  {width: `${Math.min(100, ((dynamicZoomDisplay - minZoom) / Math.max(0.1, maxZoom - minZoom)) * 100)}%`},
+                ]}
+              />
             </View>
           </View>
         )}
 
-        {/* Focus reticle: centered by default, follows taps (clamped inside the viewfinder) */}
+        {/* Focus reticle: follows taps (clamped inside the viewfinder) */}
         {focusBox ? (
           <Animated.View
             pointerEvents="none"
@@ -1349,11 +1387,6 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
               <View style={styles.focusCenterCrossV} />
               <View style={styles.focusSunDial} />
             </View>
-            <View style={styles.focusBadgeWrap}>
-              <Animated.View style={uiRotateStyle}>
-                <Text style={styles.focusReticleLabel}>AF TARGET</Text>
-              </Animated.View>
-            </View>
           </Animated.View>
         ) : null}
 
@@ -1370,95 +1403,84 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     </View>
   );
 
-  // ── Floating HUD Middle: assist badges, histogram, pro pills (AF/AE/RAW), zoom ──
+  // ── Floating HUD Middle: status badges, histogram, AF/AE controls, zoom ──
   const hudMiddleView = (
     <View style={styles.hudMiddleRoot} pointerEvents="box-none">
-      {/* Top assists (left) & histogram (right) */}
+      {/* Status badges (left) & histogram (right) */}
       <View style={styles.hudTop} pointerEvents="box-none">
         <View style={styles.hudBadgeColumn} pointerEvents="none">
           {recording && (
             <View style={styles.recBadge}>
-              <View style={styles.recDot} />
-              <Animated.View style={uiRotateStyle}>
-                <Text style={styles.recText}>{formatTimer(recordingSeconds)}</Text>
-              </Animated.View>
+              <Animated.View style={[styles.recDot, {opacity: recDotAnim}]} />
+              <Text style={styles.recText}>{formatTimer(recordingSeconds)}</Text>
+            </View>
+          )}
+          {logActive && (
+            <View style={styles.assistBadge}>
+              <Text style={styles.assistBadgeText}>{selectedLogProfile.name.toUpperCase()}</Text>
+            </View>
+          )}
+          {!logActive && filterActive && !filterDrawerOpen && (
+            <View style={styles.assistBadge}>
+              <Text style={styles.assistBadgeText}>{activeFilter.name.toUpperCase()}</Text>
+            </View>
+          )}
+          {aeLocked && (
+            <View style={styles.assistBadge}>
+              <Text style={styles.assistBadgeText}>AE-L</Text>
             </View>
           )}
           {peakingActive && (
             <View style={styles.assistBadge}>
-              <Animated.View style={uiRotateStyle}>
-                <Text style={styles.assistBadgeText}>PEAKING</Text>
-              </Animated.View>
+              <Text style={styles.assistBadgeText}>PEAKING</Text>
             </View>
           )}
           {zebrasActive && (
             <View style={styles.assistBadge}>
-              <Animated.View style={uiRotateStyle}>
-                <Text style={styles.assistBadgeText}>ZEBRA 90%</Text>
-              </Animated.View>
+              <Text style={styles.assistBadgeText}>ZEBRA</Text>
             </View>
           )}
           {falseColorActive && (
             <View style={styles.assistBadge}>
-              <Animated.View style={uiRotateStyle}>
-                <Text style={styles.assistBadgeText}>FALSE COLOR</Text>
-              </Animated.View>
+              <Text style={styles.assistBadgeText}>FALSE COLOR</Text>
             </View>
           )}
         </View>
 
-        {histogramActive && (
+        {histogramActive && histogramBars && (
           <View style={styles.histogramCard} pointerEvents="none">
             <View style={styles.histBarsContainer}>{histogramBars}</View>
           </View>
         )}
       </View>
 
-      {/* Middle side controls: AF/AE/RAW on left, zoom steps on right, interactive viewfinder in center */}
+      {/* Middle side controls: AF/AE on left, zoom steps on right */}
       <View style={styles.hudMiddle} pointerEvents="box-none">
-        <View style={styles.leftFloatingColumn} pointerEvents="auto">
-          <Pressable
-            onPress={toggleFocusMode}
-            hitSlop={8}
-            style={[styles.leftBadgePill, focusMode === 'mf' && styles.leftBadgePillActive]}
-          >
-            <Animated.View style={uiRotateStyle}>
-              <Text style={[styles.leftBadgeText, focusMode === 'mf' && styles.leftBadgeTextActive]}>
-                {focusMode.toUpperCase()}
-              </Text>
-            </Animated.View>
-          </Pressable>
-          <Pressable
-            onPress={toggleAeLock}
-            hitSlop={8}
-            style={[styles.leftBadgePill, aeLocked && styles.leftBadgePillActive]}
-          >
-            <Animated.View style={uiRotateStyle}>
-              <Text style={[styles.leftBadgeText, aeLocked && styles.leftBadgeTextActive]}>
-                {aeLocked ? 'AE-L' : 'AE'}
-              </Text>
-            </Animated.View>
-          </Pressable>
-          <Pressable
-            onPress={toggleRaw}
-            hitSlop={8}
-            style={[styles.leftBadgePill, rawActive && styles.leftBadgePillActive]}
-          >
-            <Animated.View style={uiRotateStyle}>
-              <Text style={[styles.leftBadgeText, rawActive && styles.leftBadgeTextActive]}>RAW</Text>
-            </Animated.View>
-          </Pressable>
+        <View style={styles.leftFloatingColumn} pointerEvents="box-none">
+          {renderRoundButton(focusMode === 'mf' ? 'MF' : 'AF', toggleFocusMode, {
+            active: focusMode === 'mf',
+            a11y: 'Focus mode',
+          })}
+          <View style={{height: 10}} />
+          {renderRoundButton(aeLocked ? 'AE-L' : 'AE', toggleAeLock, {active: aeLocked, a11y: 'Exposure lock'})}
         </View>
 
         <View style={{flex: 1}} pointerEvents="none" />
 
         <View style={styles.zoomStepperContainer} pointerEvents="auto">
-          {[5, 3, 2, 1, 0.5].map(step => {
-            const isActive = Math.abs(zoomFactor - step) < 0.2;
+          {zoomStops.map(step => {
+            // A stop is active while the zoom sits between it and the next larger stop
+            const nextStop = zoomStops[zoomStops.indexOf(step) - 1] ?? Infinity;
+            const isActive = zoomFactor >= step - 0.05 && zoomFactor < nextStop - 0.05;
+            const label = isActive && Math.abs(zoomFactor - step) >= 0.05
+              ? `${zoomFactor.toFixed(1)}`
+              : step === 0.5 ? '.5' : `${step}`;
             return (
               <Pressable
                 key={`zoom-${step}`}
-                hitSlop={6}
+                hitSlop={4}
+                accessibilityRole="button"
+                accessibilityLabel={`Zoom ${step}x`}
                 onPress={() => {
                   selectZoom(step);
                   showDynamicZoom(step);
@@ -1467,7 +1489,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
               >
                 <Animated.View style={uiRotateStyle}>
                   <Text style={[styles.zoomStepText, isActive && styles.zoomStepTextActive]}>
-                    {step === 0.5 ? '.5x' : `${step}x`}
+                    {label}{isActive ? '×' : ''}
                   </Text>
                 </Animated.View>
               </Pressable>
@@ -1487,8 +1509,6 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     </View>
   );
 
-
-
   // ── Mode bar ──
   const modeBar = (
     <View style={styles.modeBarContainer}>
@@ -1497,15 +1517,25 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         return (
           <Pressable
             key={`mode-${mode}`}
-            disabled={recording}
-            onPress={() => setCaptureMode(mode)}
-            style={[styles.modePill, isSelected && styles.modePillSelected]}
+            disabled={recording || busy}
+            hitSlop={8}
+            accessibilityRole="tab"
+            accessibilityState={{selected: isSelected}}
+            onPress={() => {
+              if (mode === captureMode) return;
+              setCaptureMode(mode);
+              // Photo flash modes don't apply to video; the torch is the video light
+              if (mode === 'video' && (flashMode === 'on' || flashMode === 'auto')) {
+                setFlashMode('off');
+                syncManualControls({flash: 'off'});
+              }
+            }}
+            style={styles.modePill}
           >
-            <Animated.View style={uiRotateStyle}>
-              <Text style={[styles.modeText, isSelected && styles.modeTextSelected]}>
-                {mode.charAt(0).toUpperCase() + mode.slice(1)}
-              </Text>
-            </Animated.View>
+            <Text style={[styles.modeText, isSelected && styles.modeTextSelected]}>
+              {mode === 'photo' ? 'PHOTO' : 'VIDEO'}
+            </Text>
+            <View style={[styles.modeIndicator, isSelected && styles.modeIndicatorActive]} />
           </Pressable>
         );
       })}
@@ -1516,28 +1546,42 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const bottomDeck = (
     <View style={styles.bottomDeck}>
       <Pressable
+        disabled={recording}
         onPress={() => {
-          if (lastMediaUri) {
+          if (lastMedia) {
             appliedLutRef.current = selectedLut;
-            setPostShotMedia({
-              uri: lastMediaUri,
-              isVideo: lastMediaUri.endsWith('.mp4') || lastMediaUri.includes('video') || lastMediaUri.includes('CineCraft_'),
-              durationMs: recordingSeconds * 1000,
-            });
+            setPostShotMedia(lastMedia);
             setPostShotReviewVisible(true);
           } else {
-            showToast('Photos & videos save directly to Gallery');
+            showToast('Shots are saved to your gallery');
           }
         }}
-        style={styles.galleryThumbnailBtn}
+        style={({pressed}) => [styles.galleryThumbnailBtn, pressed && styles.pressedScale, recording && styles.disabledBtn]}
       >
-        <Animated.View style={uiRotateStyle}>
-          {lastMediaUri ? (
-            <Image source={{uri: lastMediaUri}} style={styles.galleryThumbnailImg} />
+        <Animated.View
+          style={[styles.galleryThumbnailInner, {transform: [...uiRotateStyle.transform, {scale: thumbScaleAnim}]}]}
+        >
+          {lastMedia ? (
+            <>
+              {lastMedia.isVideo ? (
+                <Video
+                  source={{uri: lastMedia.uri}}
+                  style={styles.galleryThumbnailImg}
+                  resizeMode="cover"
+                  paused
+                  muted
+                />
+              ) : (
+                <Image source={{uri: lastMedia.uri}} style={styles.galleryThumbnailImg} />
+              )}
+              {lastMedia.isVideo && (
+                <View style={styles.galleryVideoBadge}>
+                  <View style={styles.galleryVideoTriangle} />
+                </View>
+              )}
+            </>
           ) : (
-            <View style={styles.galleryPlaceholderBox}>
-              <Text style={styles.galleryPlaceholderText}>REC</Text>
-            </View>
+            <View style={styles.galleryPlaceholderBox} />
           )}
         </Animated.View>
       </Pressable>
@@ -1545,7 +1589,14 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
       <Pressable
         onPress={handleShutterTrigger}
         disabled={busy}
-        style={[styles.shutterOuterRing, recording && styles.shutterOuterRingRecording, busy && styles.shutterBusy]}
+        accessibilityRole="button"
+        accessibilityLabel={recording ? 'Stop recording' : captureMode === 'photo' ? 'Take photo' : 'Start recording'}
+        style={({pressed}) => [
+          styles.shutterOuterRing,
+          recording && styles.shutterOuterRingRecording,
+          busy && styles.shutterBusy,
+          pressed && styles.shutterPressed,
+        ]}
       >
         {recording ? (
           <Animated.View style={[styles.recordingSquare, uiRotateStyle]} />
@@ -1558,11 +1609,13 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
 
       <Pressable
         onPress={toggleCameraFacing}
-        disabled={recording}
-        style={[styles.flipCameraBtn, recording && styles.disabledBtn]}
+        disabled={recording || busy}
+        accessibilityRole="button"
+        accessibilityLabel="Switch camera"
+        style={({pressed}) => [styles.flipCameraBtn, pressed && styles.pressedScale, (recording || busy) && styles.disabledBtn]}
       >
-        <Animated.View style={uiRotateStyle}>
-          <Text style={styles.flipCameraIcon}>FLIP</Text>
+        <Animated.View style={[styles.flipIconWrap, uiRotateStyle]}>
+          <Text style={styles.flipCameraIcon}>↻</Text>
         </Animated.View>
       </Pressable>
     </View>
@@ -1578,14 +1631,15 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     appliedLutRef.current = CINEMA_LUT_PRESETS[0];
     setPostShotLutIntensity(1.0);
     setPostShotCompareMode('log');
-    showToast('RESET TO DEFAULT (ORIGINAL FLAT LOG)');
+    showToast('LUT cleared');
   };
 
   const handleSavePostShotLut = () => {
     appliedLutRef.current = selectedLut;
     setPostShotReviewVisible(false);
-    showToast(`ONE-GO: ${selectedLut.name.toUpperCase()} APPLIED & SAVED`);
+    showToast(`LUT set: ${selectedLut.name}`);
   };
+
 
   return (
     <View style={styles.container}>
@@ -1621,13 +1675,11 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
                     <Pressable
                       key={`${activeTelemetryParam}-${opt.label}`}
                       onPress={() => applyDialOption(opt.value)}
-                      style={[styles.dialOptionChip, selected && styles.dialOptionChipActive]}
+                      style={({pressed}) => [styles.dialOptionChip, selected && styles.dialOptionChipActive, pressed && styles.pressedDim]}
                     >
-                      <Animated.View style={uiRotateStyle}>
-                        <Text style={[styles.dialOptionText, selected && styles.dialOptionTextActive]}>
-                          {opt.label}
-                        </Text>
-                      </Animated.View>
+                      <Text style={[styles.dialOptionText, selected && styles.dialOptionTextActive]}>
+                        {opt.label}
+                      </Text>
                     </Pressable>
                   );
                 })}
@@ -1639,9 +1691,17 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
 
           {filterDrawerOpen && (
             <View
-              style={[styles.filterStripContainer, lastFilterable && styles.filterStripLocked]}
-              pointerEvents={lastFilterable ? 'none' : 'auto'}
+              style={[styles.filterStripContainer, (recording || logActive) && styles.filterStripLocked]}
+              pointerEvents={recording || logActive ? 'none' : 'auto'}
             >
+              {(logActive || !toneCurveSupported) && (
+                <Text style={styles.filterNotice}>
+                  {logActive
+                    ? 'Looks are disabled while LOG is active — grade LOG in post.'
+                    : 'Some looks are unavailable — this camera can’t render them in-camera.'}
+                </Text>
+              )}
+
               <ScrollView
                 horizontal
                 showsHorizontalScrollIndicator={false}
@@ -1654,13 +1714,12 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
                     <Pressable
                       key={`cat-${cat}`}
                       onPress={() => setSelectedCategory(cat)}
-                      style={[styles.categoryChip, isCatActive && styles.categoryChipActive]}
+                      hitSlop={{top: 6, bottom: 6}}
+                      style={styles.categoryChip}
                     >
-                      <Animated.View style={uiRotateStyle}>
-                        <Text style={[styles.categoryChipText, isCatActive && styles.categoryChipTextActive]}>
-                          {cat}
-                        </Text>
-                      </Animated.View>
+                      <Text style={[styles.categoryChipText, isCatActive && styles.categoryChipTextActive]}>
+                        {cat}
+                      </Text>
                     </Pressable>
                   );
                 })}
@@ -1674,22 +1733,27 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
                 contentContainerStyle={styles.filterCardsScroll}
                 initialNumToRender={8}
                 windowSize={5}
+                extraData={activeFilter.id}
                 renderItem={({item}) => {
                   const isSelected = activeFilter.id === item.id;
+                  const renderable = canRenderFilter(item);
                   return (
                     <Pressable
                       onPress={() => handleSelectFilter(item)}
-                      style={[styles.filterCard, isSelected && styles.filterCardSelected]}
+                      disabled={!renderable}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${item.name} look`}
+                      accessibilityState={{selected: isSelected, disabled: !renderable}}
+                      style={({pressed}) => [styles.filterCard, pressed && styles.pressedScale, !renderable && styles.disabledBtn]}
                     >
-                      <View style={[styles.filterCardThumbnail, {backgroundColor: item.swatchColors[0]}, isSelected && styles.filterCardThumbSelected]}>
-                        <View style={[styles.filterCardGradientHalf, {backgroundColor: item.swatchColors[1]}]} />
-                        {isSelected && <View style={styles.filterActiveDot} />}
+                      <View style={[styles.filterCardThumbnail, isSelected && styles.filterCardThumbSelected]}>
+                        {item.swatchColors.map((color, i) => (
+                          <View key={i} style={[styles.filterSwatchBand, {backgroundColor: color}]} />
+                        ))}
                       </View>
-                      <Animated.View style={uiRotateStyle}>
-                        <Text numberOfLines={1} style={[styles.filterCardName, isSelected && styles.filterCardNameSelected]}>
-                          {item.name}
-                        </Text>
-                      </Animated.View>
+                      <Text numberOfLines={1} style={[styles.filterCardName, isSelected && styles.filterCardNameSelected]}>
+                        {item.name}
+                      </Text>
                     </Pressable>
                   );
                 }}
@@ -1722,7 +1786,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
                     onPress={() => {
                       setSelectedQuality(prof);
                       setQualityModalOpen(false);
-                      showToast(`Selected: ${prof.label}`);
+                      showToast(prof.label);
                     }}
                     style={[styles.modalItem, isSelected && styles.modalItemSelected]}
                   >
@@ -1844,7 +1908,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
                       if (logActive) {
                         syncManualControls({log: true, logProfile: prof.nativeParams.logProfile});
                       }
-                      showToast(`Selected: ${prof.name.toUpperCase()} (${prof.latitudeStops} Stops)`);
+                      showToast(`${prof.name} · grey ${prof.middleGreyPercent}%`);
                     }}
                     style={[styles.gridRowItem, isSelected && styles.gridRowItemSelected]}
                   >
@@ -1864,20 +1928,13 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
                 );
               })}
 
-              <View style={{marginTop: 18, marginBottom: 8}}>
-                <Pressable
-                  onPress={handleResetAllDefaults}
-                  style={styles.resetAllBtn}
-                >
-                  <Text style={styles.resetAllBtnText}>RESET ALL CONTROLS TO DEFAULTS</Text>
-                </Pressable>
-              </View>
+              <View style={{height: 12}} />
             </ScrollView>
           </Pressable>
         </Pressable>
       </Modal>
 
-      {/* POST-SHOT CINEMA REVIEW & ONE-GO LUT STUDIO MODAL */}
+      {/* POST-SHOT LUT PREVIEW MODAL (the LUT is applied later in the editor) */}
       <Modal
         visible={postShotReviewVisible}
         transparent
@@ -1892,7 +1949,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
               <View style={styles.postShotHeaderTitleCol}>
                 <Text style={styles.postShotTitle}>POST-SHOT CINEMA GRADING</Text>
                 <Text style={styles.postShotSubtitle}>
-                  {logActive ? 'LOG FOOTAGE CAPTURED · 1-TAP ONE-GO LUT GRADE' : 'SHOT REVIEW & COLOR PROFILE'}
+                  {postShotMedia?.isVideo ? 'VIDEO' : 'PHOTO'} · PREVIEW A LUT FOR THE EDITOR
                 </Text>
               </View>
               <Pressable
@@ -1937,20 +1994,20 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
                   )}
                   <View style={styles.postShotPreviewBadge} pointerEvents="none">
                     <Text style={styles.postShotPreviewBadgeText}>
-                      {postShotCompareMode === 'lut' ? `LUT: ${selectedLut.name.toUpperCase()} (${Math.round(postShotLutIntensity * 100)}%)` : 'LOG FLAT (RAW SENSOR)'}
+                      {postShotCompareMode === 'lut' ? `LUT PREVIEW: ${selectedLut.name.toUpperCase()} (${Math.round(postShotLutIntensity * 100)}%)` : 'AS RECORDED'}
                     </Text>
                   </View>
                 </View>
               ) : null}
 
-              {/* Compare Toggle: RAW LOG vs GRADED LUT */}
+              {/* Compare Toggle: as recorded vs LUT preview */}
               <View style={styles.postShotCompareRow}>
                 <Pressable
                   onPress={() => setPostShotCompareMode('log')}
                   style={[styles.compareBtn, postShotCompareMode === 'log' && styles.compareBtnActive]}
                 >
                   <Text style={[styles.compareBtnText, postShotCompareMode === 'log' && styles.compareBtnTextActive]}>
-                    RAW LOG FLAT
+                    AS RECORDED
                   </Text>
                 </Pressable>
                 <Pressable
@@ -1958,7 +2015,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
                   style={[styles.compareBtn, postShotCompareMode === 'lut' && styles.compareBtnActive]}
                 >
                   <Text style={[styles.compareBtnText, postShotCompareMode === 'lut' && styles.compareBtnTextActive]}>
-                    GRADED WITH LUT
+                    WITH LUT
                   </Text>
                 </Pressable>
               </View>
@@ -1979,7 +2036,6 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
                     onPress={() => {
                       setSelectedLut(preset);
                       setPostShotCompareMode('lut');
-                      showToast(`LUT SELECTED: ${preset.name.toUpperCase()}`);
                     }}
                     style={[styles.lutCard, isSelected && styles.lutCardActive]}
                   >
@@ -2016,7 +2072,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
               </View>
             </View>
 
-            {/* Action Row: RESET TO DEFAULT + ONE-GO APPLY & SAVE */}
+            {/* Action Row: RESET TO DEFAULT + USE THIS LUT */}
             <View style={styles.postShotActionRow}>
               <Pressable
                 onPress={handleResetPostShotLut}
@@ -2029,7 +2085,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
                 onPress={handleSavePostShotLut}
                 style={styles.oneGoSaveBtn}
               >
-                <Text style={styles.oneGoSaveText}>ONE-GO: APPLY & SAVE</Text>
+                <Text style={styles.oneGoSaveText}>USE THIS LUT</Text>
               </Pressable>
             </View>
           </View>
@@ -2044,8 +2100,6 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: '#000000',
   },
-
-  // Viewfinder
   viewfinder: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: '#000000',
@@ -2061,8 +2115,6 @@ const styles = StyleSheet.create({
     fontSize: 14,
     letterSpacing: 1,
   },
-
-  // Grid Lines
   gridLineH: {
     position: 'absolute',
     left: 0,
@@ -2103,8 +2155,6 @@ const styles = StyleSheet.create({
     right: 0,
     backgroundColor: 'rgba(0, 0, 0, 0.75)',
   },
-
-  // Fibonacci Spiral
   spiralContainer: {
     ...StyleSheet.absoluteFillObject,
     alignItems: 'center',
@@ -2186,8 +2236,6 @@ const styles = StyleSheet.create({
     borderRightWidth: 1.5,
     borderColor: 'rgba(244, 180, 0, 0.85)',
   },
-
-  // Professional Sony FX3 Cinema Electronic Level / Horizon
   levelOverlayCenter: {
     ...StyleSheet.absoluteFillObject,
     alignItems: 'center',
@@ -2349,7 +2397,6 @@ const styles = StyleSheet.create({
     color: '#00FF66',
     fontWeight: '800',
   },
-  // Keep legacy aliases for safety
   levelLine: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2363,8 +2410,6 @@ const styles = StyleSheet.create({
   logOverlay: {
     backgroundColor: 'rgba(128, 128, 128, 0.08)',
   },
-
-  // Focus Reticle Frame (always centered via flex, never offset by siblings)
   centerFocusDefault: {
     ...StyleSheet.absoluteFillObject,
     alignItems: 'center',
@@ -2372,12 +2417,12 @@ const styles = StyleSheet.create({
   },
   focusBoxContainer: {
     position: 'absolute',
-    width: RETICLE,
-    height: RETICLE,
+    width: 64,
+    height: 64,
   },
   focusReticleFrame: {
-    width: RETICLE,
-    height: RETICLE,
+    width: 64,
+    height: 64,
     position: 'relative',
   },
   focusCornerTL: {
@@ -2426,23 +2471,23 @@ const styles = StyleSheet.create({
   },
   focusCenterCrossH: {
     position: 'absolute',
-    top: RETICLE / 2 - 0.5,
-    left: RETICLE / 2 - 6,
+    top: 31.5,
+    left: 26,
     width: 12,
     height: 1,
     backgroundColor: '#F4B400',
   },
   focusCenterCrossV: {
     position: 'absolute',
-    top: RETICLE / 2 - 6,
-    left: RETICLE / 2 - 0.5,
+    top: 26,
+    left: 31.5,
     width: 1,
     height: 12,
     backgroundColor: '#F4B400',
   },
   focusSunDial: {
     position: 'absolute',
-    top: RETICLE / 2 - 5,
+    top: 27,
     right: -14,
     width: 10,
     height: 10,
@@ -2453,7 +2498,7 @@ const styles = StyleSheet.create({
   },
   focusBadgeWrap: {
     position: 'absolute',
-    top: RETICLE + 4,
+    top: 68,
     left: -14,
     right: -14,
     alignItems: 'center',
@@ -2499,8 +2544,6 @@ const styles = StyleSheet.create({
     height: '100%',
     backgroundColor: '#D4AF37',
   },
-
-  // HUD layout (flex column over the viewfinder)
   hud: {
     ...StyleSheet.absoluteFillObject,
     padding: 8,
@@ -2514,6 +2557,7 @@ const styles = StyleSheet.create({
   hudBadgeColumn: {
     alignItems: 'flex-start',
     flexShrink: 1,
+    gap: 4,
   },
   hudMiddle: {
     flex: 1,
@@ -2522,92 +2566,68 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  hudBottom: {
-    flexDirection: 'column',
-    justifyContent: 'flex-end',
-  },
-  toastSlot: {
-    flex: 1,
-    alignSelf: 'stretch',
-    alignItems: 'center',
-    justifyContent: 'flex-end',
-    paddingHorizontal: 6,
-    paddingBottom: 4,
-  },
-  gestureSurface: {
-    flex: 1,
-    alignSelf: 'stretch',
-    backgroundColor: 'transparent',
-  },
   toastOverlay: {
     position: 'absolute',
-    top: '28%',
-    left: 20,
-    right: 20,
+    top: '30%',
+    left: 24,
+    right: 24,
     alignItems: 'center',
     justifyContent: 'center',
     zIndex: 99,
   },
-
-  // Assists / Recording Badges
   recBadge: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: 'rgba(0, 0, 0, 0.7)',
-    borderRadius: 8,
+    backgroundColor: 'rgba(255, 59, 48, 0.92)',
+    borderRadius: 6,
     paddingHorizontal: 8,
-    paddingVertical: 4,
-    marginBottom: 4,
+    paddingVertical: 3,
   },
   recDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    backgroundColor: '#FF3B30',
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+    backgroundColor: '#FFFFFF',
     marginRight: 6,
   },
   recText: {
     color: '#FFFFFF',
-    fontSize: 12,
-    fontWeight: '800',
-    fontVariant: ['tabular-nums'],
-  },
-  assistBadge: {
-    backgroundColor: 'rgba(0, 0, 0, 0.7)',
-    borderColor: '#F4B400',
-    borderWidth: 1,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 6,
-    marginBottom: 4,
-  },
-  assistBadgeText: {
-    color: '#F4B400',
-    fontSize: 10,
+    fontSize: 13,
     fontWeight: '700',
+    fontVariant: ['tabular-nums'],
     letterSpacing: 0.5,
   },
-
-  // Shutter Flash
+  assistBadge: {
+    backgroundColor: 'rgba(14, 16, 20, 0.6)',
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 5,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 197, 61, 0.6)',
+  },
+  assistBadgeText: {
+    color: ACCENT,
+    fontSize: 9.5,
+    fontWeight: '700',
+    letterSpacing: 0.8,
+  },
   photoFlashOverlay: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: '#FFFFFF',
+    backgroundColor: '#000000',
+    opacity: 0.85,
   },
-
-  // Countdown Overlay
   countdownOverlay: {
     ...StyleSheet.absoluteFillObject,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(0,0,0,0.4)',
+    backgroundColor: 'rgba(0,0,0,0.35)',
   },
   countdownNumber: {
     color: '#FFFFFF',
-    fontSize: 88,
-    fontWeight: '900',
+    fontSize: 96,
+    fontWeight: '200',
+    fontVariant: ['tabular-nums'],
   },
-
-  // Floating Overlay Roots
   overlayRoot: {
     ...StyleSheet.absoluteFillObject,
     justifyContent: 'space-between',
@@ -2618,91 +2638,106 @@ const styles = StyleSheet.create({
   overlayMiddle: {
     flex: 1,
     justifyContent: 'space-between',
-    paddingHorizontal: 8,
-    paddingTop: 8,
-    paddingBottom: 4,
+    paddingHorizontal: 12,
+    paddingTop: 10,
+    paddingBottom: 6,
   },
   hudMiddleRoot: {
     flex: 1,
     justifyContent: 'space-between',
   },
-  portraitRoot: {
-    flex: 1,
-  },
-  landscapeRoot: {
-    flex: 1,
-    flexDirection: 'row',
-  },
-  landscapeMain: {
-    flex: 1,
-    minWidth: 0,
-  },
-  landscapeRail: {
-    width: 128,
-    alignItems: 'center',
-    justifyContent: 'space-evenly',
-    paddingVertical: 8,
-    paddingRight: 8,
-  },
   bottomPanel: {
     paddingHorizontal: 12,
-    paddingTop: 4,
-    backgroundColor: 'transparent',
+    paddingTop: 8,
     zIndex: 20,
+    gap: 6,
   },
-
-  // Top Bar (Horizontal Scroll Cinema Pro Strip)
-  topBar: {
-    backgroundColor: 'transparent',
-    zIndex: 20,
+  pressedScale: {
+    transform: [{scale: 0.92}],
   },
-  topBarScrollView: {
-    flexGrow: 0,
+  pressedDim: {
+    opacity: 0.6,
   },
-  topBarScroll: {
+  disabledBtn: {
+    opacity: 0.35,
+  },
+  topBarRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    gap: 7,
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
   },
-  topPillBtn: {
-    flexDirection: 'row',
+  roundBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: 'rgba(14, 16, 20, 0.55)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
     alignItems: 'center',
     justifyContent: 'center',
-    minHeight: 36,
-    paddingHorizontal: 12,
-    borderRadius: 18,
-    backgroundColor: 'rgba(20, 24, 30, 0.72)',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.20)',
   },
-  topPillBtnActive: {
-    backgroundColor: 'rgba(244, 180, 0, 0.22)',
-    borderColor: '#F4B400',
+  roundBtnActive: {
+    backgroundColor: 'rgba(255, 197, 61, 0.16)',
+    borderColor: 'rgba(255, 197, 61, 0.75)',
   },
-  topPillBtnReset: {
-    backgroundColor: 'rgba(255, 68, 68, 0.18)',
-    borderColor: 'rgba(255, 68, 68, 0.6)',
+  roundBtnInner: {
+    width: 40,
+    height: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  topPillText: {
-    color: 'rgba(255, 255, 255, 0.85)',
-    fontSize: 11,
+  roundBtnText: {
+    color: 'rgba(255, 255, 255, 0.92)',
+    fontSize: 9.5,
     fontWeight: '700',
-    letterSpacing: 0.5,
+    letterSpacing: 0.6,
   },
-  topPillTextActive: {
-    color: '#F4B400',
-    fontWeight: '800',
+  roundBtnTextActive: {
+    color: ACCENT,
   },
-  topPillTextReset: {
-    color: '#FF7777',
+  roundBtnDot: {
+    position: 'absolute',
+    top: 3,
+    right: 3,
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  qualityBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: 12,
+    backgroundColor: 'rgba(14, 16, 20, 0.55)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.22)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  qualityBtnInner: {
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  qualityRes: {
+    color: '#FFFFFF',
+    fontSize: 11,
     fontWeight: '800',
+    letterSpacing: 0.3,
+  },
+  qualityFps: {
+    color: 'rgba(255, 255, 255, 0.6)',
+    fontSize: 9,
+    fontWeight: '700',
+    marginTop: 1,
+    fontVariant: ['tabular-nums'],
   },
   resetModalBtn: {
-    backgroundColor: 'rgba(255, 68, 68, 0.15)',
-    borderColor: '#FF5555',
-    borderWidth: 1,
+    backgroundColor: 'rgba(255, 69, 58, 0.12)',
+    borderColor: 'rgba(255, 69, 58, 0.6)',
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 12,
     paddingVertical: 11,
     alignItems: 'center',
@@ -2710,269 +2745,163 @@ const styles = StyleSheet.create({
     marginBottom: 14,
   },
   resetModalBtnText: {
-    color: '#FF6666',
-    fontSize: 13,
-    fontWeight: '800',
-    letterSpacing: 0.6,
-  },
-  topQualityPill: {
-    minHeight: 32,
-    justifyContent: 'center',
-    backgroundColor: 'rgba(32, 32, 32, 0.9)',
-    paddingHorizontal: 12,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.22)',
-  },
-  topQualityPillText: {
-    color: '#FFFFFF',
-    fontSize: 11,
-    fontWeight: '800',
-    letterSpacing: 0.6,
-  },
-  topPillStatusDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: 'rgba(255, 255, 255, 0.3)',
-    marginRight: 6,
-  },
-  topPillDotGreen: {
-    backgroundColor: '#00FF66',
-    shadowColor: '#00FF66',
-    shadowOpacity: 0.9,
-    shadowRadius: 4,
-  },
-  topPillDotAmber: {
-    backgroundColor: '#F4B400',
-  },
-  topIconBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    backgroundColor: 'rgba(40, 40, 40, 0.85)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  topIconBtnActive: {
-    backgroundColor: 'rgba(244, 180, 0, 0.25)',
-    borderColor: '#F4B400',
-    borderWidth: 1,
-  },
-  topIconText: {
-    color: '#FFFFFF',
-    fontSize: 16,
-  },
-  topIconTextActive: {
-    color: '#F4B400',
-  },
-  qualityPill: {
-    minHeight: 34,
-    justifyContent: 'center',
-    backgroundColor: 'rgba(40, 40, 40, 0.85)',
-    paddingHorizontal: 10,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.2)',
-    flexShrink: 1,
-  },
-  qualityPillText: {
-    color: '#FFFFFF',
+    color: '#FF6961',
     fontSize: 12,
     fontWeight: '700',
-    letterSpacing: 0.5,
+    letterSpacing: 0.8,
   },
-  badgePill: {
-    minHeight: 30,
-    justifyContent: 'center',
-    backgroundColor: 'rgba(40, 40, 40, 0.85)',
-    paddingHorizontal: 8,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.2)',
-  },
-  badgePillActive: {
-    borderColor: '#F4B400',
-    backgroundColor: 'rgba(244, 180, 0, 0.2)',
-  },
-  badgePillText: {
-    color: '#CCCCCC',
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  badgePillTextActive: {
-    color: '#F4B400',
-  },
-
-  // Live RGB Histogram
   histogramCard: {
-    width: 76,
-    height: 34,
-    backgroundColor: 'rgba(15, 15, 15, 0.75)',
+    width: 84,
+    height: 40,
+    backgroundColor: 'rgba(14, 16, 20, 0.55)',
     borderRadius: 6,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.15)',
-    padding: 3,
-    justifyContent: 'flex-end',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    paddingHorizontal: 4,
+    paddingVertical: 3,
     overflow: 'hidden',
   },
   histBarsContainer: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'flex-end',
     justifyContent: 'space-between',
-    width: '100%',
-    height: '100%',
   },
   histBar: {
     width: 2,
-    borderRadius: 1,
+    borderTopLeftRadius: 1,
+    borderTopRightRadius: 1,
+    backgroundColor: 'rgba(255, 255, 255, 0.78)',
   },
-
-  // Left Floating Column
+  histBarClipped: {
+    backgroundColor: '#FF453A',
+  },
   leftFloatingColumn: {
     justifyContent: 'center',
   },
-  leftBadgePill: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
-    backgroundColor: 'rgba(20, 20, 20, 0.65)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginVertical: 4,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.18)',
-  },
-  leftBadgePillActive: {
-    borderColor: '#F4B400',
-    backgroundColor: 'rgba(244, 180, 0, 0.25)',
-  },
-  leftBadgeText: {
-    color: '#FFFFFF',
-    fontSize: 11,
-    fontWeight: '800',
-  },
-  leftBadgeTextActive: {
-    color: '#F4B400',
-  },
-
-  // Right Zoom Stepper
   zoomStepperContainer: {
-    backgroundColor: 'rgba(20, 20, 20, 0.7)',
+    backgroundColor: 'rgba(14, 16, 20, 0.45)',
     borderRadius: 22,
-    paddingVertical: 4,
-    paddingHorizontal: 4,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.15)',
+    padding: 3,
+    gap: 2,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.12)',
   },
   zoomStepBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     alignItems: 'center',
     justifyContent: 'center',
-    marginVertical: 1,
   },
   zoomStepBtnActive: {
-    backgroundColor: '#FFFFFF',
+    backgroundColor: 'rgba(14, 16, 20, 0.85)',
+    borderWidth: 1,
+    borderColor: ACCENT,
   },
   zoomStepText: {
-    color: 'rgba(255, 255, 255, 0.8)',
+    color: 'rgba(255, 255, 255, 0.85)',
     fontSize: 11,
     fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
   zoomStepTextActive: {
-    color: '#000000',
+    color: ACCENT,
+    fontSize: 11.5,
   },
-
-  // Quick dial
   quickDialContainer: {
-    backgroundColor: 'rgba(15, 15, 15, 0.92)',
-    borderRadius: 16,
+    backgroundColor: 'rgba(14, 16, 20, 0.78)',
+    borderRadius: 14,
     paddingVertical: 6,
-    paddingHorizontal: 4,
-    marginBottom: 6,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.15)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.12)',
   },
   quickDialScroll: {
     flexDirection: 'row',
     alignItems: 'center',
+    paddingHorizontal: 6,
+    gap: 6,
   },
   dialOptionChip: {
-    minWidth: 44,
+    minWidth: 48,
     alignItems: 'center',
     paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 12,
-    backgroundColor: 'rgba(255, 255, 255, 0.08)',
-    marginHorizontal: 3,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: 'rgba(255, 255, 255, 0.07)',
   },
   dialOptionChipActive: {
-    backgroundColor: '#F4B400',
+    backgroundColor: ACCENT,
   },
   dialOptionText: {
     color: '#FFFFFF',
     fontSize: 12,
     fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
   dialOptionTextActive: {
     color: '#000000',
   },
-
-  // Telemetry capsule
   telemetryBar: {
     flexDirection: 'row',
-    backgroundColor: 'rgba(18, 22, 28, 0.78)',
-    borderRadius: 20,
-    paddingVertical: 5,
-    paddingHorizontal: 6,
-    justifyContent: 'space-between',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.18)',
-    marginVertical: 3,
+    backgroundColor: 'rgba(14, 16, 20, 0.6)',
+    borderRadius: 16,
+    padding: 4,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.12)',
   },
   telemetrySection: {
     flex: 1,
+    height: 50,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 4,
-    paddingVertical: 4,
-    minHeight: 42,
     borderRadius: 12,
   },
+  telemetrySectionOpen: {
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+  },
   telemetrySectionInner: {
+    width: 50,
+    height: 50,
     alignItems: 'center',
     justifyContent: 'center',
-    minWidth: 44,
-    minHeight: 38,
   },
   telemetryLabel: {
-    color: '#888888',
-    fontSize: 10,
-    fontWeight: '800',
-    letterSpacing: 0.5,
-    marginBottom: 2,
+    color: 'rgba(255, 255, 255, 0.45)',
+    fontSize: 8.5,
+    fontWeight: '700',
+    letterSpacing: 0.8,
+    marginBottom: 3,
   },
   telemetryLabelActive: {
-    color: '#F4B400',
+    color: ACCENT,
   },
   telemetryValue: {
     color: '#FFFFFF',
-    fontSize: 12,
-    fontWeight: '700',
-    fontFamily: Platform.OS === 'android' ? 'monospace' : 'Courier',
+    fontSize: 13,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+    maxWidth: 50,
   },
-
-  // Filter Presets Strip (inside viewfinder HUD)
+  telemetryValueManual: {
+    color: ACCENT,
+  },
   filterStripContainer: {
-    backgroundColor: 'rgba(0, 0, 0, 0.45)',
-    borderRadius: 14,
-    paddingVertical: 6,
-    marginBottom: 4,
+    backgroundColor: 'rgba(14, 16, 20, 0.72)',
+    borderRadius: 16,
+    paddingTop: 8,
+    paddingBottom: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.12)',
   },
   filterStripLocked: {
-    opacity: 0.4,
+    opacity: 0.45,
+  },
+  filterNotice: {
+    color: 'rgba(255, 255, 255, 0.6)',
+    fontSize: 11,
+    paddingHorizontal: 14,
+    paddingBottom: 6,
   },
   categoryScrollWrap: {
     flexGrow: 0,
@@ -2980,228 +2909,193 @@ const styles = StyleSheet.create({
   categoryScroll: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 8,
-    paddingBottom: 6,
+    paddingHorizontal: 10,
+    paddingBottom: 8,
   },
   categoryChip: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 12,
-    backgroundColor: 'rgba(60, 60, 60, 0.75)',
-    marginRight: 6,
-  },
-  categoryChipActive: {
-    backgroundColor: '#FFFFFF',
+    paddingHorizontal: 9,
+    paddingVertical: 3,
   },
   categoryChipText: {
-    color: '#CCCCCC',
-    fontSize: 11,
+    color: 'rgba(255, 255, 255, 0.5)',
+    fontSize: 12,
     fontWeight: '600',
   },
   categoryChipTextActive: {
-    color: '#000000',
+    color: '#FFFFFF',
     fontWeight: '800',
   },
   filterCardsScroll: {
-    paddingHorizontal: 8,
+    paddingHorizontal: 10,
+    gap: 8,
   },
   filterCard: {
-    width: 58,
+    width: 60,
     alignItems: 'center',
-    marginRight: 6,
-  },
-  filterCardSelected: {
-    opacity: 1,
   },
   filterCardThumbnail: {
-    width: 54,
-    height: 38,
-    borderRadius: 8,
+    width: 58,
+    height: 58,
+    borderRadius: 12,
     overflow: 'hidden',
-    borderWidth: 1.5,
+    borderWidth: 2,
     borderColor: 'transparent',
   },
   filterCardThumbSelected: {
-    borderColor: '#F4B400',
+    borderColor: ACCENT,
   },
-  filterCardGradientHalf: {
-    position: 'absolute',
-    bottom: 0,
-    left: 0,
-    right: 0,
-    height: '50%',
-    opacity: 0.9,
-  },
-  filterActiveDot: {
-    position: 'absolute',
-    top: 3,
-    right: 3,
-    width: 7,
-    height: 7,
-    borderRadius: 3.5,
-    backgroundColor: '#F4B400',
+  filterSwatchBand: {
+    flex: 1,
   },
   filterCardName: {
-    color: '#DDDDDD',
-    fontSize: 9,
+    color: 'rgba(255, 255, 255, 0.75)',
+    fontSize: 10,
     fontWeight: '600',
-    marginTop: 2,
+    marginTop: 4,
     textAlign: 'center',
-    width: 56,
+    width: 60,
   },
   filterCardNameSelected: {
-    color: '#F4B400',
+    color: ACCENT,
     fontWeight: '800',
   },
-
-  // Mode Switcher Bar
   modeBarContainer: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 2,
-  },
-  modeBarLandscape: {
-    flexDirection: 'column',
-    paddingVertical: 0,
+    gap: 18,
+    paddingTop: 2,
   },
   modePill: {
-    paddingHorizontal: 16,
-    paddingVertical: 5,
-    borderRadius: 14,
-    marginHorizontal: 4,
-    marginVertical: 1,
-    minHeight: 28,
-    minWidth: 60,
     alignItems: 'center',
-    justifyContent: 'center',
-  },
-  modePillSelected: {
-    backgroundColor: '#FFFFFF',
+    paddingHorizontal: 6,
+    paddingVertical: 4,
   },
   modeText: {
-    color: '#999999',
-    fontSize: 13,
+    color: 'rgba(255, 255, 255, 0.55)',
+    fontSize: 12,
     fontWeight: '700',
-    letterSpacing: 0.5,
+    letterSpacing: 1.4,
   },
   modeTextSelected: {
-    color: '#000000',
-    fontWeight: '800',
+    color: ACCENT,
   },
-
-  // Bottom Control Deck
+  modeIndicator: {
+    width: 4,
+    height: 4,
+    borderRadius: 2,
+    marginTop: 4,
+    backgroundColor: 'transparent',
+  },
+  modeIndicatorActive: {
+    backgroundColor: ACCENT,
+  },
   bottomDeck: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 12,
-    paddingTop: 2,
-    paddingBottom: 4,
-  },
-  bottomDeckLandscape: {
-    flexDirection: 'column',
-    paddingHorizontal: 0,
+    paddingHorizontal: 20,
+    paddingBottom: 2,
   },
   galleryThumbnailBtn: {
-    width: 50,
-    height: 50,
-    borderRadius: 10,
-    overflow: 'hidden',
-    backgroundColor: 'rgba(30, 30, 30, 0.7)',
+    width: 52,
+    height: 52,
+    borderRadius: 12,
     borderWidth: 1.5,
-    borderColor: 'rgba(255, 255, 255, 0.3)',
-    alignItems: 'center',
-    justifyContent: 'center',
+    borderColor: 'rgba(255, 255, 255, 0.85)',
+    overflow: 'hidden',
+    backgroundColor: 'rgba(14, 16, 20, 0.6)',
+  },
+  galleryThumbnailInner: {
+    flex: 1,
   },
   galleryThumbnailImg: {
     width: '100%',
     height: '100%',
   },
   galleryPlaceholderBox: {
-    width: '100%',
-    height: '100%',
+    flex: 1,
+    backgroundColor: 'rgba(255, 255, 255, 0.06)',
+  },
+  galleryVideoBadge: {
+    position: 'absolute',
+    left: 4,
+    bottom: 4,
+    width: 14,
+    height: 14,
+    borderRadius: 7,
+    backgroundColor: 'rgba(0, 0, 0, 0.6)',
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: '#1b222a',
   },
-  galleryPlaceholderText: {
-    fontSize: 10,
-    color: '#D4AF37',
-    fontWeight: '900',
-    letterSpacing: 0.8,
+  galleryVideoTriangle: {
+    marginLeft: 2,
+    width: 0,
+    height: 0,
+    borderTopWidth: 4,
+    borderBottomWidth: 4,
+    borderLeftWidth: 6,
+    borderTopColor: 'transparent',
+    borderBottomColor: 'transparent',
+    borderLeftColor: '#FFFFFF',
   },
-
-  // Shutter Button
   shutterOuterRing: {
-    width: 76,
-    height: 76,
-    borderRadius: 38,
+    width: 78,
+    height: 78,
+    borderRadius: 39,
     borderWidth: 4,
     borderColor: '#FFFFFF',
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(0, 0, 0, 0.1)',
-    marginVertical: 6,
   },
   shutterOuterRingRecording: {
-    borderColor: '#FF3B30',
+    borderColor: 'rgba(255, 255, 255, 0.9)',
+  },
+  shutterPressed: {
+    transform: [{scale: 0.94}],
   },
   shutterBusy: {
     opacity: 0.6,
   },
-  disabledBtn: {
-    opacity: 0.4,
-  },
   shutterVideoInner: {
-    width: 58,
-    height: 58,
-    borderRadius: 29,
+    width: 62,
+    height: 62,
+    borderRadius: 31,
     backgroundColor: '#FF3B30',
   },
   shutterPhotoInner: {
-    width: 58,
-    height: 58,
-    borderRadius: 29,
+    width: 62,
+    height: 62,
+    borderRadius: 31,
     backgroundColor: '#FFFFFF',
   },
-  shutterProInner: {
-    width: 58,
-    height: 58,
-    borderRadius: 29,
-    backgroundColor: '#D4AF37',
-  },
   recordingSquare: {
-    width: 30,
-    height: 30,
+    width: 28,
+    height: 28,
     borderRadius: 6,
     backgroundColor: '#FF3B30',
   },
-
   flipCameraBtn: {
-    width: 50,
-    height: 50,
-    borderRadius: 25,
-    backgroundColor: 'rgba(30, 30, 30, 0.7)',
-    borderWidth: 1.5,
-    borderColor: 'rgba(255, 255, 255, 0.25)',
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    backgroundColor: 'rgba(14, 16, 20, 0.55)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.2)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  flipIconWrap: {
+    width: 52,
+    height: 52,
     alignItems: 'center',
     justifyContent: 'center',
   },
   flipCameraIcon: {
-    fontSize: 10,
+    fontSize: 24,
     color: '#FFFFFF',
-    fontWeight: '900',
-    letterSpacing: 0.8,
+    fontWeight: '400',
   },
-  topTextBtn: {
-    color: '#E0E0E0',
-    fontSize: 10,
-    fontWeight: '900',
-    letterSpacing: 0.6,
-  },
-
-  // Post-Shot Cinema Review & LUT Studio Modal
   postShotModalOverlay: {
     flex: 1,
     backgroundColor: 'rgba(0, 0, 0, 0.85)',
@@ -3463,8 +3357,6 @@ const styles = StyleSheet.create({
     fontWeight: '900',
     letterSpacing: 1,
   },
-
-  // Toast
   toastContainer: {
     backgroundColor: 'rgba(18, 18, 18, 0.92)',
     paddingHorizontal: 14,
@@ -3481,8 +3373,6 @@ const styles = StyleSheet.create({
     letterSpacing: 0.3,
     textAlign: 'center',
   },
-
-  // Modals
   modalBackdrop: {
     flex: 1,
     backgroundColor: 'rgba(0, 0, 0, 0.7)',
@@ -3539,8 +3429,6 @@ const styles = StyleSheet.create({
     fontSize: 18,
     fontWeight: '800',
   },
-
-  // Settings & Grid Row Styles
   settingsSectionHeader: {
     marginTop: 14,
     marginBottom: 6,

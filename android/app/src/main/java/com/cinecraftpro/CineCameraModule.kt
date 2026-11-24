@@ -106,6 +106,31 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
         map.putBoolean("supportsWhiteBalanceLock", true)
         map.putBoolean("supportsFlash", c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true)
         map.putBoolean("supportsStabilization", true)
+        // In-camera filter looks are rendered with a CONTRAST_CURVE tone map; LOG needs it too.
+        val toneModes = c.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)?.toList() ?: emptyList()
+        val maxCurvePoints = c.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 0
+        map.putBoolean("supportsToneCurve",
+          toneModes.contains(CameraCharacteristics.TONEMAP_MODE_CONTRAST_CURVE) && maxCurvePoints >= 2)
+        val effects = Arguments.createArray()
+        c.get(CameraCharacteristics.CONTROL_AVAILABLE_EFFECTS)?.forEach { mode ->
+          when (mode) {
+            CameraCharacteristics.CONTROL_EFFECT_MODE_MONO -> effects.pushString("mono")
+            CameraCharacteristics.CONTROL_EFFECT_MODE_NEGATIVE -> effects.pushString("negative")
+            CameraCharacteristics.CONTROL_EFFECT_MODE_SOLARIZE -> effects.pushString("solarize")
+            CameraCharacteristics.CONTROL_EFFECT_MODE_SEPIA -> effects.pushString("sepia")
+            CameraCharacteristics.CONTROL_EFFECT_MODE_AQUA -> effects.pushString("aqua")
+          }
+        }
+        map.putArray("supportedEffects", effects)
+        val maxDigitalZoom = c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
+        if (Build.VERSION.SDK_INT >= 30) {
+          val ratioRange = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+          map.putDouble("minZoomFactor", (ratioRange?.lower ?: 1f).toDouble())
+          map.putDouble("maxZoomFactor", (ratioRange?.upper ?: maxDigitalZoom).toDouble())
+        } else {
+          map.putDouble("minZoomFactor", 1.0)
+          map.putDouble("maxZoomFactor", maxDigitalZoom.toDouble())
+        }
         map.putBoolean("supportsHDR", tenBit)
         map.putBoolean("supports10Bit", tenBit)
         map.putArray("dynamicRangeProfiles", dynamicRangeProfiles)

@@ -141,7 +141,11 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
     private var opticalStabilizationEnabled = false
     private var filterEffectMode: Int = CaptureRequest.CONTROL_EFFECT_MODE_OFF
     private var filterColorGains: android.hardware.camera2.params.RggbChannelVector? = null
-    private var filterExposureComp: Int? = null
+    /** Per-channel [x0, y0, x1, y1, ...] tone curves for the active filter look (null = camera default). */
+    private var filterToneCurve: Triple<FloatArray, FloatArray, FloatArray>? = null
+    /** Exposure compensation in EV; converted to device AE compensation steps when applied. */
+    private var filterExposureComp: Double? = null
+    private var currentZoomFactor: Float = 1f
     private var flashMode: String = "off"
     private var aeLocked: Boolean = false
     private var currentUiRotation: Int = 0
@@ -156,37 +160,90 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
     private val cachedFocusMask = IntArray(32 * 18)
     private val cachedFalseColorMask = IntArray(32 * 18)
 
-    private fun buildLogTonemapCurve(profileType: String): android.hardware.camera2.params.TonemapCurve {
-      val points = 32
-      val red = FloatArray(points * 2)
-      val green = FloatArray(points * 2)
-      val blue = FloatArray(points * 2)
-      for (i in 0 until points) {
-        val t = i.toFloat() / (points - 1).toFloat()
-        val outVal = when (profileType.lowercase()) {
-          "slog3", "s-log3" -> {
-            if (t <= 0.01125f) (t * 1.5f + 0.095f).coerceIn(0f, 1f)
-            else (0.095f + 0.82f * (kotlin.math.ln(1f + 9f * t) / kotlin.math.ln(10f))).coerceIn(0f, 1f)
-          }
-          "logc", "arri" -> {
-            (0.092f + 0.85f * kotlin.math.sqrt(t)).coerceIn(0f, 1f)
-          }
-          "clog", "canon" -> {
-            (0.08f + 0.86f * (kotlin.math.ln(1f + 8f * t) / kotlin.math.ln(9f))).coerceIn(0f, 1f)
-          }
-          "dlog", "d-log" -> {
-            (0.06f + 0.88f * (kotlin.math.ln(1f + 6f * t) / kotlin.math.ln(7f))).coerceIn(0f, 1f)
-          }
-          else -> {
-            (0.07f + 0.87f * Math.pow(t.toDouble(), 0.6).toFloat()).coerceIn(0f, 1f)
-          }
+    /**
+     * Manufacturer LOG transfer functions. [x] is scene-linear reflectance (0..1, 0.18 = middle grey);
+     * the result is the normalised code value the tone curve outputs.
+     */
+    private fun logEncode(profileType: String, x: Double): Double {
+      val log10 = { v: Double -> kotlin.math.log10(v) }
+      val out = when (profileType.lowercase()) {
+        "slog3", "s-log3" -> {
+          // Sony S-Log3
+          if (x >= 0.01125) (420.0 + log10((x + 0.01) / 0.19) * 261.5) / 1023.0
+          else (x * (171.2102946929 - 95.0) / 0.01125 + 95.0) / 1023.0
         }
-        val idx = i * 2
-        red[idx] = t; red[idx + 1] = outVal
-        green[idx] = t; green[idx + 1] = outVal
-        blue[idx] = t; blue[idx + 1] = outVal
+        "logc", "arri" -> {
+          // ARRI LogC3 (EI 800)
+          if (x > 0.010591) 0.247190 * log10(5.555556 * x + 0.052272) + 0.385537
+          else 5.367655 * x + 0.092809
+        }
+        "clog", "canon" -> {
+          // Canon Log 2
+          val v = x / 0.9
+          if (v < 0) -0.24136077 * log10(-v * 87.09937546 + 1.0) + 0.092864125
+          else 0.24136077 * log10(87.09937546 * v + 1.0) + 0.092864125
+        }
+        "dlog", "d-log" -> {
+          // DJI D-Log
+          if (x <= 0.0078) 6.025 * x + 0.0929
+          else log10(x * 0.9892 + 0.0108) * 0.256663 + 0.584555
+        }
+        else -> {
+          // Cine Flat: sRGB encode followed by a gentle shoulder/lift
+          val srgb = if (x <= 0.0031308) 12.92 * x else 1.055 * Math.pow(x, 1.0 / 2.4) - 0.055
+          Math.pow(srgb, 0.85) * 0.86 + 0.06
+        }
       }
-      return android.hardware.camera2.params.TonemapCurve(red, green, blue)
+      return out.coerceIn(0.0, 1.0)
+    }
+
+    /** Camera2 requires 2..[TONEMAP_MAX_CURVE_POINTS] points; keep the curve small for HAL throughput. */
+    private fun uniformCurvePoints(maxCurvePoints: Int): Int = maxCurvePoints.coerceIn(2, 128)
+
+    private fun buildLogTonemapCurve(profileType: String, maxCurvePoints: Int): android.hardware.camera2.params.TonemapCurve {
+      val points = uniformCurvePoints(maxCurvePoints)
+      val curve = FloatArray(points * 2)
+      for (i in 0 until points) {
+        val x = i.toDouble() / (points - 1).toDouble()
+        curve[i * 2] = x.toFloat()
+        curve[i * 2 + 1] = logEncode(profileType, x).toFloat()
+      }
+      return android.hardware.camera2.params.TonemapCurve(curve, curve.copyOf(), curve.copyOf())
+    }
+
+    /** Resamples an arbitrary monotonic [x0, y0, x1, y1, ...] curve onto evenly spaced points. */
+    private fun fitCurve(source: FloatArray, maxCurvePoints: Int): FloatArray {
+      val points = uniformCurvePoints(maxCurvePoints)
+      val srcPoints = source.size / 2
+      val out = FloatArray(points * 2)
+      var seg = 0
+      for (i in 0 until points) {
+        val x = i.toFloat() / (points - 1).toFloat()
+        while (seg < srcPoints - 2 && source[(seg + 1) * 2] < x) seg++
+        val x0 = source[seg * 2]
+        val y0 = source[seg * 2 + 1]
+        val x1 = source[(seg + 1) * 2]
+        val y1 = source[(seg + 1) * 2 + 1]
+        val t = if (x1 > x0) ((x - x0) / (x1 - x0)).coerceIn(0f, 1f) else 0f
+        out[i * 2] = x
+        out[i * 2 + 1] = y0 + (y1 - y0) * t
+      }
+      return out
+    }
+
+    /** Validates one JS tone-curve channel: >= 2 points, strictly increasing x, spanning 0..1. */
+    private fun parseCurveChannel(array: com.facebook.react.bridge.ReadableArray?): FloatArray? {
+      if (array == null || array.size() < 4 || array.size() % 2 != 0) return null
+      val out = FloatArray(array.size())
+      var lastX = -1f
+      for (i in 0 until array.size() / 2) {
+        val x = array.getDouble(i * 2).toFloat().coerceIn(0f, 1f)
+        if (x <= lastX) return null
+        lastX = x
+        out[i * 2] = x
+        out[i * 2 + 1] = array.getDouble(i * 2 + 1).toFloat().coerceIn(0f, 1f)
+      }
+      return if (out[0] == 0f && out[out.size - 2] == 1f) out else null
     }
 
     init {
@@ -326,6 +383,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       if (id == cameraId || isRecording || recordingStartError == "RECORDING_STARTING") return
       closeCamera()
       cameraId = id
+      currentZoomFactor = 1f
       if (texture.isAvailable) openCamera(texture.width, texture.height)
     }
 
@@ -618,7 +676,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
           else (sensorOrientation - deviceDegrees + 360) % 360
         val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
           addTarget(reader.surface)
-          configureManualControls(this, device.id)
+          configureManualControls(this, device.id, highQuality = true)
           val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toList().orEmpty()
           if (manualFocus == null && afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
@@ -673,7 +731,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       }
     }
 
-    private fun configureManualControls(builder: CaptureRequest.Builder, id: String) {
+    private fun configureManualControls(builder: CaptureRequest.Builder, id: String, highQuality: Boolean = false) {
       val c = cameraManager.getCameraCharacteristics(id)
       val isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
       val exposureRange = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
@@ -732,16 +790,13 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
           else -> CaptureRequest.CONTROL_AWB_MODE_AUTO
         }
         builder.set(CaptureRequest.CONTROL_AWB_MODE, targetMode)
-        builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY)
-      } else if (!isLog && filterColorGains != null) {
-        builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
-        builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
-        builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, filterColorGains)
       } else {
-        // Pure neutral Auto White Balance calibrated by hardware ISP
+        // Pure neutral Auto White Balance calibrated by hardware ISP. Filter looks are rendered with
+        // tone curves (below), never by overriding the AWB gains, so there is no green/magenta cast.
         builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-        builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY)
       }
+      builder.set(CaptureRequest.COLOR_CORRECTION_MODE,
+        if (highQuality) CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY else CaptureRequest.COLOR_CORRECTION_MODE_FAST)
 
       if (aeLocked) {
         builder.set(CaptureRequest.CONTROL_AE_LOCK, true)
@@ -767,28 +822,65 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       }
       if (filterExposureComp != null && (manualIso == null && manualExposureNs == null)) {
         val compRange = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
-        if (compRange != null) {
-          builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
-            filterExposureComp!!.coerceIn(compRange.lower, compRange.upper))
+        val compStep = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble() ?: 0.0
+        if (compRange != null && compStep > 0.0) {
+          // JS sends EV; the HAL expects an integer number of compensation steps.
+          val steps = Math.round(filterExposureComp!! / compStep).toInt()
+          builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps.coerceIn(compRange.lower, compRange.upper))
         }
       }
-      if (!activeLogProfile.isNullOrBlank() && activeLogProfile != "off" && activeLogProfile != "none") {
-        val maxCurvePoints = c.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 0
-        if (maxCurvePoints > 0) {
+
+      // Tone mapping, edge enhancement & noise reduction
+      val toneModes = c.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)?.toList().orEmpty()
+      val maxCurvePoints = c.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 0
+      val curveSupported = toneModes.contains(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE) && maxCurvePoints >= 2
+      val edgeModes = c.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)?.toList().orEmpty()
+      val nrModes = c.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)?.toList().orEmpty()
+      val edgeMode: Int? = when {
+        highQuality && edgeModes.contains(CaptureRequest.EDGE_MODE_HIGH_QUALITY) -> CaptureRequest.EDGE_MODE_HIGH_QUALITY
+        edgeModes.contains(CaptureRequest.EDGE_MODE_FAST) -> CaptureRequest.EDGE_MODE_FAST
+        else -> null
+      }
+      val nrMode: Int? = when {
+        highQuality && nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) -> CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+        nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) -> CaptureRequest.NOISE_REDUCTION_MODE_FAST
+        else -> null
+      }
+      val defaultToneMode: Int? = when {
+        highQuality && toneModes.contains(CaptureRequest.TONEMAP_MODE_HIGH_QUALITY) -> CaptureRequest.TONEMAP_MODE_HIGH_QUALITY
+        toneModes.contains(CaptureRequest.TONEMAP_MODE_FAST) -> CaptureRequest.TONEMAP_MODE_FAST
+        toneModes.contains(CaptureRequest.TONEMAP_MODE_HIGH_QUALITY) -> CaptureRequest.TONEMAP_MODE_HIGH_QUALITY
+        else -> null
+      }
+      val toneCurve = filterToneCurve
+      if (isLog) {
+        if (curveSupported) {
           builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)
-          builder.set(CaptureRequest.TONEMAP_CURVE, buildLogTonemapCurve(activeLogProfile!!))
-        } else {
-          builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_FAST)
+          builder.set(CaptureRequest.TONEMAP_CURVE, buildLogTonemapCurve(activeLogProfile!!, maxCurvePoints))
+        } else if (defaultToneMode != null) {
+          builder.set(CaptureRequest.TONEMAP_MODE, defaultToneMode)
         }
-        val edgeModes = c.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)?.toList().orEmpty()
         if (edgeModes.contains(CaptureRequest.EDGE_MODE_OFF)) {
           builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
         }
-        val nrModes = c.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)?.toList().orEmpty()
         if (nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)) {
           builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)
         }
+      } else {
+        if (toneCurve != null && curveSupported) {
+          builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)
+          builder.set(CaptureRequest.TONEMAP_CURVE, android.hardware.camera2.params.TonemapCurve(
+            fitCurve(toneCurve.first, maxCurvePoints),
+            fitCurve(toneCurve.second, maxCurvePoints),
+            fitCurve(toneCurve.third, maxCurvePoints)))
+        } else if (defaultToneMode != null) {
+          builder.set(CaptureRequest.TONEMAP_MODE, defaultToneMode)
+        }
+        if (edgeMode != null) builder.set(CaptureRequest.EDGE_MODE, edgeMode)
+        if (nrMode != null) builder.set(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
       }
+      // Re-apply zoom so rebuilt requests (filters, recording, stills) keep the user's framing.
+      applyZoomTo(builder, c)
     }
 
     private fun kelvinToGains(k: Int): android.hardware.camera2.params.RggbChannelVector {
@@ -832,25 +924,32 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
     @Synchronized fun applyZoom(requestedFactor: Float) {
       val device = camera ?: error("Camera preview is not ready.")
       val characteristics = cameraManager.getCameraCharacteristics(device.id)
-      val maxZoom = (characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceAtLeast(1f)
       val builder = activeBuilder ?: error("Capture request is not ready.")
+      currentZoomFactor = requestedFactor
+      applyZoomTo(builder, characteristics)
+      val current = session ?: error("Capture session is not ready.")
+      current.setRepeatingRequest(builder.build(), telemetryCallback, cameraHandler)
+    }
+
+    /** Writes [currentZoomFactor] into [builder]; called for every request so zoom survives rebuilds. */
+    private fun applyZoomTo(builder: CaptureRequest.Builder, characteristics: CameraCharacteristics) {
+      val maxZoom = (characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceAtLeast(1f)
       if (Build.VERSION.SDK_INT >= 30) {
         val ratioRange = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
         if (ratioRange != null) {
           // Use full hardware range — includes sub-1x wide-angle on supported devices
-          val factor = requestedFactor.coerceIn(ratioRange.lower, ratioRange.upper)
-          builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, factor)
-        } else {
-          // Legacy crop zoom: min is always 1x (full sensor)
-          val factor = requestedFactor.coerceIn(1f, maxZoom)
-          applyCropZoom(builder, characteristics, factor)
+          builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoomFactor.coerceIn(ratioRange.lower, ratioRange.upper))
+          return
         }
-      } else {
-        val factor = requestedFactor.coerceIn(1f, maxZoom)
-        applyCropZoom(builder, characteristics, factor)
       }
-      val current = session ?: error("Capture session is not ready.")
-      current.setRepeatingRequest(builder.build(), telemetryCallback, cameraHandler)
+      if (currentZoomFactor > 1f) {
+        // Legacy crop zoom: min is always 1x (full sensor)
+        applyCropZoom(builder, characteristics, currentZoomFactor.coerceIn(1f, maxZoom))
+      } else {
+        characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let {
+          builder.set(CaptureRequest.SCALER_CROP_REGION, android.graphics.Rect(it))
+        }
+      }
     }
 
     private fun applyCropZoom(builder: CaptureRequest.Builder, characteristics: CameraCharacteristics, factor: Float) {
@@ -1020,8 +1119,18 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
           filterColorGains = null
         }
       }
+      if (controls.hasKey("toneCurve")) {
+        // Tone curves supersede the legacy colour-gain looks.
+        filterColorGains = null
+        filterToneCurve = if (controls.isNull("toneCurve")) null else controls.getMap("toneCurve")?.let { curve ->
+          val r = parseCurveChannel(if (curve.hasKey("r")) curve.getArray("r") else null)
+          val g = parseCurveChannel(if (curve.hasKey("g")) curve.getArray("g") else null)
+          val b = parseCurveChannel(if (curve.hasKey("b")) curve.getArray("b") else null)
+          if (r != null && g != null && b != null) Triple(r, g, b) else null
+        }
+      }
       if (controls.hasKey("exposureComp")) {
-        filterExposureComp = controls.getInt("exposureComp")
+        filterExposureComp = controls.getDouble("exposureComp")
       }
       if (controls.hasKey("flashMode")) {
         flashMode = controls.getString("flashMode") ?: "off"
@@ -1078,7 +1187,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
           filterColorGains = null
         }
         if (options.hasKey("exposureComp")) {
-          filterExposureComp = options.getInt("exposureComp")
+          filterExposureComp = options.getDouble("exposureComp")
         }
       }
       if (audioEnabled && ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {

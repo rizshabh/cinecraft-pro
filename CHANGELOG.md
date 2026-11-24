@@ -54,3 +54,12 @@ Verification level: **static + unit**. Kotlin/Swift not compiled; no device run.
 - Fixed: `CineCameraModule.kt` passed an Int to `putDouble` (compile error since earlier stages).
 - Fixed: `@react-native-community/cli` (+ platform-android/ios) was not declared, so release JS bundling failed.
 - Still unverified: running on a physical device; iOS compile; release signing.
+
+## Stage 108 — Recovered from the installed phone build
+The laptop holding the newest work broke before it was pushed. This stage was rebuilt from the APK installed on the phone (installed 2026-11-23 21:56) on top of `30e98e0`.
+Verification level: **JS identical to the phone build** — the recovered source was recompiled with the same Hermes compiler and all 508 bundle modules match the phone's bundle after decompilation. Kotlin was reconstructed from the decompiled DEX (not byte-compared).
+- Filters: 39 graded looks (Portra 400, Fuji 400H, CineStill 800T, Tri-X 400…) rendered in-camera as Camera2 tone curves instead of AWB colour gains (new `src/camera/filterGrade.ts`). Swatches are computed from the grade; looks the camera can't render are disabled; tapping the active look returns to Original.
+- LOG: manufacturer transfer curves (S-Log3, LogC3 EI 800, Canon Log 2, D-Log, Cine Flat); cameras without tone-curve support report "LOG isn't supported" instead of failing silently.
+- Camera UI: round-button top bar (flash · format · LOG · LEVEL · GRID · LOOK · •••), data-driven telemetry bar, hardware zoom stops with live readout and ~30 Hz throttled zoom, pulsing REC dot, gallery thumbnail with video badge, PHOTO/VIDEO tabs, accessibility labels. Removed: RAW toggle and the 1-GO auto-LUT; the post-shot LUT sheet now opens from the gallery thumbnail.
+- Android native: `getCapabilities` reports `supportsToneCurve`, `supportedEffects` and the per-camera zoom range; exposure compensation is sent in EV and converted to device steps; zoom survives request rebuilds; stills use high-quality edge/noise/tone modes.
+- Not recoverable from the APK: original comments and TypeScript types (rewritten), and the original file name of `filterGrade.ts`.

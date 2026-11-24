@@ -13,7 +13,7 @@ interface NativeCameraModule {
   startHorizonUpdates(): Promise<boolean>;
   stopHorizonUpdates(): Promise<boolean>;
   startPreview(viewTag: number, cameraId?: string): Promise<void>;
-  setManualControls(controls: {cameraId?: string; iso?: number; shutterMs?: number; focus?: number; whiteBalanceKelvin?: number; filterEffect?: string; colorGains?: number[]; exposureComp?: number; flashMode?: 'off' | 'on' | 'auto' | 'torch'; aeLocked?: boolean; tapFocusX?: number; tapFocusY?: number; resetFocus?: boolean; logProfile?: string}): Promise<boolean>;
+  setManualControls(controls: {cameraId?: string; iso?: number; shutterMs?: number; focus?: number; whiteBalanceKelvin?: number; filterEffect?: string; colorGains?: number[]; toneCurve?: {r: number[]; g: number[]; b: number[]} | null; exposureComp?: number; flashMode?: 'off' | 'on' | 'auto' | 'torch'; aeLocked?: boolean; tapFocusX?: number; tapFocusY?: number; resetFocus?: boolean; logProfile?: string}): Promise<boolean>;
   stopPreview(): Promise<void>;
   startRecording(options?: {fps?: number; width?: number; height?: number; cameraId?: string; bitrate?: number; audioEnabled?: boolean; audioBitrate?: number; audioSampleRate?: number; audioChannels?: number; audioInputId?: string; codec?: 'H264' | 'HEVC'; hdr?: boolean; filterEffect?: string; colorGains?: number[]; exposureComp?: number; logProfile?: string}): Promise<string | RecordingResult>;
   stopRecording(): Promise<RecordingResult>;
@@ -41,7 +41,7 @@ export const CameraAPI = {
   startHorizonUpdates: () => requireNative().startHorizonUpdates(),
   stopHorizonUpdates: () => requireNative().stopHorizonUpdates(),
   startPreview: (viewTag: number, cameraId?: string) => requireNative().startPreview(viewTag, cameraId),
-  setManualControls: (controls: {cameraId?: string; iso?: number; shutterMs?: number; focus?: number; whiteBalanceKelvin?: number; filterEffect?: string; colorGains?: number[]; exposureComp?: number; flashMode?: 'off' | 'on' | 'auto' | 'torch'; aeLocked?: boolean; tapFocusX?: number; tapFocusY?: number; resetFocus?: boolean; logProfile?: string}) =>
+  setManualControls: (controls: {cameraId?: string; iso?: number; shutterMs?: number; focus?: number; whiteBalanceKelvin?: number; filterEffect?: string; colorGains?: number[]; toneCurve?: {r: number[]; g: number[]; b: number[]} | null; exposureComp?: number; flashMode?: 'off' | 'on' | 'auto' | 'torch'; aeLocked?: boolean; tapFocusX?: number; tapFocusY?: number; resetFocus?: boolean; logProfile?: string}) =>
     requireNative().setManualControls(controls),
   triggerTapToFocus: (x: number, y: number) => requireNative().setManualControls({tapFocusX: x, tapFocusY: y}),
   resetFocus: () => requireNative().setManualControls({resetFocus: true}),

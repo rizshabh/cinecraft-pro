@@ -26,6 +26,13 @@ export interface CameraDescriptor {
   supports10Bit?: boolean;
   supportedCodecs?: string[];
   dynamicRangeProfiles?: string[];
+  /** Android: TONEMAP_MODE_CONTRAST_CURVE is available (needed for in-camera filter looks and LOG). */
+  supportsToneCurve?: boolean;
+  /** Android: hardware colour effects this camera can apply ('mono' | 'sepia' | 'aqua' | 'negative' | 'solarize'). */
+  supportedEffects?: string[];
+  /** Zoom range reported by the camera (CONTROL_ZOOM_RATIO_RANGE on API 30+). */
+  minZoomFactor?: number;
+  maxZoomFactor?: number;
 }
 
 export interface CameraCapabilities {
