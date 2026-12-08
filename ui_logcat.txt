@@ -1,0 +1,10 @@
+--------- beginning of main
+12-09 00:03:58.289 22144 22144 E appproc : checkAndSetEnv get_baksize open file /data/dalvik-cache/classpath failed , error(Permission denied)
+12-09 00:03:58.289 22144 22144 E appproc : checkAndSetEnv write_classpathbak open file failed:Permission denied
+12-09 00:03:58.290 22144 22144 E appproc : checkAndSetEnv get_baksize open file /data/dalvik-cache/classpath2 failed , error(Permission denied)
+12-09 00:03:58.290 22144 22144 E appproc : checkAndSetEnv write_classpathbak open file failed:Permission denied
+12-09 00:03:58.291 22144 22144 E appproc : checkAndSetEnv get_baksize open file /data/dalvik-cache/classpath3 failed , error(Permission denied)
+12-09 00:03:58.291 22144 22144 E appproc : checkAndSetEnv write_classpathbak open file failed:Permission denied
+12-09 00:03:58.291 22144 22144 E appproc : checkAndSetEnv get_baksize open file /data/dalvik-cache/classpath4 failed , error(Permission denied)
+12-09 00:03:58.291 22144 22144 E appproc : checkAndSetEnv write_classpathbak open file failed:Permission denied
+12-09 00:04:13.136 22311 22311 E libEGL  : No entry found in platform lookup table for eglSurfaceAttribMTK

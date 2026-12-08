@@ -13,13 +13,29 @@ interface NativeCameraModule {
   startHorizonUpdates(): Promise<boolean>;
   stopHorizonUpdates(): Promise<boolean>;
   startPreview(viewTag: number, cameraId?: string): Promise<void>;
-  setManualControls(controls: {cameraId?: string; iso?: number; shutterMs?: number; focus?: number; whiteBalanceKelvin?: number; filterEffect?: string; colorGains?: number[]; exposureComp?: number; flashMode?: 'off' | 'on' | 'auto' | 'torch'; aeLocked?: boolean; tapFocusX?: number; tapFocusY?: number; resetFocus?: boolean; logProfile?: string}): Promise<boolean>;
+  setManualControls(controls: {cameraId?: string; iso?: number; shutterMs?: number; focus?: number; whiteBalanceKelvin?: number; filterEffect?: string; colorGains?: number[]; exposureComp?: number; flashMode?: 'off' | 'on' | 'auto' | 'torch'; aeLocked?: boolean; tapFocusX?: number; tapFocusY?: number; resetFocus?: boolean; logProfile?: string; toneCurve?: {r: number[]; g: number[]; b: number[]} | null}): Promise<boolean>;
   stopPreview(): Promise<void>;
   startRecording(options?: {fps?: number; width?: number; height?: number; cameraId?: string; bitrate?: number; audioEnabled?: boolean; audioBitrate?: number; audioSampleRate?: number; audioChannels?: number; audioInputId?: string; codec?: 'H264' | 'HEVC'; hdr?: boolean; filterEffect?: string; colorGains?: number[]; exposureComp?: number; logProfile?: string}): Promise<string | RecordingResult>;
   stopRecording(): Promise<RecordingResult>;
   capturePhoto(options?: PhotoCaptureOptions): Promise<PhotoResult>;
   isPhotoCaptureSupported(): Promise<boolean>;
   inspectRecordingMetadata(uri: string): Promise<RecordingMetadata>;
+  listCapturedMedia(): Promise<CapturedMedia[]>;
+  getVideoThumbnail(path: string): Promise<{uri?: string; durationMs: number}>;
+  renderLookThumbnails(payload: LookThumbnailPayload): Promise<Record<string, string>>;
+  extractPoseOutline(uri: string): Promise<PoseGuide>;
+  getFocusPosition(): Promise<number | null>;
+  rackFocus(from: number, to: number, durationMs: number): Promise<boolean>;
+  setOrientationLock(mode: 'auto' | 'portrait' | 'landscape'): Promise<number>;
+}
+type Curves = {r: number[]; g: number[]; b: number[]};
+export interface PoseGuide {uri: string; ghostUri?: string; width: number; height: number}
+export interface LookThumbnailPayload {
+  neutral: Curves;
+  looks: Array<{id: string; effect: string} & Partial<Curves>>;
+}
+export interface CapturedMedia {
+  uri: string; path: string; name: string; isVideo: boolean; mtimeMs: number; bytes: number;
 }
 const NativeCamera = NativeModules.CineCamera as NativeCameraModule | undefined;
 function requireNative(): NativeCameraModule {
@@ -41,7 +57,7 @@ export const CameraAPI = {
   startHorizonUpdates: () => requireNative().startHorizonUpdates(),
   stopHorizonUpdates: () => requireNative().stopHorizonUpdates(),
   startPreview: (viewTag: number, cameraId?: string) => requireNative().startPreview(viewTag, cameraId),
-  setManualControls: (controls: {cameraId?: string; iso?: number; shutterMs?: number; focus?: number; whiteBalanceKelvin?: number; filterEffect?: string; colorGains?: number[]; exposureComp?: number; flashMode?: 'off' | 'on' | 'auto' | 'torch'; aeLocked?: boolean; tapFocusX?: number; tapFocusY?: number; resetFocus?: boolean; logProfile?: string}) =>
+  setManualControls: (controls: {cameraId?: string; iso?: number; shutterMs?: number; focus?: number; whiteBalanceKelvin?: number; filterEffect?: string; colorGains?: number[]; exposureComp?: number; flashMode?: 'off' | 'on' | 'auto' | 'torch'; aeLocked?: boolean; tapFocusX?: number; tapFocusY?: number; resetFocus?: boolean; logProfile?: string; toneCurve?: {r: number[]; g: number[]; b: number[]} | null}) =>
     requireNative().setManualControls(controls),
   triggerTapToFocus: (x: number, y: number) => requireNative().setManualControls({tapFocusX: x, tapFocusY: y}),
   resetFocus: () => requireNative().setManualControls({resetFocus: true}),
@@ -49,6 +65,13 @@ export const CameraAPI = {
   startRecording: (options?: {fps?: number; width?: number; height?: number; cameraId?: string; bitrate?: number; audioEnabled?: boolean; audioBitrate?: number; audioSampleRate?: number; audioChannels?: number; audioInputId?: string; codec?: 'H264' | 'HEVC'; hdr?: boolean; filterEffect?: string; colorGains?: number[]; exposureComp?: number; logProfile?: string}) =>
     requireNative().startRecording(options),
   stopRecording: () => requireNative().stopRecording(),
+  listCapturedMedia: () => requireNative().listCapturedMedia(),
+  getVideoThumbnail: (path: string) => requireNative().getVideoThumbnail(path),
+  renderLookThumbnails: (payload: LookThumbnailPayload) => requireNative().renderLookThumbnails(payload),
+  extractPoseOutline: (uri: string) => requireNative().extractPoseOutline(uri),
+  getFocusPosition: () => requireNative().getFocusPosition(),
+  rackFocus: (from: number, to: number, durationMs: number) => requireNative().rackFocus(from, to, durationMs),
+  setOrientationLock: (mode: 'auto' | 'portrait' | 'landscape') => requireNative().setOrientationLock(mode),
   capturePhoto: (options?: PhotoCaptureOptions) => requireNative().capturePhoto(options),
   /** False (never throws) when the module is missing or the device/session cannot take stills. */
   isPhotoCaptureSupported: async () => { try { return await requireNative().isPhotoCaptureSupported(); } catch { return false; } },

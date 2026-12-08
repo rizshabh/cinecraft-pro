@@ -44,6 +44,9 @@ android {
         release {
             // No fallback to the debug key: an unsigned release must never be mistaken for a shippable one.
             if (hasUploadKey) signingConfig signingConfigs.release
+            // Local phone testing only (install_on_phone.bat passes -PcinecraftLocalInstall):
+            // the optimised release build, signed with this PC's debug key. Never for the Play Store.
+            else if (project.hasProperty("cinecraftLocalInstall")) signingConfig signingConfigs.debug
             minifyEnabled enableProguardInReleaseBuilds
             shrinkResources enableProguardInReleaseBuilds
             proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
@@ -54,6 +57,8 @@ android {
 dependencies {
     implementation("com.facebook.react:react-android")
     implementation("androidx.core:core-ktx:1.15.0")
+    // On-device person segmentation for the Pose Guide (model bundled in the APK, works offline).
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
     if (hermesEnabled.toBoolean()) {
         implementation("com.facebook.react:hermes-android")
     } else {

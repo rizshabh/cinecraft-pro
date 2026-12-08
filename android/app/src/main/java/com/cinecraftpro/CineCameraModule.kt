@@ -20,8 +20,28 @@ import android.hardware.SensorManager
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import com.facebook.react.bridge.*
 
-class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextBaseJavaModule(ctx), SensorEventListener {
+class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextBaseJavaModule(ctx), SensorEventListener,
+  com.facebook.react.bridge.LifecycleEventListener {
   override fun getName() = "CineCamera"
+
+  init { ctx.addLifecycleEventListener(this) }
+
+  // The orientation sensor only runs while the app is on screen (it kept running after the screen
+  // was turned off, and resumed with a stale reading).
+  override fun onHostPause() {
+    runCatching { sensorManager?.unregisterListener(this) }
+  }
+  override fun onHostResume() {
+    val sensor = activeSensor
+    if (horizonUpdatesEnabled && sensor != null) {
+      hasFirstSensorReading = false
+      lastEmittedRotation = -1
+      runCatching { sensorManager?.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI) }
+    }
+  }
+  override fun onHostDestroy() {
+    runCatching { sensorManager?.unregisterListener(this) }
+  }
 
   private val sensorManager by lazy { ctx.getSystemService(Context.SENSOR_SERVICE) as? SensorManager }
   private var activeSensor: Sensor? = null
@@ -106,6 +126,29 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
         map.putBoolean("supportsWhiteBalanceLock", true)
         map.putBoolean("supportsFlash", c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true)
         map.putBoolean("supportsStabilization", true)
+        val toneModes = c.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)?.toList().orEmpty()
+        val maxCurvePoints = c.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 0
+        map.putBoolean("supportsToneCurve", toneModes.contains(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE) && maxCurvePoints >= 2)
+        val effects = Arguments.createArray()
+        c.get(CameraCharacteristics.CONTROL_AVAILABLE_EFFECTS)?.forEach { mode ->
+          when (mode) {
+            CaptureRequest.CONTROL_EFFECT_MODE_MONO -> effects.pushString("mono")
+            CaptureRequest.CONTROL_EFFECT_MODE_SEPIA -> effects.pushString("sepia")
+            CaptureRequest.CONTROL_EFFECT_MODE_AQUA -> effects.pushString("aqua")
+            CaptureRequest.CONTROL_EFFECT_MODE_NEGATIVE -> effects.pushString("negative")
+            CaptureRequest.CONTROL_EFFECT_MODE_SOLARIZE -> effects.pushString("solarize")
+          }
+        }
+        map.putArray("supportedEffects", effects)
+        val maxDigitalZoom = c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
+        if (Build.VERSION.SDK_INT >= 30) {
+          val ratioRange = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+          map.putDouble("minZoomFactor", (ratioRange?.lower ?: 1f).toDouble())
+          map.putDouble("maxZoomFactor", (ratioRange?.upper ?: maxDigitalZoom).toDouble())
+        } else {
+          map.putDouble("minZoomFactor", 1.0)
+          map.putDouble("maxZoomFactor", maxDigitalZoom.toDouble())
+        }
         map.putBoolean("supportsHDR", tenBit)
         map.putBoolean("supports10Bit", tenBit)
         map.putArray("dynamicRangeProfiles", dynamicRangeProfiles)
@@ -214,7 +257,7 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
 
   @ReactMethod fun setZoom(factor: Double, durationMs: Double, promise: Promise) {
     try {
-      CineCameraPreviewManager.PreviewContainer.activePreview?.applyZoom(factor.toFloat())
+      CineCameraPreviewManager.PreviewContainer.activePreview?.applyZoom(factor.toFloat(), durationMs.toInt())
         ?: throw IllegalStateException("Live camera preview is not mounted.")
       promise.resolve(true)
     } catch (e: Exception) { promise.reject("ZOOM_ERROR", e) }
@@ -265,6 +308,8 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
       horizonUpdatesEnabled = true
       hasFirstSensorReading = false
       lastUiRotation = 0
+      lastEmittedRoll = Double.NaN
+      lastEmittedRotation = -1
       sm.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI)
 
       // Also forward to preview container if attached
@@ -288,10 +333,28 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
     }
   }
 
+  /** null = follow the sensor; otherwise the UI / recording orientation is pinned (0 or 90/270). */
+  @Volatile private var lockedRotation: Int? = null
+
+  @ReactMethod fun setOrientationLock(mode: String, promise: Promise) {
+    lockedRotation = when (mode) {
+      "portrait" -> 0
+      "landscape" -> if (lastUiRotation == 270) 270 else 90 // keep the side the phone is turned to
+      else -> null
+    }
+    lastEmittedRotation = -1 // force a fresh event so the UI updates immediately
+    lockedRotation?.let { CineCameraPreviewManager.PreviewContainer.activePreview?.setUiRotation(it) }
+    promise.resolve(lockedRotation ?: -1)
+  }
+
+  private var lastEmittedRoll = Double.NaN
+  private var lastEmittedPitch = Double.NaN
+  private var lastEmittedRotation = -1
+
   override fun onSensorChanged(event: SensorEvent) {
     if (!horizonUpdatesEnabled) return
     val now = System.currentTimeMillis()
-    if (now - lastSensorEmissionTime < 35) return // Rate limit ~30 FPS
+    if (now - lastSensorEmissionTime < 50) return // ~20 Hz is plenty for a level; keeps the JS thread free
     lastSensorEmissionTime = now
 
     val windowManager = ctx.getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager
@@ -328,7 +391,7 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
 
     // Determine the device physical orientation quadrant with HYSTERESIS to avoid flicker.
     // Enter a new quadrant only when angle exceeds ±60°, leave only when below ±30°.
-    val uiRotation: Int
+    var uiRotation: Int
     val relativeRoll: Double
 
     val enterThreshold = 60.0  // must exceed this to enter landscape/inverted
@@ -353,7 +416,10 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
       lastUiRotation != 0 && candidateRotation != 0 && kotlin.math.abs(kotlin.math.abs(screenAngle) - 90.0) < (90.0 - enterThreshold) -> candidateRotation
       else -> lastUiRotation  // not convinced yet, hold last
     }
+    lockedRotation?.let { uiRotation = it }
     lastUiRotation = uiRotation
+    // Single source of truth for device orientation (recording orientation tag uses it too).
+    CineCameraPreviewManager.PreviewContainer.activePreview?.setUiRotation(uiRotation)
 
     relativeRoll = when (uiRotation) {
       270  -> -(screenAngle + 90.0)
@@ -377,6 +443,12 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
 
     val displayRoll = (Math.round(smoothedRoll * 10.0) / 10.0)
     val displayPitch = (Math.round(smoothedPitch * 10.0) / 10.0)
+
+    // Skip the bridge round-trip entirely when nothing visible changed (phone held still).
+    if (displayRoll == lastEmittedRoll && displayPitch == lastEmittedPitch && uiRotation == lastEmittedRotation) return
+    lastEmittedRoll = displayRoll
+    lastEmittedPitch = displayPitch
+    lastEmittedRotation = uiRotation
 
     val payload = Arguments.createMap().apply {
       putDouble("rollDegrees", displayRoll)
@@ -453,6 +525,11 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
   }
 
   @ReactMethod fun startRecording(options: ReadableMap?, promise: Promise) {
+    // Blocks up to 3 s while the session is configured; run off the bridge thread so other calls don't queue up.
+    Thread { startRecordingBlocking(options, promise) }.start()
+  }
+
+  private fun startRecordingBlocking(options: ReadableMap?, promise: Promise) {
     try {
       if (options?.hasKey("hdr") == true && options.getBoolean("hdr")) {
         throw IllegalStateException("HDR recording is not yet implemented on Android. Disable HDR to record SDR.")
@@ -489,6 +566,11 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
   }
 
   @ReactMethod fun stopRecording(promise: Promise) {
+    // Finalising + copying the clip into the gallery can take seconds for 4K; never block the bridge on it.
+    Thread { stopRecordingBlocking(promise) }.start()
+  }
+
+  private fun stopRecordingBlocking(promise: Promise) {
     try {
       val result = CineCameraPreviewManager.PreviewContainer.activePreview?.stopRecording()
         ?: throw IllegalStateException("No active camera preview.")
@@ -499,6 +581,266 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
       (result["name"] as? String)?.let { map.putString("name", it) }
       promise.resolve(map)
     } catch (e: Exception) { promise.reject("RECORD_STOP_ERROR", e) }
+  }
+
+  /**
+   * Live look thumbnails: grabs what the viewfinder shows right now (stock colour) and renders it
+   * through every look's exact tone curves (+ B&W / sepia), so each thumbnail is your real scene.
+   * payload = {neutral:{r,g,b}, looks:[{id, r,g,b, effect}]}; curves are flat [linearIn, out, …] arrays.
+   */
+  @ReactMethod fun renderLookThumbnails(payload: ReadableMap, promise: Promise) {
+    Thread {
+      try {
+        val preview = CineCameraPreviewManager.PreviewContainer.activePreview
+          ?: throw IllegalStateException("Live camera preview is not mounted.")
+        val src = preview.grabPreviewBitmap(120) ?: throw IllegalStateException("Preview frame not available yet.")
+        // centre square crop, 112 px
+        val side = minOf(src.width, src.height)
+        val sq = android.graphics.Bitmap.createBitmap(src, (src.width - side) / 2, (src.height - side) / 2, side, side)
+        val base = android.graphics.Bitmap.createScaledBitmap(sq, 112, 112, true)
+        val n = base.width * base.height
+        val px = IntArray(n); base.getPixels(px, 0, base.width, 0, 0, base.width, base.height)
+
+        fun curve(m: ReadableMap?, key: String): FloatArray? {
+          val a = m?.getArray(key) ?: return null
+          return FloatArray(a.size()) { a.getDouble(it).toFloat() }
+        }
+        fun interp(c: FloatArray, x: Float): Float {
+          val cnt = c.size / 2
+          if (x <= c[0]) return c[1]
+          for (i in 1 until cnt) {
+            val x1 = c[i * 2]
+            if (x <= x1) {
+              val x0 = c[(i - 1) * 2]; val y0 = c[(i - 1) * 2 + 1]; val y1 = c[i * 2 + 1]
+              return if (x1 > x0) y0 + (y1 - y0) * (x - x0) / (x1 - x0) else y1
+            }
+          }
+          return c[c.size - 1]
+        }
+        fun decode(v: Float) = if (v <= 0.04045f) v / 12.92f else Math.pow(((v + 0.055f) / 1.055f).toDouble(), 2.4).toFloat()
+
+        val neutral = payload.getMap("neutral")
+        val nR = curve(neutral, "r"); val nG = curve(neutral, "g"); val nB = curve(neutral, "b")
+        val dir = java.io.File(ctx.cacheDir, "looks").apply { mkdirs() }
+        dir.listFiles()?.forEach { it.delete() }
+        val stamp = System.currentTimeMillis()
+        val looks = payload.getArray("looks") ?: throw IllegalArgumentException("looks missing")
+        val result = Arguments.createMap()
+        val out = IntArray(n)
+        for (i in 0 until looks.size()) {
+          val look = looks.getMap(i) ?: continue
+          val id = look.getString("id") ?: continue
+          val effect = if (look.hasKey("effect")) look.getString("effect") else null
+          val cR = curve(look, "r"); val cG = curve(look, "g"); val cB = curve(look, "b")
+          // 256-entry LUT per channel: displayed value -> graded value (delta vs. the neutral curve)
+          val lut = Array(3) { IntArray(256) }
+          val curves = arrayOf(cR, cG, cB); val neutrals = arrayOf(nR, nG, nB)
+          for (ch in 0 until 3) for (v in 0 until 256) {
+            val s = v / 255f
+            val cc = curves[ch]; val nn = neutrals[ch]
+            val y = if (cc != null && nn != null) { val l = decode(s); s + interp(cc, l) - interp(nn, l) } else s
+            lut[ch][v] = (y.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
+          }
+          val tint = when (effect) { "sepia" -> floatArrayOf(1.07f, 0.95f, 0.76f); "mono" -> floatArrayOf(1f, 1f, 1f); else -> null }
+          for (p in 0 until n) {
+            val c = px[p]
+            var r = (c shr 16) and 0xff; var g = (c shr 8) and 0xff; var b = c and 0xff
+            if (tint != null) {
+              val yv = 0.2126f * r + 0.7152f * g + 0.0722f * b
+              r = (yv * tint[0]).toInt().coerceIn(0, 255); g = (yv * tint[1]).toInt().coerceIn(0, 255); b = (yv * tint[2]).toInt().coerceIn(0, 255)
+            }
+            out[p] = (0xff shl 24) or (lut[0][r] shl 16) or (lut[1][g] shl 8) or lut[2][b]
+          }
+          val bmp = android.graphics.Bitmap.createBitmap(out, base.width, base.height, android.graphics.Bitmap.Config.ARGB_8888)
+          val f = java.io.File(dir, "${id}_$stamp.jpg")
+          f.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, it) }
+          bmp.recycle()
+          result.putString(id, "file://${f.absolutePath}")
+        }
+        promise.resolve(result)
+      } catch (e: Exception) { promise.reject("LOOK_THUMBS_ERROR", e) }
+    }.start()
+  }
+
+  /**
+   * Pose guide: finds the person in a reference photo (ML Kit selfie segmentation, fully on-device)
+   * and returns a transparent PNG with a glowing outline of their silhouette, to overlay on the
+   * viewfinder so you can match the pose.
+   */
+  @ReactMethod fun extractPoseOutline(uriString: String, promise: Promise) {
+    Thread {
+      try {
+        val uri = android.net.Uri.parse(uriString)
+        // decode, bounded to ~720 px, honouring EXIF rotation
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        ctx.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 720) sample *= 2
+        val raw = ctx.contentResolver.openInputStream(uri)?.use {
+          android.graphics.BitmapFactory.decodeStream(it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
+        } ?: throw IllegalStateException("Could not open that photo.")
+        val rotation = runCatching {
+          ctx.contentResolver.openInputStream(uri)?.use {
+            when (android.media.ExifInterface(it).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, android.media.ExifInterface.ORIENTATION_NORMAL)) {
+              android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90
+              android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180
+              android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270
+              else -> 0
+            }
+          } ?: 0
+        }.getOrDefault(0)
+        val bmp = if (rotation != 0) android.graphics.Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height,
+          android.graphics.Matrix().apply { postRotate(rotation.toFloat()) }, true) else raw
+
+        val segmenter = com.google.mlkit.vision.segmentation.Segmentation.getClient(
+          com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions.Builder()
+            .setDetectorMode(com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
+            .build())
+        val mask = com.google.android.gms.tasks.Tasks.await(
+          segmenter.process(com.google.mlkit.vision.common.InputImage.fromBitmap(bmp, 0)))
+        segmenter.close()
+        val w = mask.width; val h = mask.height
+        val buf = mask.buffer.apply { rewind() }.asFloatBuffer()
+        val inside = BooleanArray(w * h)
+        var count = 0
+        for (i in 0 until w * h) { if (buf.get(i) > 0.5f) { inside[i] = true; count++ } }
+        if (count < w * h / 100) throw IllegalStateException("No person found in that photo. Try one with a clearly visible person.")
+
+        // edge = inside pixel with an outside 4-neighbour
+        val edge = BooleanArray(w * h)
+        for (y in 1 until h - 1) for (x in 1 until w - 1) {
+          val i = y * w + x
+          if (inside[i] && (!inside[i - 1] || !inside[i + 1] || !inside[i - w] || !inside[i + w])) edge[i] = true
+        }
+        val thick = maxOf(2, w / 220) // line width scales with image size
+        val px = IntArray(w * h)
+        val glow = 0x66000000.toInt()               // dark halo for contrast on bright scenes
+        val line = 0xFFFFC53D.toInt()               // CineCraft amber
+        val fill = 0x1FFFC53D                        // faint body fill
+        for (i in 0 until w * h) if (inside[i]) px[i] = fill
+        for (y in 0 until h) for (x in 0 until w) {
+          if (!edge[y * w + x]) continue
+          for (dy in -thick - 2..thick + 2) for (dx in -thick - 2..thick + 2) {
+            val xx = x + dx; val yy = y + dy
+            if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue
+            val d2 = dx * dx + dy * dy
+            val j = yy * w + xx
+            if (d2 <= thick * thick) px[j] = line
+            else if (d2 <= (thick + 2) * (thick + 2) && px[j] != line) px[j] = glow
+          }
+        }
+        val outBmp = android.graphics.Bitmap.createBitmap(px, w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        val dir = java.io.File(ctx.filesDir, "pose").apply { mkdirs() }
+        dir.listFiles()?.forEach { it.delete() }
+        val stamp = System.currentTimeMillis()
+        val f = java.io.File(dir, "pose_$stamp.png")
+        f.outputStream().use { outBmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        outBmp.recycle()
+
+        // "Photo" mode: the whole reference picture, person kept bright, background darkened,
+        // with the same amber outline on top.
+        val srcScaled = if (bmp.width == w && bmp.height == h) bmp else android.graphics.Bitmap.createScaledBitmap(bmp, w, h, true)
+        val orig = IntArray(w * h); srcScaled.getPixels(orig, 0, w, 0, 0, w, h)
+        val ghost = IntArray(w * h)
+        for (i in 0 until w * h) {
+          val c = orig[i]
+          ghost[i] = when {
+            px[i] == line -> line
+            px[i] == glow -> 0xFF000000.toInt()
+            inside[i] -> c or (0xff shl 24)
+            else -> {
+              val r = ((c shr 16) and 0xff) * 30 / 100; val g = ((c shr 8) and 0xff) * 30 / 100; val b = (c and 0xff) * 30 / 100
+              (0xff shl 24) or (r shl 16) or (g shl 8) or b
+            }
+          }
+        }
+        val ghostBmp = android.graphics.Bitmap.createBitmap(ghost, w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        val gf = java.io.File(dir, "ghost_$stamp.jpg")
+        gf.outputStream().use { ghostBmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, it) }
+        ghostBmp.recycle()
+
+        promise.resolve(Arguments.createMap().apply {
+          putString("uri", "file://${f.absolutePath}")
+          putString("ghostUri", "file://${gf.absolutePath}")
+          putInt("width", w); putInt("height", h)
+        })
+      } catch (e: Exception) { promise.reject("POSE_ERROR", e.message ?: "Could not read the pose.", e) }
+    }.start()
+  }
+
+  /** Lens position right now, 0 = infinity … 1 = closest (null on fixed-focus lenses). */
+  @ReactMethod fun getFocusPosition(promise: Promise) {
+    val v = CineCameraPreviewManager.PreviewContainer.activePreview?.currentFocusNormalized()
+    if (v == null) promise.resolve(null) else promise.resolve(v.toDouble())
+  }
+
+  @ReactMethod fun rackFocus(from: Double, to: Double, durationMs: Double, promise: Promise) {
+    try {
+      CineCameraPreviewManager.PreviewContainer.activePreview?.rackFocus(from.toFloat(), to.toFloat(), durationMs.toInt())
+        ?: throw IllegalStateException("Live camera preview is not mounted.")
+      promise.resolve(true)
+    } catch (e: Exception) { promise.reject("RACK_FOCUS_ERROR", e.message, e) }
+  }
+
+  /** Every clip and photo this app has recorded (app storage), newest first. Survives app restarts. */
+  @ReactMethod fun listCapturedMedia(promise: Promise) {
+    Thread {
+      try {
+        val dirs = listOfNotNull(
+          ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES),
+          ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES),
+          ctx.filesDir,
+        )
+        val files = dirs.flatMap { d -> d.listFiles()?.toList().orEmpty() }
+          .filter { it.isFile && it.name.startsWith("CineCraft_") && it.length() > 0 &&
+            (it.name.endsWith(".mp4", true) || it.name.endsWith(".jpg", true)) }
+          .distinctBy { it.absolutePath }
+          .sortedByDescending { it.lastModified() }
+        val out = Arguments.createArray()
+        for (f in files) {
+          out.pushMap(Arguments.createMap().apply {
+            putString("uri", "file://${f.absolutePath}")
+            putString("path", f.absolutePath)
+            putString("name", f.name)
+            putBoolean("isVideo", f.name.endsWith(".mp4", true))
+            putDouble("mtimeMs", f.lastModified().toDouble())
+            putDouble("bytes", f.length().toDouble())
+          })
+        }
+        promise.resolve(out)
+      } catch (e: Exception) { promise.reject("MEDIA_LIST_ERROR", e) }
+    }.start()
+  }
+
+  /** Small cached JPEG thumbnail + duration for a recorded clip (decoded once, off the JS thread). */
+  @ReactMethod fun getVideoThumbnail(path: String, promise: Promise) {
+    Thread {
+      val retriever = MediaMetadataRetriever()
+      try {
+        val src = java.io.File(path)
+        val dir = java.io.File(ctx.cacheDir, "thumbs").apply { mkdirs() }
+        val thumb = java.io.File(dir, src.name + "_" + src.lastModified() + ".jpg")
+        val meta = java.io.File(dir, src.name + "_" + src.lastModified() + ".dur")
+        if (!thumb.exists() || !meta.exists()) {
+          retriever.setDataSource(path)
+          val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+          val atUs = if (duration > 2000) 1_000_000L else 0L
+          val frame = if (Build.VERSION.SDK_INT >= 27)
+            retriever.getScaledFrameAtTime(atUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 360, 360)
+          else retriever.getFrameAtTime(atUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+          frame?.let { bmp -> thumb.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, it) }; bmp.recycle() }
+          meta.writeText(duration.toString())
+        }
+        promise.resolve(Arguments.createMap().apply {
+          if (thumb.exists()) putString("uri", "file://${thumb.absolutePath}")
+          putDouble("durationMs", meta.readText().toDoubleOrNull() ?: 0.0)
+        })
+      } catch (e: Exception) {
+        promise.reject("THUMBNAIL_ERROR", e)
+      } finally {
+        runCatching { retriever.release() }
+      }
+    }.start()
   }
 
   @ReactMethod fun inspectRecordingMetadata(uriString: String, promise: Promise) {

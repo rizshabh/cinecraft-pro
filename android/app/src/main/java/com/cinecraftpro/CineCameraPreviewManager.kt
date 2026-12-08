@@ -50,6 +50,14 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
   @ReactProp(name = "focusThreshold", defaultInt = 36)
   fun setFocusThreshold(view: PreviewContainer, threshold: Int) { view.focusThreshold = threshold.coerceIn(8, 100) }
 
+  /** "16:9" for video, "4:3" for photo: the live preview uses the same shape as what will be saved. */
+  @ReactProp(name = "previewAspect")
+  fun setPreviewAspect(view: PreviewContainer, aspect: String?) { view.setPreviewAspect(aspect) }
+
+  /** Scopes (histogram / zebra / peaking / false colour) visible in JS. Off = no per-frame analysis work. */
+  @ReactProp(name = "analysisEnabled", defaultBoolean = false)
+  fun setAnalysisEnabled(view: PreviewContainer, enabled: Boolean) { view.setAnalysisActive(enabled) }
+
   class PreviewContainer(private val context: ThemedReactContext) :
     FrameLayout(context), TextureView.SurfaceTextureListener, SensorEventListener, com.facebook.react.bridge.LifecycleEventListener {
     private val texture = TextureView(context)
@@ -102,6 +110,88 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
     private var photoReader: ImageReader? = null
     @Volatile private var photoDisabled = false
     private var lastAnalysisEmitMs = 0L
+    @Volatile private var lastTelemetryEmitMs = 0L
+    /** Scopes (histogram etc.) are only computed while JS has them switched on. */
+    @Volatile private var analysisEnabled = false
+    /** True when the analysis ImageReader is one of the current session's outputs. */
+    @Volatile private var analysisInSession = false
+    private val characteristicsCache = HashMap<String, CameraCharacteristics>()
+    private val logCurveCache = HashMap<String, android.hardware.camera2.params.TonemapCurve>()
+    /**
+     * Camera2 says TONEMAP_CURVE inputs are linear, but some vendor HALs feed the curve an already
+     * gamma-encoded signal. Sending a linear-input curve there double-encodes: milky, grey-black,
+     * washed-out filters and LOG. When true, every curve is re-indexed by sRGB-decoding its input.
+     * Override for testing: adb shell setprop debug.cinecraft.curvegamma 1 (or 0).
+     */
+    @Volatile private var curveGammaInput = false
+    private fun refreshCurveSpaceOverride() {
+      val v = runCatching {
+        val p = Runtime.getRuntime().exec(arrayOf("getprop", "debug.cinecraft.curvegamma"))
+        p.inputStream.bufferedReader().use { it.readLine()?.trim() }.also { p.waitFor() }
+      }.getOrNull()
+      when (v) { "1" -> curveGammaInput = true; "0" -> curveGammaInput = false }
+    }
+    /** Maps an evenly spaced HAL curve input to the linear value our curves are defined on. */
+    private fun curveInputToLinear(x: Double): Double =
+      if (!curveGammaInput) x
+      else if (x <= 0.04045) x / 12.92 else Math.pow((x + 0.055) / 1.055, 2.4)
+    private fun camChars(id: String): CameraCharacteristics =
+      synchronized(characteristicsCache) {
+        characteristicsCache.getOrPut(id) { cameraManager.getCameraCharacteristics(id) }
+      }
+    @Volatile private var lastAwbGains: android.hardware.camera2.params.RggbChannelVector? = null
+    @Volatile private var lastAwbTransform: android.hardware.camera2.params.ColorSpaceTransform? = null
+    @Volatile private var colorMatrixActive = false
+
+    /**
+     * B&W and sepia through the colour-correction matrix instead of CONTROL_EFFECT_MODE.
+     * Many HALs (incl. vivo/Qualcomm) list MONO/SEPIA but silently ignore them, so B&W "did nothing".
+     * Here the live AWB gains are frozen and the AWB colour matrix is pre-multiplied by a luminance
+     * matrix, so every output (preview, video, photo) is truly monochrome. Tone curves still run after
+     * the matrix, so Noir / Tri-X contrast grades keep working. Returns false if the device can't do it.
+     */
+    private fun applyColorMatrixLook(builder: CaptureRequest.Builder, c: CameraCharacteristics): Boolean {
+      val mono = filterEffectMode == CaptureRequest.CONTROL_EFFECT_MODE_MONO
+      val sepia = filterEffectMode == CaptureRequest.CONTROL_EFFECT_MODE_SEPIA
+      val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toList().orEmpty()
+      val gains = lastAwbGains
+      val ccm = lastAwbTransform
+      if ((!mono && !sepia) || manualWbKelvin != null || gains == null || ccm == null ||
+        !caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING)) {
+        colorMatrixActive = false
+        return false
+      }
+      // Rec.709 luma weights; sepia = luma tinted warm.
+      val tint = if (sepia) floatArrayOf(1.07f, 0.95f, 0.76f) else floatArrayOf(1f, 1f, 1f)
+      val luma = floatArrayOf(0.2126f, 0.7152f, 0.0722f)
+      val out = arrayOfNulls<android.util.Rational>(9)
+      for (row in 0 until 3) for (col in 0 until 3) {
+        // (look × ccm)[row][col] = tint[row] · Σk luma[k]·ccm[k][col]
+        var v = 0f
+        for (k in 0 until 3) v += luma[k] * ccm.getElement(col, k).toFloat()
+        out[row * 3 + col] = android.util.Rational(Math.round(v * tint[row] * 10000f), 10000)
+      }
+      builder.set(CaptureRequest.CONTROL_EFFECT_MODE, CaptureRequest.CONTROL_EFFECT_MODE_OFF)
+      builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
+      builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+      builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, gains)
+      builder.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, android.hardware.camera2.params.ColorSpaceTransform(out))
+      colorMatrixActive = true
+      return true
+    }
+
+    /** Small snapshot of what the viewfinder shows right now (for live look thumbnails). */
+    fun grabPreviewBitmap(width: Int): android.graphics.Bitmap? {
+      if (!texture.isAvailable || texture.width <= 0) return null
+      val h = (width.toFloat() * texture.height / texture.width).toInt().coerceAtLeast(1)
+      if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return texture.getBitmap(width, h)
+      var bmp: android.graphics.Bitmap? = null
+      val latch = CountDownLatch(1)
+      texture.post { bmp = runCatching { texture.getBitmap(width, h) }.getOrNull(); latch.countDown() }
+      latch.await(1500, TimeUnit.MILLISECONDS)
+      return bmp
+    }
+
     @Volatile var zebraThreshold: Int = 230
     @Volatile var focusThreshold: Int = 36
     private val telemetryCallback = object : CameraCaptureSession.CaptureCallback() {
@@ -110,6 +200,17 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         request: CaptureRequest,
         result: TotalCaptureResult
       ) {
+        // Track the live auto-white-balance solution so B&W / sepia can reuse it (see applyColorMatrixLook).
+        result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { lastFocusDiopters = it }
+        if (!colorMatrixActive) {
+          result.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let { lastAwbGains = it }
+          result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let { lastAwbTransform = it }
+        }
+        // PERF: this fires for every frame (30-60/s). Serialising a map across the RN bridge that
+        // often floods the JS thread, which is what made the whole UI lag. The HUD only needs ~4 Hz.
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        if (nowMs - lastTelemetryEmitMs < TELEMETRY_INTERVAL_MS) return
+        lastTelemetryEmitMs = nowMs
         val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
         val exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
         val focusDistance = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
@@ -141,7 +242,10 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
     private var opticalStabilizationEnabled = false
     private var filterEffectMode: Int = CaptureRequest.CONTROL_EFFECT_MODE_OFF
     private var filterColorGains: android.hardware.camera2.params.RggbChannelVector? = null
-    private var filterExposureComp: Int? = null
+    private var filterExposureComp: Double? = null
+    /** Per-channel creative tone curves ([in, out] pairs, input in linear sensor space). Null = stock ISP tonemap. */
+    private var filterToneCurve: Triple<FloatArray, FloatArray, FloatArray>? = null
+    private var currentZoomFactor: Float = 1f
     private var flashMode: String = "off"
     private var aeLocked: Boolean = false
     private var currentUiRotation: Int = 0
@@ -156,40 +260,66 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
     private val cachedFocusMask = IntArray(32 * 18)
     private val cachedFalseColorMask = IntArray(32 * 18)
 
-    private fun buildLogTonemapCurve(profileType: String): android.hardware.camera2.params.TonemapCurve {
-      val points = 32
-      val red = FloatArray(points * 2)
-      val green = FloatArray(points * 2)
-      val blue = FloatArray(points * 2)
-      for (i in 0 until points) {
-        val t = i.toFloat() / (points - 1).toFloat()
-        val outVal = when (profileType.lowercase()) {
-          "slog3", "s-log3" -> {
-            if (t <= 0.01125f) (t * 1.5f + 0.095f).coerceIn(0f, 1f)
-            else (0.095f + 0.82f * (kotlin.math.ln(1f + 9f * t) / kotlin.math.ln(10f))).coerceIn(0f, 1f)
-          }
-          "logc", "arri" -> {
-            (0.092f + 0.85f * kotlin.math.sqrt(t)).coerceIn(0f, 1f)
-          }
-          "clog", "canon" -> {
-            (0.08f + 0.86f * (kotlin.math.ln(1f + 8f * t) / kotlin.math.ln(9f))).coerceIn(0f, 1f)
-          }
-          "dlog", "d-log" -> {
-            (0.06f + 0.88f * (kotlin.math.ln(1f + 6f * t) / kotlin.math.ln(7f))).coerceIn(0f, 1f)
-          }
-          else -> {
-            (0.07f + 0.87f * Math.pow(t.toDouble(), 0.6).toFloat()).coerceIn(0f, 1f)
-          }
+    /**
+     * Log encoding using the manufacturers' published transfer functions, so standard
+     * "<Log> → Rec.709" LUTs and Resolve/Premiere colour-space transforms land correctly.
+     * Input is the ISP's linear signal (AE places 18% grey ≈ 0.18); output is full-range signal.
+     */
+    private fun logEncode(profileType: String, x: Double): Double {
+      val log10 = { v: Double -> kotlin.math.log10(v) }
+      val y = when (profileType.lowercase()) {
+        // Sony S-Log3 (18% grey → 41.0%)
+        "slog3", "s-log3" ->
+          if (x >= 0.01125) (420.0 + log10((x + 0.01) / (0.18 + 0.01)) * 261.5) / 1023.0
+          else (x * (171.2102946929 - 95.0) / 0.01125 + 95.0) / 1023.0
+        // ARRI LogC3, EI 800 (18% grey → 39.1%)
+        "logc", "arri" ->
+          if (x > 0.010591) 0.247190 * log10(5.555556 * x + 0.052272) + 0.385537
+          else 5.367655 * x + 0.092809
+        // Canon Log 2 (reflectance input, 18% grey → ≈39.8%)
+        "clog", "canon" -> {
+          val r = x / 0.9
+          if (r >= 0) 0.24136077 * log10(r * 87.09937546 + 1.0) + 0.092864125
+          else -0.24136077 * log10(-r * 87.09937546 + 1.0) + 0.092864125
         }
-        val idx = i * 2
-        red[idx] = t; red[idx + 1] = outVal
-        green[idx] = t; green[idx + 1] = outVal
-        blue[idx] = t; blue[idx + 1] = outVal
+        // DJI D-Log (published curve; 18% grey → ≈39.8%)
+        "dlog", "d-log" ->
+          if (x <= 0.0078) 6.025 * x + 0.0929
+          else log10(x * 0.9892 + 0.0108) * 0.256663 + 0.584555
+        // Cine Flat: sRGB-based gentle flat curve for grading by eye (not a camera-vendor log).
+        else -> {
+          val s = if (x <= 0.0031308) 12.92 * x else 1.055 * Math.pow(x, 1 / 2.4) - 0.055
+          0.06 + 0.86 * Math.pow(s, 0.85)
+        }
       }
-      return android.hardware.camera2.params.TonemapCurve(red, green, blue)
+      return y.coerceIn(0.0, 1.0)
+    }
+
+    /**
+     * Curves are always sent with EVENLY spaced inputs. Several Qualcomm HALs (verified on SM7250
+     * "lito") ignore the x coordinates and assume x = i/(n-1); non-uniform curves then crush to black.
+     * Uniform spacing is correct on both spec-compliant and non-compliant HALs.
+     */
+    private fun uniformCurvePoints(maxPoints: Int) = maxPoints.coerceIn(2, 128)
+
+    private fun buildLogTonemapCurve(profileType: String, maxPoints: Int): android.hardware.camera2.params.TonemapCurve {
+      val points = uniformCurvePoints(maxPoints)
+      val key = "${profileType.lowercase()}:$points:$curveGammaInput"
+      val cached = synchronized(logCurveCache) { logCurveCache[key] }
+      if (cached != null) return cached
+      val curve = FloatArray(points * 2)
+      for (i in 0 until points) {
+        val x = i.toDouble() / (points - 1)
+        curve[i * 2] = x.toFloat()
+        curve[i * 2 + 1] = logEncode(profileType, curveInputToLinear(x)).toFloat()
+      }
+      val built = android.hardware.camera2.params.TonemapCurve(curve, curve.copyOf(), curve.copyOf())
+      synchronized(logCurveCache) { logCurveCache[key] = built }
+      return built
     }
 
     init {
+      refreshCurveSpaceOverride()
       addView(texture, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
       texture.surfaceTextureListener = this
       activePreview = this
@@ -220,45 +350,27 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       configureTransform(right - left, bottom - top)
     }
 
+    /**
+     * Preview scaling. The window is always portrait (locked in the manifest and MainActivity), and the
+     * camera buffer reaches the TextureView already rotated to portrait, so the only job is: FIT the
+     * portrait content (short side = previewSize.height, long side = previewSize.width) inside the view
+     * with equal X/Y scale — never stretched, never cropped. Display-rotation branches were removed: a
+     * transient rotation report while turning the phone used to pick the wrong branch for a frame.
+     * Always applied on the UI thread (it was sometimes called from the camera thread mid-draw).
+     */
     private fun configureTransform(viewWidth: Int, viewHeight: Int) {
-      if (viewWidth <= 0 || viewHeight <= 0) return
-      val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager
-      @Suppress("DEPRECATION")
-      val rotation = windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
-      val matrix = android.graphics.Matrix()
-      val viewRect = android.graphics.RectF(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat())
-      val bufferRect = android.graphics.RectF(0f, 0f, previewSize.height.toFloat(), previewSize.width.toFloat())
-      val centerX = viewRect.centerX()
-      val centerY = viewRect.centerY()
-
-      if (Surface.ROTATION_90 == rotation || Surface.ROTATION_270 == rotation) {
-        bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
-        matrix.setRectToRect(viewRect, bufferRect, android.graphics.Matrix.ScaleToFit.FILL)
-        val scale = maxOf(
-          viewHeight.toFloat() / previewSize.height.toFloat(),
-          viewWidth.toFloat() / previewSize.width.toFloat()
-        )
-        matrix.postScale(scale, scale, centerX, centerY)
-        matrix.postRotate((90 * (rotation - 2)).toFloat(), centerX, centerY)
-      } else if (Surface.ROTATION_180 == rotation) {
-        bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
-        matrix.setRectToRect(viewRect, bufferRect, android.graphics.Matrix.ScaleToFit.FILL)
-        val scale = maxOf(
-          viewWidth.toFloat() / previewSize.height.toFloat(),
-          viewHeight.toFloat() / previewSize.width.toFloat()
-        )
-        matrix.postScale(scale, scale, centerX, centerY)
-        matrix.postRotate(180f, centerX, centerY)
-      } else {
-        // Surface.ROTATION_0 (Portrait)
-        bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
-        matrix.setRectToRect(viewRect, bufferRect, android.graphics.Matrix.ScaleToFit.FILL)
-        val scale = maxOf(
-          viewWidth.toFloat() / previewSize.height.toFloat(),
-          viewHeight.toFloat() / previewSize.width.toFloat()
-        )
-        matrix.postScale(scale, scale, centerX, centerY)
+      if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+        post { configureTransform(texture.width.takeIf { it > 0 } ?: viewWidth, texture.height.takeIf { it > 0 } ?: viewHeight) }
+        return
       }
+      if (viewWidth <= 0 || viewHeight <= 0) return
+      val contentW = minOf(previewSize.width, previewSize.height).toFloat()
+      val contentH = maxOf(previewSize.width, previewSize.height).toFloat()
+      val vw = viewWidth.toFloat(); val vh = viewHeight.toFloat()
+      val s = minOf(vw / contentW, vh / contentH)
+      val matrix = android.graphics.Matrix()
+      // TextureView already stretches the buffer to the view; rescale each axis to the true fitted size.
+      matrix.setScale(contentW * s / vw, contentH * s / vh, vw / 2f, vh / 2f)
       texture.setTransform(matrix)
     }
 
@@ -274,10 +386,17 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       }
     }
 
+    /**
+     * Device orientation now comes from CineCameraModule's single sensor listener (setUiRotation);
+     * this view no longer registers a second, overlapping listener.
+     */
     fun startHorizonUpdates() {
-      val sensor = rotationSensor ?: return
       horizonUpdatesEnabled = true
-      sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI)
+    }
+
+    /** Called by CineCameraModule with the hysteresis-filtered UI rotation (0/90/180/270). */
+    fun setUiRotation(degrees: Int) {
+      currentUiRotation = degrees
     }
 
     fun stopHorizonUpdates() {
@@ -326,6 +445,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       if (id == cameraId || isRecording || recordingStartError == "RECORDING_STARTING") return
       closeCamera()
       cameraId = id
+      currentZoomFactor = 1f
       if (texture.isAvailable) openCamera(texture.width, texture.height)
     }
 
@@ -377,17 +497,20 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
 
     private fun previewSurface(): Surface? {
       val st = texture.surfaceTexture ?: return null
-      val sizes = camera?.let { cameraManager.getCameraCharacteristics(it.id)
+      val sizes = camera?.let { camChars(it.id)
         .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         ?.getOutputSizes(SurfaceTexture::class.java)?.toList() }.orEmpty()
-      val targetRatio = 16.0 / 9.0
-      val sixteenByNine = sizes.filter {
+      // Recording always uses 16:9; photo mode previews 4:3 to match the saved JPEG.
+      val targetRatio = if (isRecording || recordingStartError == "RECORDING_STARTING") 16.0 / 9.0 else previewRatio
+      val matching = sizes.filter {
         val r = it.width.toDouble() / it.height.toDouble()
         kotlin.math.abs(r - targetRatio) < 0.05
       }
-      previewSize = sixteenByNine.firstOrNull { it.width == 1920 && it.height == 1080 }
-        ?: sixteenByNine.firstOrNull { it.width == 1280 && it.height == 720 }
-        ?: sixteenByNine.maxByOrNull { it.width * it.height }
+      previewSize = matching.firstOrNull { it.width == 1920 && it.height == 1080 }
+        ?: matching.firstOrNull { it.width == 1440 && it.height == 1080 }
+        ?: matching.firstOrNull { it.width == 1280 && it.height == 720 }
+        ?: matching.filter { it.width <= 1920 }.maxByOrNull { it.width * it.height }
+        ?: matching.maxByOrNull { it.width * it.height }
         ?: sizes.firstOrNull { it.width in 1280..1920 }
         ?: sizes.firstOrNull() ?: Size(1920, 1080)
       st.setDefaultBufferSize(previewSize.width, previewSize.height)
@@ -397,7 +520,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
 
     private fun ensureAnalysisReader(device: CameraDevice): ImageReader? {
       if (analysisReader != null) return analysisReader
-      val map = cameraManager.getCameraCharacteristics(device.id)
+      val map = camChars(device.id)
         .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
       val sizes = map.getOutputSizes(android.graphics.ImageFormat.YUV_420_888)?.toList().orEmpty()
       // Always pick a compact resolution (320x240 or 640x360) for low-overhead telemetry analysis
@@ -410,7 +533,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         var image: Image? = null
         try {
           image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
-          analyzeLumaFrame(image)
+          if (analysisEnabled) analyzeLumaFrame(image)
         } catch (_: Exception) {
         } finally {
           image?.close()
@@ -543,11 +666,14 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
     private fun ensurePhotoReader(device: CameraDevice): ImageReader? {
       if (photoDisabled) return null
       photoReader?.let { return it }
-      val map = cameraManager.getCameraCharacteristics(device.id)
+      val map = camChars(device.id)
         .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
       val sizes = map.getOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
-      val size = sizes.filter { it.width.toLong() * it.height <= 12_600_000L }
-        .maxByOrNull { it.width.toLong() * it.height } ?: sizes.minByOrNull { it.width.toLong() * it.height } ?: return null
+      val bounded = sizes.filter { it.width.toLong() * it.height <= 12_600_000L }
+      // Prefer the sensor's native 4:3 so the photo matches the 4:3 photo-mode viewfinder.
+      val size = bounded.filter { kotlin.math.abs(it.width.toDouble() / it.height - 4.0 / 3.0) < 0.02 }
+        .maxByOrNull { it.width.toLong() * it.height }
+        ?: bounded.maxByOrNull { it.width.toLong() * it.height } ?: sizes.minByOrNull { it.width.toLong() * it.height } ?: return null
       return ImageReader.newInstance(size.width, size.height, android.graphics.ImageFormat.JPEG, 2).also { photoReader = it }
     }
 
@@ -562,15 +688,28 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       try {
         val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
           addTarget(surface)
-          reader?.surface?.let { addTarget(it) }
+          // PERF: the YUV analysis stream costs ISP bandwidth on every frame; only feed it while a scope is on.
+          if (analysisEnabled) reader?.surface?.let { addTarget(it) }
           configureManualControls(this, device.id)
         }
+        val readerSurface = reader?.surface
         activeBuilder = request
         runCatching { session?.close() }
         session = null
+        analysisInSession = false
         device.createCaptureSession(outputs, object : CameraCaptureSession.StateCallback() {
           override fun onConfigured(configured: CameraCaptureSession) {
+            if (camera !== device) { runCatching { configured.close() }; return }
             session = configured
+            analysisInSession = readerSurface != null
+            // Controls (LOG, filter, ISO…) may have changed while the session was being built:
+            // re-apply the latest state so a LOG toggle made during a reconfigure is never lost.
+            runCatching {
+              if (readerSurface != null) {
+                if (analysisEnabled) request.addTarget(readerSurface) else request.removeTarget(readerSurface)
+              }
+              configureManualControls(request, device.id)
+            }
             runCatching { configured.setRepeatingRequest(request.build(), telemetryCallback, cameraHandler) }
           }
           override fun onConfigureFailed(failed: CameraCaptureSession) {
@@ -594,7 +733,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       val device = camera ?: error("Camera preview is not ready.")
       val active = session ?: error("Camera session is not ready.")
       val reader = photoReader?.takeIf { !photoDisabled } ?: error("Still photo capture is not supported by this camera on this device.")
-      val characteristics = cameraManager.getCameraCharacteristics(device.id)
+      val characteristics = camChars(device.id)
       val latch = CountDownLatch(1)
       var bytes: ByteArray? = null
       var failure: String? = null
@@ -618,7 +757,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
           else (sensorOrientation - deviceDegrees + 360) % 360
         val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
           addTarget(reader.surface)
-          configureManualControls(this, device.id)
+          configureManualControls(this, device.id, still = true)
           val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toList().orEmpty()
           if (manualFocus == null && afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
@@ -673,8 +812,8 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       }
     }
 
-    private fun configureManualControls(builder: CaptureRequest.Builder, id: String) {
-      val c = cameraManager.getCameraCharacteristics(id)
+    private fun configureManualControls(builder: CaptureRequest.Builder, id: String, still: Boolean = false) {
+      val c = camChars(id)
       val isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
       val exposureRange = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
       val minFocus = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
@@ -732,16 +871,17 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
           else -> CaptureRequest.CONTROL_AWB_MODE_AUTO
         }
         builder.set(CaptureRequest.CONTROL_AWB_MODE, targetMode)
-        builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY)
-      } else if (!isLog && filterColorGains != null) {
-        builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
-        builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
-        builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, filterColorGains)
       } else {
-        // Pure neutral Auto White Balance calibrated by hardware ISP
+        // Factory-calibrated AWB stays on for every look: creative colour comes from tone curves,
+        // never from overriding sensor gains (which produced device-dependent green/magenta casts).
         builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-        builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY)
       }
+      // FAST / HIGH_QUALITY are supported by every Camera2 device; explicitly set so a stale
+      // TRANSFORM_MATRIX from older builds of this request can never leak into the pipeline.
+      builder.set(CaptureRequest.COLOR_CORRECTION_MODE,
+        if (still) CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY else CaptureRequest.COLOR_CORRECTION_MODE_FAST)
+      // B&W / sepia: colour matrix path (works even where the ISP ignores CONTROL_EFFECT_MODE).
+      applyColorMatrixLook(builder, c)
 
       if (aeLocked) {
         builder.set(CaptureRequest.CONTROL_AE_LOCK, true)
@@ -767,28 +907,95 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       }
       if (filterExposureComp != null && (manualIso == null && manualExposureNs == null)) {
         val compRange = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
-        if (compRange != null) {
-          builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
-            filterExposureComp!!.coerceIn(compRange.lower, compRange.upper))
+        val compStep = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble() ?: 0.0
+        if (compRange != null && compStep > 0.0) {
+          // JS speaks EV stops; the ISP speaks compensation steps (typically 1/3 or 1/6 EV).
+          val steps = Math.round(filterExposureComp!! / compStep).toInt()
+          builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps.coerceIn(compRange.lower, compRange.upper))
         }
       }
-      if (!activeLogProfile.isNullOrBlank() && activeLogProfile != "off" && activeLogProfile != "none") {
-        val maxCurvePoints = c.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 0
-        if (maxCurvePoints > 0) {
+      // ── Tone pipeline: LOG curve > creative filter curve > stock ISP tonemap ──
+      // Builders are reused for the repeating preview request, so every branch must explicitly
+      // restore the modes it does not use (otherwise LOG's flat curve / disabled sharpening leaks).
+      val toneModes = c.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)?.toList().orEmpty()
+      val maxCurvePoints = c.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 0
+      val curveSupported = toneModes.contains(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE) && maxCurvePoints >= 2
+      val edgeModes = c.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)?.toList().orEmpty()
+      val nrModes = c.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)?.toList().orEmpty()
+      val qualityEdge = if (still && edgeModes.contains(CaptureRequest.EDGE_MODE_HIGH_QUALITY)) CaptureRequest.EDGE_MODE_HIGH_QUALITY
+        else if (edgeModes.contains(CaptureRequest.EDGE_MODE_FAST)) CaptureRequest.EDGE_MODE_FAST else null
+      val qualityNr = if (still && nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)) CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+        else if (nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST)) CaptureRequest.NOISE_REDUCTION_MODE_FAST else null
+      val stockTonemap = when {
+        still && toneModes.contains(CaptureRequest.TONEMAP_MODE_HIGH_QUALITY) -> CaptureRequest.TONEMAP_MODE_HIGH_QUALITY
+        toneModes.contains(CaptureRequest.TONEMAP_MODE_FAST) -> CaptureRequest.TONEMAP_MODE_FAST
+        toneModes.contains(CaptureRequest.TONEMAP_MODE_HIGH_QUALITY) -> CaptureRequest.TONEMAP_MODE_HIGH_QUALITY
+        else -> null
+      }
+      val creativeCurve = filterToneCurve
+      if (isLog) {
+        if (curveSupported) {
           builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)
-          builder.set(CaptureRequest.TONEMAP_CURVE, buildLogTonemapCurve(activeLogProfile!!))
+          builder.set(CaptureRequest.TONEMAP_CURVE, buildLogTonemapCurve(activeLogProfile!!, maxCurvePoints))
         } else {
-          builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_FAST)
+          stockTonemap?.let { builder.set(CaptureRequest.TONEMAP_MODE, it) }
         }
-        val edgeModes = c.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)?.toList().orEmpty()
         if (edgeModes.contains(CaptureRequest.EDGE_MODE_OFF)) {
           builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
         }
-        val nrModes = c.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)?.toList().orEmpty()
         if (nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)) {
           builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)
         }
+      } else {
+        if (creativeCurve != null && curveSupported) {
+          builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)
+          builder.set(CaptureRequest.TONEMAP_CURVE, android.hardware.camera2.params.TonemapCurve(
+            fitCurve(creativeCurve.first, maxCurvePoints),
+            fitCurve(creativeCurve.second, maxCurvePoints),
+            fitCurve(creativeCurve.third, maxCurvePoints)))
+        } else {
+          stockTonemap?.let { builder.set(CaptureRequest.TONEMAP_MODE, it) }
+        }
+        qualityEdge?.let { builder.set(CaptureRequest.EDGE_MODE, it) }
+        qualityNr?.let { builder.set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
       }
+      applyZoomTo(builder, c)
+    }
+
+    /** Resamples an arbitrary [in,out,...] curve onto evenly spaced inputs (see uniformCurvePoints). */
+    private fun fitCurve(curve: FloatArray, maxPoints: Int): FloatArray {
+      val n = uniformCurvePoints(maxPoints)
+      val count = curve.size / 2
+      val out = FloatArray(n * 2)
+      var seg = 0
+      for (i in 0 until n) {
+        val xOut = i.toFloat() / (n - 1)
+        // JS curves are defined on linear input; look them up at the linear value this HAL input means.
+        val x = curveInputToLinear(xOut.toDouble()).toFloat()
+        while (seg < count - 2 && curve[(seg + 1) * 2] < x) seg++
+        val x0 = curve[seg * 2]; val y0 = curve[seg * 2 + 1]
+        val x1 = curve[(seg + 1) * 2]; val y1 = curve[(seg + 1) * 2 + 1]
+        val t = if (x1 > x0) ((x - x0) / (x1 - x0)).coerceIn(0f, 1f) else 0f
+        out[i * 2] = xOut
+        out[i * 2 + 1] = y0 + (y1 - y0) * t
+      }
+      return out
+    }
+
+    /** Parses and sanitises a JS tone curve: monotonic inputs from 0 to 1, outputs clamped to [0,1]. */
+    private fun parseCurveChannel(array: com.facebook.react.bridge.ReadableArray?): FloatArray? {
+      if (array == null || array.size() < 4 || array.size() % 2 != 0) return null
+      val out = FloatArray(array.size())
+      var lastIn = -1f
+      for (i in 0 until array.size() / 2) {
+        val x = array.getDouble(i * 2).toFloat().coerceIn(0f, 1f)
+        if (x <= lastIn) return null
+        lastIn = x
+        out[i * 2] = x
+        out[i * 2 + 1] = array.getDouble(i * 2 + 1).toFloat().coerceIn(0f, 1f)
+      }
+      if (out[0] != 0f || out[out.size - 2] != 1f) return null
+      return out
     }
 
     private fun kelvinToGains(k: Int): android.hardware.camera2.params.RggbChannelVector {
@@ -805,7 +1012,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
 
     @Synchronized fun applyStabilization(videoEnabled: Boolean, opticalEnabled: Boolean) {
       val device = camera ?: error("Camera preview is not ready.")
-      val characteristics = cameraManager.getCameraCharacteristics(device.id)
+      val characteristics = camChars(device.id)
       val builder = activeBuilder ?: error("Capture request is not ready.")
       val eisModes = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)?.toList().orEmpty()
       val oisModes = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.toList().orEmpty()
@@ -829,28 +1036,111 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       current.setRepeatingRequest(builder.build(), telemetryCallback, cameraHandler)
     }
 
-    @Synchronized fun applyZoom(requestedFactor: Float) {
+    private var zoomRamp: Runnable? = null
+    private var focusRamp: Runnable? = null
+    @Volatile private var lastFocusDiopters: Float? = null
+
+    /** Current lens position as 0 (infinity) … 1 (closest), whether AF or MF is driving it. */
+    fun currentFocusNormalized(): Float? {
+      val device = camera ?: return null
+      val minFocus = camChars(device.id).get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+      val d = lastFocusDiopters ?: return null
+      return if (minFocus > 0f) (d / minFocus).coerceIn(0f, 1f) else null
+    }
+
+    /**
+     * Rack focus: glides the lens from A to B (0 = ∞ … 1 = closest) with an ease-in-out curve,
+     * ~60 steps/s on the camera thread. Works in preview and while recording. Leaves the lens in MF at B.
+     */
+    fun rackFocus(from: Float, to: Float, durationMs: Int) {
       val device = camera ?: error("Camera preview is not ready.")
-      val characteristics = cameraManager.getCameraCharacteristics(device.id)
-      val maxZoom = (characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceAtLeast(1f)
-      val builder = activeBuilder ?: error("Capture request is not ready.")
-      if (Build.VERSION.SDK_INT >= 30) {
-        val ratioRange = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-        if (ratioRange != null) {
-          // Use full hardware range — includes sub-1x wide-angle on supported devices
-          val factor = requestedFactor.coerceIn(ratioRange.lower, ratioRange.upper)
-          builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, factor)
-        } else {
-          // Legacy crop zoom: min is always 1x (full sensor)
-          val factor = requestedFactor.coerceIn(1f, maxZoom)
-          applyCropZoom(builder, characteristics, factor)
+      val minFocus = camChars(device.id).get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+      check(minFocus > 0f) { "This lens has fixed focus." }
+      cameraHandler.post {
+        focusRamp?.let { cameraHandler.removeCallbacks(it) }
+        val a = from.coerceIn(0f, 1f); val b = to.coerceIn(0f, 1f)
+        val startedAt = android.os.SystemClock.uptimeMillis()
+        val ramp = object : Runnable {
+          override fun run() {
+            val t = if (durationMs <= 0) 1f else ((android.os.SystemClock.uptimeMillis() - startedAt).toFloat() / durationMs).coerceIn(0f, 1f)
+            val eased = t * t * t * (t * (t * 6f - 15f) + 10f) // smootherstep: gentle start and landing
+            manualFocus = a + (b - a) * eased
+            val builder = activeBuilder; val current = session
+            if (builder != null && current != null) {
+              runCatching {
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, manualFocus!! * minFocus)
+                current.setRepeatingRequest(builder.build(), telemetryCallback, cameraHandler)
+              }
+            }
+            if (t < 1f) cameraHandler.postDelayed(this, 33L) else focusRamp = null
+          }
         }
-      } else {
-        val factor = requestedFactor.coerceIn(1f, maxZoom)
-        applyCropZoom(builder, characteristics, factor)
+        focusRamp = ramp
+        ramp.run()
       }
-      val current = session ?: error("Capture session is not ready.")
-      current.setRepeatingRequest(builder.build(), telemetryCallback, cameraHandler)
+    }
+
+    /**
+     * Sets zoom. With durationMs > 0 the zoom glides natively on the camera thread (~60 steps/s,
+     * ease-out, log-space so 1x→2x feels the same as 2x→4x) — smooth like a cinema lens, zero JS work.
+     */
+    fun applyZoom(requestedFactor: Float, durationMs: Int = 0) {
+      camera ?: error("Camera preview is not ready.")
+      cameraHandler.post {
+        zoomRamp?.let { cameraHandler.removeCallbacks(it) }
+        zoomRamp = null
+        val start = currentZoomFactor.coerceAtLeast(0.1f)
+        val target = requestedFactor.coerceAtLeast(0.1f)
+        if (durationMs <= 0 || kotlin.math.abs(target - start) < 0.01f) {
+          currentZoomFactor = target
+          pushZoom()
+          return@post
+        }
+        val startedAt = android.os.SystemClock.uptimeMillis()
+        val ramp = object : Runnable {
+          override fun run() {
+            val t = ((android.os.SystemClock.uptimeMillis() - startedAt).toFloat() / durationMs).coerceIn(0f, 1f)
+            // Short taps: quick ease-out. Long cinematic pushes (≥1.5 s): smootherstep S-curve, like a dolly
+            // that starts and lands gently with no visible jerk.
+            val eased = if (durationMs >= 1500) t * t * t * (t * (t * 6f - 15f) + 10f)
+              else 1f - (1f - t) * (1f - t) * (1f - t)
+            currentZoomFactor = (start * Math.pow((target / start).toDouble(), eased.toDouble())).toFloat()
+            pushZoom()
+            // Step at ~frame cadence: faster updates only queue extra requests in the HAL and cause judder.
+            if (t < 1f) cameraHandler.postDelayed(this, if (durationMs >= 1500) 33L else 16L) else zoomRamp = null
+          }
+        }
+        zoomRamp = ramp
+        ramp.run()
+      }
+    }
+
+    /** Camera thread only. */
+    private fun pushZoom() {
+      val device = camera ?: return
+      val builder = activeBuilder ?: return
+      val current = session ?: return
+      try {
+        applyZoomTo(builder, camChars(device.id))
+        current.setRepeatingRequest(builder.build(), telemetryCallback, cameraHandler)
+      } catch (_: Exception) {}
+    }
+
+    /** Applies the persisted zoom to any request (preview, record, still) so every output matches the viewfinder. */
+    private fun applyZoomTo(builder: CaptureRequest.Builder, characteristics: CameraCharacteristics) {
+      val maxZoom = (characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceAtLeast(1f)
+      val ratioRange = if (Build.VERSION.SDK_INT >= 30) characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
+      if (Build.VERSION.SDK_INT >= 30 && ratioRange != null) {
+        // Full hardware range — includes sub-1x ultra-wide on supported devices
+        builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoomFactor.coerceIn(ratioRange.lower, ratioRange.upper))
+      } else if (currentZoomFactor > 1f) {
+        applyCropZoom(builder, characteristics, currentZoomFactor.coerceIn(1f, maxZoom))
+      } else {
+        characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let {
+          builder.set(CaptureRequest.SCALER_CROP_REGION, android.graphics.Rect(it))
+        }
+      }
     }
 
     private fun applyCropZoom(builder: CaptureRequest.Builder, characteristics: CameraCharacteristics, factor: Float) {
@@ -864,36 +1154,39 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         android.graphics.Rect(left, top, left + cropWidth, top + cropHeight))
     }
 
+    /**
+     * Maps a tap on the (portrait, fitted) preview to sensor coordinates.
+     * - Uses the DISPLAY rotation (the window never rotates), not how the phone is held: the old code used
+     *   the device tilt, so holding the phone sideways sent focus to the wrong place.
+     * - Front camera preview is mirrored, so x is mirrored first.
+     * - The preview stream only covers a centred crop of the sensor (e.g. 16:9 of a 4:3 sensor); taps are
+     *   mapped into that visible region, not the whole array (which pushed points towards the edges).
+     */
     private fun mapNormalizedToSensor(normX: Float, normY: Float, cropRect: Rect, sensorOrientation: Int, isFront: Boolean): Point {
-      val nx = normX.coerceIn(0f, 1f)
+      var nx = normX.coerceIn(0f, 1f)
       val ny = normY.coerceIn(0f, 1f)
-      val totalRotation = if (isFront) {
-        (sensorOrientation + currentUiRotation) % 360
-      } else {
-        (sensorOrientation - currentUiRotation + 360) % 360
+      if (isFront) nx = 1f - nx
+      val wm = context.getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager
+      @Suppress("DEPRECATION")
+      val displayDeg = when (wm?.defaultDisplay?.rotation ?: Surface.ROTATION_0) {
+        Surface.ROTATION_90 -> 90; Surface.ROTATION_180 -> 180; Surface.ROTATION_270 -> 270; else -> 0
       }
-      val targetX: Float
-      val targetY: Float
-      when (totalRotation) {
-        90 -> {
-          targetX = ny
-          targetY = if (isFront) ny else (1f - nx)
-        }
-        180 -> {
-          targetX = 1f - nx
-          targetY = 1f - ny
-        }
-        270 -> {
-          targetX = 1f - ny
-          targetY = nx
-        }
-        else -> {
-          targetX = if (isFront) (1f - nx) else nx
-          targetY = ny
-        }
+      val rotation = if (isFront) (sensorOrientation + displayDeg) % 360 else (sensorOrientation - displayDeg + 360) % 360
+      val (sx, sy) = when (rotation) {
+        90 -> ny to (1f - nx)
+        180 -> (1f - nx) to (1f - ny)
+        270 -> (1f - ny) to nx
+        else -> nx to ny
       }
-      val px = (cropRect.left + targetX.coerceIn(0f, 1f) * cropRect.width()).toInt().coerceIn(cropRect.left, cropRect.right)
-      val py = (cropRect.top + targetY.coerceIn(0f, 1f) * cropRect.height()).toInt().coerceIn(cropRect.top, cropRect.bottom)
+      // Region of the sensor the preview actually shows (centre crop to the preview stream's aspect).
+      val streamAspect = maxOf(previewSize.width, previewSize.height).toFloat() / minOf(previewSize.width, previewSize.height)
+      val cropAspect = cropRect.width().toFloat() / cropRect.height()
+      var vw = cropRect.width().toFloat(); var vh = cropRect.height().toFloat()
+      if (cropAspect > streamAspect) vw = vh * streamAspect else vh = vw / streamAspect
+      val vl = cropRect.left + (cropRect.width() - vw) / 2f
+      val vt = cropRect.top + (cropRect.height() - vh) / 2f
+      val px = (vl + sx * vw).toInt().coerceIn(cropRect.left, cropRect.right)
+      val py = (vt + sy * vh).toInt().coerceIn(cropRect.top, cropRect.bottom)
       return Point(px, py)
     }
 
@@ -901,7 +1194,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       val device = camera ?: return
       val builder = activeBuilder ?: return
       val current = session ?: return
-      val characteristics = cameraManager.getCameraCharacteristics(device.id)
+      val characteristics = camChars(device.id)
 
       val active = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         ?: Rect(0, 0, 1920, 1080)
@@ -934,6 +1227,8 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       }
 
       manualFocus = null
+      // A tap / reset always wins over a running rack-focus pull.
+      focusRamp?.let { cameraHandler.removeCallbacks(it) }; focusRamp = null
       val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toList().orEmpty()
       if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO)) {
         builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
@@ -949,7 +1244,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       val device = camera ?: return
       val builder = activeBuilder ?: return
       val current = session ?: return
-      val characteristics = cameraManager.getCameraCharacteristics(device.id)
+      val characteristics = camChars(device.id)
       val maxAf = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
       val maxAe = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
 
@@ -961,6 +1256,8 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       if (maxAe > 0) builder.set(CaptureRequest.CONTROL_AE_REGIONS, null)
 
       manualFocus = null
+      // A tap / reset always wins over a running rack-focus pull.
+      focusRamp?.let { cameraHandler.removeCallbacks(it) }; focusRamp = null
       val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toList().orEmpty()
       if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)) {
         builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
@@ -971,17 +1268,21 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
     }
 
     @Synchronized fun applyControls(controls: com.facebook.react.bridge.ReadableMap) {
-      val device = camera ?: error("Camera preview is not ready.")
       if (controls.hasKey("resetFocus") && controls.getBoolean("resetFocus")) {
+        camera ?: error("Camera preview is not ready.")
         resetFocus()
         return
       }
       if (controls.hasKey("tapFocusX") && controls.hasKey("tapFocusY")) {
+        camera ?: error("Camera preview is not ready.")
         val tapX = controls.getDouble("tapFocusX").toFloat()
         val tapY = controls.getDouble("tapFocusY").toFloat()
         triggerTapToFocus(tapX, tapY)
         return
       }
+      // State is stored FIRST, even if the camera is still opening / reconfiguring. Previously a
+      // LOG (or filter) change made while the session was being rebuilt threw before it was saved,
+      // so the button showed LOG but the camera kept recording standard Rec.709.
       if (controls.hasKey("iso")) {
         val isoVal = controls.getInt("iso")
         manualIso = if (isoVal <= 0) null else isoVal.coerceIn(50, 12800)
@@ -1020,8 +1321,18 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
           filterColorGains = null
         }
       }
+      if (controls.hasKey("toneCurve")) {
+        // Creative filters now grade through ISP tone curves and keep AWB running, so drop legacy raw gains.
+        filterColorGains = null
+        filterToneCurve = if (controls.isNull("toneCurve")) null else controls.getMap("toneCurve")?.let { map ->
+          val r = parseCurveChannel(if (map.hasKey("r")) map.getArray("r") else null)
+          val g = parseCurveChannel(if (map.hasKey("g")) map.getArray("g") else null)
+          val b = parseCurveChannel(if (map.hasKey("b")) map.getArray("b") else null)
+          if (r != null && g != null && b != null) Triple(r, g, b) else null
+        }
+      }
       if (controls.hasKey("exposureComp")) {
-        filterExposureComp = controls.getInt("exposureComp")
+        filterExposureComp = controls.getDouble("exposureComp")
       }
       if (controls.hasKey("flashMode")) {
         flashMode = controls.getString("flashMode") ?: "off"
@@ -1033,10 +1344,47 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         val log = controls.getString("logProfile")
         activeLogProfile = if (log.isNullOrBlank() || log == "off" || log == "none") null else log
       }
-      val builder = activeBuilder ?: error("Capture request is not ready.")
-      configureManualControls(builder, device.id)
-      val current = session ?: error("Capture session is not ready.")
-      current.setRepeatingRequest(builder.build(), telemetryCallback, cameraHandler)
+      if (controls.hasKey("analysisEnabled")) {
+        analysisEnabled = controls.getBoolean("analysisEnabled")
+      }
+      // Apply on the camera thread: the same thread that builds sessions, so the request builder is
+      // never mutated from two threads at once (that race made LOG apply only some of the time).
+      cameraHandler.post { reapplyRepeatingRequest() }
+    }
+
+    @Volatile private var previewRatio = 16.0 / 9.0
+
+    fun setPreviewAspect(aspect: String?) {
+      val next = if (aspect == "4:3") 4.0 / 3.0 else 16.0 / 9.0
+      if (kotlin.math.abs(next - previewRatio) < 0.01) return
+      previewRatio = next
+      // A new buffer shape needs a new session (never while recording; the recorder keeps 16:9).
+      cameraHandler.post {
+        if (camera != null && !isRecording && recordingStartError != "RECORDING_STARTING") createPreviewSession()
+      }
+    }
+
+    fun setAnalysisActive(enabled: Boolean) {
+      if (analysisEnabled == enabled) return
+      analysisEnabled = enabled
+      cameraHandler.post { reapplyRepeatingRequest() }
+    }
+
+    /** Rebuilds the repeating request from the current control state. Camera thread only. */
+    private fun reapplyRepeatingRequest() {
+      val device = camera ?: return
+      val builder = activeBuilder ?: return
+      val current = session ?: return
+      try {
+        val readerSurface = analysisReader?.surface
+        if (!isRecording && analysisInSession && readerSurface != null) {
+          if (analysisEnabled) builder.addTarget(readerSurface) else builder.removeTarget(readerSurface)
+        }
+        configureManualControls(builder, device.id)
+        current.setRepeatingRequest(builder.build(), telemetryCallback, cameraHandler)
+      } catch (e: Exception) {
+        android.util.Log.w("CineCraft", "Could not apply camera controls: ${e.message}")
+      }
     }
 
     @Synchronized fun startRecording(options: com.facebook.react.bridge.ReadableMap?): String {
@@ -1078,7 +1426,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
           filterColorGains = null
         }
         if (options.hasKey("exposureComp")) {
-          filterExposureComp = options.getInt("exposureComp")
+          filterExposureComp = options.getDouble("exposureComp")
         }
       }
       if (audioEnabled && ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -1086,7 +1434,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         error("Microphone permission is required when audio recording is enabled.")
       }
       val characteristics = try {
-        cameraManager.getCameraCharacteristics(device.id)
+        camChars(device.id)
       } catch (e: Exception) {
         recordingStartError = null
         throw e
@@ -1170,6 +1518,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         activeBuilder = request
         session?.close()
         session = null
+        analysisInSession = false
         device.createCaptureSession(outputs, object : CameraCaptureSession.StateCallback() {
           override fun onConfigured(configured: CameraCaptureSession) {
             if (attemptId != recordingAttemptId || recordingStartError != "RECORDING_STARTING") {
@@ -1179,6 +1528,8 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
               return
             }
             try {
+              configureManualControls(request, device.id)
+              if (fpsRange != null) request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
               configured.setRepeatingRequest(request.build(), telemetryCallback, cameraHandler)
               mr.start()
               audioMeterHandler.removeCallbacks(audioMeterRunnable)
@@ -1309,7 +1660,23 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
 
     private fun closeCamera() {
       audioMeterHandler.removeCallbacks(audioMeterRunnable)
-      if (isRecording) runCatching { stopRecording() }
+      zoomRamp?.let { cameraHandler.removeCallbacks(it) }; zoomRamp = null
+      focusRamp?.let { cameraHandler.removeCallbacks(it) }; focusRamp = null
+      if (isRecording) {
+        // Screen turned off / app left while recording: finish the clip and tell JS so the UI
+        // doesn't stay stuck in "recording" when the user comes back.
+        val saved = runCatching { stopRecording() }.getOrNull()
+        runCatching {
+          val payload = com.facebook.react.bridge.Arguments.createMap().apply {
+            putBoolean("saved", saved != null)
+            (saved?.get("uri") as? String)?.let { putString("uri", it) }
+            (saved?.get("galleryUri") as? String)?.let { putString("galleryUri", it) }
+            (saved?.get("durationMs") as? Long)?.let { putDouble("durationMs", it.toDouble()) }
+          }
+          context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+            .emit("CineCameraRecordingInterrupted", payload)
+        }
+      }
       runCatching { session?.close() }; session = null
       runCatching { analysisReader?.close() }; analysisReader = null
       runCatching { photoReader?.close() }; photoReader = null
@@ -1328,6 +1695,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
 
     companion object {
       @Volatile var activePreview: PreviewContainer? = null
+      private const val TELEMETRY_INTERVAL_MS = 250L
     }
   }
 }

@@ -1,71 +1,71 @@
+/**
+ * In-camera log profiles.
+ *
+ * The *gamma* (transfer function) follows each vendor's published formula, so standard
+ * "<Log> → Rec.709" LUTs and colour-space transforms produce correct levels.
+ * The *gamut* is the phone ISP's Rec.709/sRGB primaries — phones cannot record S-Gamut3,
+ * AWG or Cinema Gamut. In Resolve use: CST input gamma = the profile below, input gamut = Rec.709.
+ */
 export interface CinemaLogProfile {
   id: string;
   name: string;
+  /** Transfer function (what to choose as "input gamma" in post). */
   curveName: string;
+  /** Colour primaries actually recorded (what to choose as "input gamut" in post). */
   colorSpace: string;
-  latitudeStops: number;
+  /** Signal level of 18% grey with this curve — use it to expose (false colour / waveform). */
+  middleGreyPercent: number;
   tagline: string;
   nativeParams: {
     logProfile: 'slog3' | 'logc' | 'clog' | 'dlog' | 'flat';
-    colorGains?: [number, number, number];
   };
 }
 
 export const CINEMA_LOG_PROFILES: CinemaLogProfile[] = [
   {
     id: 'slog3',
-    name: 'Sony S-Log3',
-    curveName: 'S-Log3 / S-Gamut3.Cine',
-    colorSpace: 'S-Gamut3.Cine',
-    latitudeStops: 15.0,
-    tagline: 'Sony Venice / FX CineAlta profile with lifted shadows and 15 stops latitude',
-    nativeParams: {
-      logProfile: 'slog3',
-    },
+    name: 'S-Log3',
+    curveName: 'Sony S-Log3',
+    colorSpace: 'Rec.709',
+    middleGreyPercent: 41,
+    tagline: 'Sony S-Log3 gamma · grade with an S-Log3 → Rec.709 transform',
+    nativeParams: {logProfile: 'slog3'},
   },
   {
     id: 'logc',
-    name: 'ARRI LogC3',
-    curveName: 'LogC3 / Alexa Wide Gamut',
-    colorSpace: 'Alexa Wide Gamut',
-    latitudeStops: 14.5,
-    tagline: 'Hollywood gold standard logarithmic curve with organic shoulder roll-off',
-    nativeParams: {
-      logProfile: 'logc',
-    },
+    name: 'LogC3',
+    curveName: 'ARRI LogC3 (EI 800)',
+    colorSpace: 'Rec.709',
+    middleGreyPercent: 39,
+    tagline: 'ARRI LogC3 EI 800 gamma · grade with a LogC3 → Rec.709 transform',
+    nativeParams: {logProfile: 'logc'},
   },
   {
     id: 'clog',
-    name: 'Canon C-Log2',
-    curveName: 'C-Log2 / Cinema Gamut',
-    colorSpace: 'Cinema Gamut',
-    latitudeStops: 16.0,
-    tagline: 'Canon Cinema EOS curve engineered for skin tones and maximum shadow latitude',
-    nativeParams: {
-      logProfile: 'clog',
-    },
+    name: 'C-Log2',
+    curveName: 'Canon Log 2',
+    colorSpace: 'Rec.709',
+    middleGreyPercent: 40,
+    tagline: 'Canon Log 2 gamma · grade with a C-Log2 → Rec.709 transform',
+    nativeParams: {logProfile: 'clog'},
   },
   {
     id: 'dlog',
-    name: 'DJI D-Log M',
-    curveName: 'D-Log M / Rec.709',
-    colorSpace: 'Rec.709 Flat',
-    latitudeStops: 13.0,
-    tagline: 'Calibrated flat profile for high-detail gimbal and mobile sensor recording',
-    nativeParams: {
-      logProfile: 'dlog',
-    },
+    name: 'D-Log',
+    curveName: 'DJI D-Log',
+    colorSpace: 'Rec.709',
+    middleGreyPercent: 40,
+    tagline: 'DJI D-Log gamma · grade with a D-Log → Rec.709 transform',
+    nativeParams: {logProfile: 'dlog'},
   },
   {
     id: 'flat',
-    name: 'Universal Cine Flat',
-    curveName: 'Rec.709 Cinema Flat',
-    colorSpace: 'Rec.709 Flat',
-    latitudeStops: 12.0,
-    tagline: 'Universal wide latitude sensor curve with zero digital sharpening halos',
-    nativeParams: {
-      logProfile: 'flat',
-    },
+    name: 'Cine Flat',
+    curveName: 'Cine Flat (sRGB-based)',
+    colorSpace: 'Rec.709',
+    middleGreyPercent: 45,
+    tagline: 'Gentle flat curve for grading by eye — no conversion LUT needed',
+    nativeParams: {logProfile: 'flat'},
   },
 ];
 

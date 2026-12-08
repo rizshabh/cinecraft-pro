@@ -22,6 +22,12 @@ export interface CameraDescriptor {
   supportsManualFocus: boolean;
   supportsWhiteBalanceLock: boolean;
   supportsStabilization: boolean;
+  /** Android: ISP accepts per-channel creative tone curves (filters render in-camera). */
+  supportsToneCurve?: boolean;
+  /** Android: ISP colour effects available ('mono', 'sepia', …). */
+  supportedEffects?: string[];
+  minZoomFactor?: number;
+  maxZoomFactor?: number;
   supportsHDR?: boolean;
   supports10Bit?: boolean;
   supportedCodecs?: string[];

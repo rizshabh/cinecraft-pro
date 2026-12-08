@@ -54,3 +54,84 @@ Verification level: **static + unit**. Kotlin/Swift not compiled; no device run.
 - Fixed: `CineCameraModule.kt` passed an Int to `putDouble` (compile error since earlier stages).
 - Fixed: `@react-native-community/cli` (+ platform-android/ios) was not declared, so release JS bundling failed.
 - Still unverified: running on a physical device; iOS compile; release signing.
+
+## Stage 108 — Smoothness pass + reliable LOG
+Verification level: **static** (TS parse, Kotlin compiler diff vs. previous build: no new error classes). Needs a device run.
+
+### Lag fixes
+- Android telemetry (ISO/shutter/focus) was sent to JS on **every camera frame** (30–60 bridge events/s). Now throttled natively to 4 Hz; JS only re-renders when a shown value changes.
+- Horizon level: 20 Hz instead of ~30 Hz, and nothing is sent while the phone is still. Pitch (never displayed) no longer re-renders the camera screen.
+- The YUV analysis stream is only attached to the camera request while a scope (histogram / zebra / peaking / false colour) is on (`analysisEnabled` view prop).
+- `startRecording` / `stopRecording` run off the React Native bridge thread (stop copies the clip to the gallery, which froze every other camera call for seconds on 4K files).
+- Camera characteristics and LOG curves are cached instead of re-queried on every control change / zoom step.
+- `NativeCameraPreview` is memoised.
+- Default recording profile is now 4K 30 → 1080p 30 → 720p 30 instead of the highest frame rate (120/240 fps need a high-speed session and stuttered).
+
+### LOG fixes
+- A LOG / filter change made while the camera was opening or reconfiguring (flip, after a photo, after stopping a recording) threw before it was stored, so the button showed LOG while the camera stayed Rec.709. State is now always stored and applied as soon as the session is ready.
+- Control changes are applied on the camera thread (previously the request builder was mutated from two threads at once).
+- Preview and recording sessions re-apply the latest controls when they finish configuring, so LOG is guaranteed in the recorded file.
+
+## Stage 109 — Blackmagic-style camera screen, true-aspect viewfinder
+- Viewfinder now shows the exact 16:9 recording frame, fitted between black chrome bars. It is never cropped or stretched (it used to fill the whole 20:9 screen, cropping the image you were recording). Native preview transform switched from fill to fit.
+- New top status strip in the style of Blackmagic Camera: format/fps · shutter · ISO · WB · EV · focus · timecode. Every cell opens its quick dial; manual values show in amber; the timecode turns red while recording.
+- Toggles (flash, LOG, level, grid, looks, settings) sit along the top edge of the frame; a red frame border shows while recording.
+- New info line above the shutter: resolution · fps · codec · LOG profile / look.
+- Quick dials and the looks drawer float over the bottom of the frame, so the image never jumps when they open.
+
+## Stage 110 — Smooth zoom, filter verification, polish
+- Zoom: lens buttons (.5/1/2/3/5) now glide with a native ease-out ramp (~320 ms, log-space, ~60 steps/s on the camera thread, no JS work). Pinch updates glide into each other (70 ms) instead of stepping.
+- Filters / LOG verified on device (vivo I2011): HAL applies tone curves on linear input as Camera2 specifies, LOG levels match S-Log3 (black ≈ 9.5 %), Cinematic deepens blacks, Film lifts them. A curve-space override exists for other vendors: `adb shell setprop debug.cinecraft.curvegamma 1` (read at app start).
+- Settings: grid icons no longer wrap onto several lines.
+
+## Stage 111 — Photo 4:3, shutter angle, audio meter, release build, clearer looks
+- Photo mode previews and saves the sensor's native 4:3 (viewfinder frame switches to 3:4); video stays 16:9. Recording always forces a 16:9 session.
+- Video mode shows shutter as a cinema ANGLE (180° = 1/2·fps) with angle presets (360°–22.5°) for the current frame rate; photo mode keeps speeds.
+- Live audio level meter (green, -12/-6 dBFS marks, red clip) replaces the info line while recording; driven by Animated values, no re-renders.
+- install_on_phone.bat now builds the optimised release variant (R8, no debug overhead), signed with the local debug key via `-PcinecraftLocalInstall` (falls back to debug if it fails). Play Store signing is unchanged.
+- Filter thumbnails: 6-band reference scene (highlight → black) with mild emphasis so looks are distinguishable at 58 px.
+
+## Stage 112 — No LUT page, last shot survives restarts
+- Removed the post-shot LUT review page.
+- New in-app gallery (tap the thumbnail): every recorded video and photo, newest first, with All / Videos / Photos tabs, natively decoded + cached video thumbnails and durations, full-screen player / photo viewer. Lists app storage on disk, so everything is still there after closing and reopening the app.
+- Native `listCapturedMedia` and `getVideoThumbnail` (Android) run off the JS thread.
+- The corner thumbnail shows the newest shot on launch, and uses a cached still instead of a live video decoder.
+- Photo mode: format cell shows PHOTO · 4:3 and the video-profile picker is disabled.
+
+## Stage 113 — Working B&W, live look thumbnails, Pose Guide
+- B&W / sepia now render through the colour-correction matrix (frozen live AWB gains × luminance matrix) instead of CONTROL_EFFECT_MODE, which many HALs list but ignore. Works in preview, video and photos; Noir / Tri-X contrast grades still apply. Falls back to the ISP effect where manual post-processing isn't available. B&W looks are no longer hidden on cameras that don't list the effect.
+- Look thumbnails are your real scene: when the Looks drawer opens on the untouched image, the current viewfinder frame is rendered natively through every look's exact curves (+ mono/sepia) into 112 px thumbnails.
+- Pose Guide (POSE button): pick a reference photo; ML Kit selfie segmentation (on-device, offline) finds the person and draws an amber silhouette outline over the viewfinder to match the pose. Tap POSE to hide/show, long-press for a new photo, ✕ to remove; remembered across restarts; mirrored on the front camera.
+- Looks drawer: the look list resets to the start when the category changes (switching to a shorter category after scrolling showed an empty row).
+- Verified on device: Mono preview has 0.7 average RGB channel difference (true monochrome) vs 23.5 in colour; live thumbnails and Pose Guide outline render on the phone.
+
+## Stage 114 — Rotation fix, live look thumbnails, Pose Guide controls
+- Rotation: status-strip cells rotate inside a 40 px square that fits the narrowest cell (they overflowed into neighbours and looked stretched); labels auto-fit. Window locked to portrait in MainActivity too, and the frame aspect follows the window orientation so the image can never be stretched. Removed the duplicate orientation sensor listener in the preview view; the module's single hysteresis-filtered listener now feeds the recording orientation.
+- Look thumbnails refresh live (~1.5 s) while the drawer is open on the untouched image; static real-scene thumbnails remain once a look is applied; colour-band swatches before the first frame.
+- Pose Guide panel: OUTLINE / PHOTO modes (PHOTO = full reference with the person bright and the background darkened, outline on top), SIZE −/+ (40–250 %), OPACITY −/+ (20–100 %), CHANGE, ✕. The guide is fitted (never cropped) and settings are remembered.
+
+## Stage 115 — Static look thumbnails, Pose Guide in Photo mode only
+- Look thumbnails are rendered once from the real scene (first time the Looks drawer opens on the untouched image) and then stay static — no periodic refresh.
+- POSE button, outline overlay and pose panel only appear in PHOTO mode (guide is kept and returns when you switch back to Photo).
+- Removed the leftover react-native-video import from the camera screen (LUT page is gone).
+
+## Stage 116 — CINE tools (video)
+- New CINE button (video mode) opens a cinematic tools panel:
+  - CINEMA 24p · 180° SHUTTER: switches to the 24 fps profile at the current resolution, sets a 180° shutter (1/48) and trades the exposure change into ISO so brightness is kept. Tap again to return to auto exposure.
+  - FRAME guides: 2.39 / 2.00 / 1.85 / 4:3 mattes over the frame; they follow how the phone is held (bars on the image's top/bottom whether shooting upright or sideways).
+  - PUSH IN / OUT: smooth native zoom to 2× / ½× over 3, 6 or 10 s (works while recording).
+  - RACK focus: set A, set B (from the live lens position), ▶ PULL glides focus between them over 2/3/5 s with an ease-in-out curve; each pull alternates direction. Native `getFocusPosition` / `rackFocus`.
+
+## Stage 117 — Static look thumbnails, smoother CINE, orientation lock, accurate tap-to-focus
+- Look thumbnails are static images: a reference landscape (sky, sun, mountains, foliage, shadows) graded offline through each look's exact curves (src/assets/looks/*.jpg, src/camera/lookThumbnails.ts). No camera-feed rendering.
+- CINE smoother: long pushes use a smootherstep S-curve (gentle start and landing, like a dolly) and rack focus uses smootherstep too; both step at ~frame cadence (33 ms) to avoid HAL judder. Panels (CINE, quick dials) slide/fade in.
+- Orientation lock chip (bottom bar): ⟳ AUTO / 🔒 PORTRAIT / 🔒 LANDSCAPE. Locking pins the controls, the level and the recording orientation (native `setOrientationLock`), remembered across restarts.
+- Tap-to-focus lands exactly under the finger: taps are converted from page to viewfinder coordinates (the frame now sits below the status strip — the offset made focus land lower), native mapping uses the display rotation instead of the phone's tilt, mirrors the front camera, and maps into the sensor region the preview actually shows. A tap also ends MF / a running rack pull.
+
+## Stage 118 — No-stretch guarantee, smooth mode switch, new Settings, theme & logo
+- Preview scaling rewritten: the window is always portrait, so the transform is a single equal-axis FIT of the portrait content into the view (no display-rotation branches that a transient rotation report could pick), and it is always applied on the UI thread (it was sometimes set from the camera thread mid-draw). The frame shape no longer follows window width/height — only the capture mode.
+- Screen off / app left while recording: native finishes the clip and emits `CineCameraRecordingInterrupted`; the UI leaves the recording state and shows the saved clip instead of getting stuck. Zoom/focus ramps are cancelled when the camera closes. The orientation sensor pauses with the app and resumes cleanly.
+- Photo ↔ Video: the frame fades to black while the camera swaps between the 4:3 and 16:9 streams and fades back once new frames arrive; the shutter crossfades white ↔ red.
+- New Settings sheet (src/components/SettingsSheet.tsx): slide-up sheet with logo header, grouped cards — Capture (self-timer, orientation lock, stabilization), Assists (switches with descriptions), Composition grid (chip grid), LOG profile (radio list), Reset, version.
+- Theme tokens (src/theme.ts) shared by new UI.
+- New logo: amber cinema-lens aperture with a red record dot on near-black; adaptive launcher icon (Android 8+) with monochrome layer, legacy vector for older devices; in-app mark (src/assets/logo_mark.png).
