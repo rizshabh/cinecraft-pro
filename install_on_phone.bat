@@ -22,12 +22,18 @@ echo [1/4] Checking phone...
 "%ADB%" devices >> "%LOG%" 2>&1
 "%ADB%" get-state >nul 2>nul || (echo NO PHONE FOUND - if it says unauthorized, tap Allow on the phone >> "%LOG%" & echo No phone found. Unlock it and allow USB debugging. & echo STATUS=NO_DEVICE >> "%LOG%" & pause & exit /b 1)
 
+if not exist node_modules\react-native-svg (
+  echo Installing new dependency react-native-svg...
+  call npm install --legacy-peer-deps --no-audit --no-fund >> "%LOG%" 2>&1
+)
 if not exist node_modules (
   echo [2/4] Installing JS packages...
   call npm install --legacy-peer-deps >> "%LOG%" 2>&1 || (echo STATUS=NPM_FAILED >> "%LOG%" & pause & exit /b 1)
 )
 
-echo [3/4] Building app (first build can take several minutes)...
+echo [3/4] Type-checking and building app (first build can take several minutes)...
+call npx tsc --noEmit > tsc_log.txt 2>&1
+echo TSC_EXIT=%errorlevel% >> "%LOG%"
 cd android
 rem Optimised release build (R8, no debug overhead), signed with this PC's debug key for local install.
 set "APK=android\app\build\outputs\apk\release\app-release.apk"

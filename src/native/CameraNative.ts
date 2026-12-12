@@ -22,6 +22,10 @@ interface NativeCameraModule {
   inspectRecordingMetadata(uri: string): Promise<RecordingMetadata>;
   listCapturedMedia(): Promise<CapturedMedia[]>;
   getVideoThumbnail(path: string): Promise<{uri?: string; durationMs: number}>;
+  deleteMedia(uris: string[]): Promise<boolean>;
+  applyLookToMedia(payload: MediaGradePayload): Promise<CapturedMedia>;
+  previewLookOnMedia(payload: MediaGradePayload): Promise<string>;
+  cancelApplyLook(): Promise<boolean>;
   renderLookThumbnails(payload: LookThumbnailPayload): Promise<Record<string, string>>;
   extractPoseOutline(uri: string): Promise<PoseGuide>;
   getFocusPosition(): Promise<number | null>;
@@ -36,6 +40,13 @@ export interface LookThumbnailPayload {
 }
 export interface CapturedMedia {
   uri: string; path: string; name: string; isVideo: boolean; mtimeMs: number; bytes: number;
+  durationMs?: number; width?: number; height?: number;
+}
+export interface MediaGradePayload {
+  uri: string; isVideo: boolean; name?: string; label?: string;
+  look?: Curves; neutral: Curves; effect: 'none' | 'mono' | 'sepia';
+  /** Log transfer the file was recorded with (decoded before the look). Omit for normal footage. */
+  inputLog?: string;
 }
 const NativeCamera = NativeModules.CineCamera as NativeCameraModule | undefined;
 function requireNative(): NativeCameraModule {
@@ -69,6 +80,10 @@ export const CameraAPI = {
   getVideoThumbnail: (path: string) => requireNative().getVideoThumbnail(path),
   renderLookThumbnails: (payload: LookThumbnailPayload) => requireNative().renderLookThumbnails(payload),
   extractPoseOutline: (uri: string) => requireNative().extractPoseOutline(uri),
+  deleteMedia: (uris: string[]) => requireNative().deleteMedia(uris),
+  applyLookToMedia: (p: MediaGradePayload) => requireNative().applyLookToMedia(p),
+  previewLookOnMedia: (p: MediaGradePayload) => requireNative().previewLookOnMedia(p),
+  cancelApplyLook: () => requireNative().cancelApplyLook(),
   getFocusPosition: () => requireNative().getFocusPosition(),
   rackFocus: (from: number, to: number, durationMs: number) => requireNative().rackFocus(from, to, durationMs),
   setOrientationLock: (mode: 'auto' | 'portrait' | 'landscape') => requireNative().setOrientationLock(mode),
@@ -165,6 +180,8 @@ export interface StabilizationInfo {
 export interface HorizonReading {
   rollDegrees: number;
   pitchDegrees: number;
+  /** Camera heading in degrees (relative; for pan-speed coaching). */
+  yawDegrees?: number;
   uiRotationDegrees?: number;
   level: boolean;
   timestampMs: number;

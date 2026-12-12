@@ -109,7 +109,9 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
           val hsRanges = runCatching { streamMap?.getHighSpeedVideoFpsRangesFor(size)?.toList().orEmpty() }.getOrDefault(emptyList())
           val hsMax = hsRanges.maxOfOrNull { it.upper } ?: 0
           if (hsMax > sizeMaxFps) sizeMaxFps = hsMax
-          sizeMaxFps = maxOf(sizeMaxFps, maxFps)
+          // (Do not raise every size to the camera's top frame rate: 8K at 60 fps is not real just because 1080p is.)
+          sizeMaxFps = minOf(sizeMaxFps, maxOf(maxFps, hsMax))
+          val recordable = recorderSizes.any { it.width == size.width && it.height == size.height }
 
           val f = Arguments.createMap()
           f.putInt("width", size.width)
@@ -117,6 +119,12 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
           f.putInt("minFps", minFps)
           f.putInt("maxFps", sizeMaxFps)
           f.putBoolean("supports10Bit", tenBit)
+          // Can the recorder use this size, and how fast can the encoders actually encode it?
+          f.putBoolean("recordable", recordable)
+          if (recordable && size.width.toLong() * size.height >= 1280L * 720) {
+            f.putInt("hevcMaxFps", VideoEncoders.maxFps(VideoEncoders.HEVC, size.width, size.height))
+            f.putInt("h264MaxFps", VideoEncoders.maxFps(VideoEncoders.H264, size.width, size.height))
+          }
           formats.pushMap(f)
         }
         map.putArray("formats", formats)
@@ -348,6 +356,8 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
   }
 
   private var lastEmittedRoll = Double.NaN
+  private var lastYaw = 0.0
+  private var lastEmittedYaw = Double.NaN
   private var lastEmittedPitch = Double.NaN
   private var lastEmittedRotation = -1
 
@@ -372,6 +382,10 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
       upX = rotationMatrix[6].toDouble()
       upY = rotationMatrix[7].toDouble()
       upZ = rotationMatrix[8].toDouble()
+      // Camera heading (for pan-speed coaching): the lens looks along device -Z; take its
+      // horizontal direction in world coordinates.
+      val fx = -rotationMatrix[2].toDouble(); val fy = -rotationMatrix[5].toDouble()
+      if (fx * fx + fy * fy > 0.04) lastYaw = Math.toDegrees(kotlin.math.atan2(fx, fy))
     } else if (event.sensor.type == Sensor.TYPE_GRAVITY) {
       // Gravity points down towards Earth: UP = -gravity
       upX = -event.values[0].toDouble()
@@ -445,7 +459,10 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
     val displayPitch = (Math.round(smoothedPitch * 10.0) / 10.0)
 
     // Skip the bridge round-trip entirely when nothing visible changed (phone held still).
-    if (displayRoll == lastEmittedRoll && displayPitch == lastEmittedPitch && uiRotation == lastEmittedRotation) return
+    val displayYaw = Math.round(lastYaw * 2.0) / 2.0
+    if (displayRoll == lastEmittedRoll && displayPitch == lastEmittedPitch && uiRotation == lastEmittedRotation &&
+      displayYaw == lastEmittedYaw) return
+    lastEmittedYaw = displayYaw
     lastEmittedRoll = displayRoll
     lastEmittedPitch = displayPitch
     lastEmittedRotation = uiRotation
@@ -454,6 +471,7 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
       putDouble("rollDegrees", displayRoll)
       putDouble("rawRollDegrees", -screenAngle)
       putDouble("pitchDegrees", displayPitch)
+      putDouble("yawDegrees", displayYaw)
       putInt("uiRotationDegrees", uiRotation)
       putBoolean("level", kotlin.math.abs(displayRoll) <= 0.8)
       putDouble("timestampMs", now.toDouble())
@@ -782,34 +800,164 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
     } catch (e: Exception) { promise.reject("RACK_FOCUS_ERROR", e.message, e) }
   }
 
-  /** Every clip and photo this app has recorded (app storage), newest first. Survives app restarts. */
+  /**
+   * Every clip and photo this app has captured, newest first, read live from the phone's gallery
+   * (Movies/CineCraft, Pictures/CineCraft). Deleting an item in the phone's gallery removes it here.
+   */
   @ReactMethod fun listCapturedMedia(promise: Promise) {
     Thread {
       try {
-        val dirs = listOfNotNull(
-          ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES),
-          ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES),
-          ctx.filesDir,
-        )
-        val files = dirs.flatMap { d -> d.listFiles()?.toList().orEmpty() }
-          .filter { it.isFile && it.name.startsWith("CineCraft_") && it.length() > 0 &&
-            (it.name.endsWith(".mp4", true) || it.name.endsWith(".jpg", true)) }
-          .distinctBy { it.absolutePath }
-          .sortedByDescending { it.lastModified() }
         val out = Arguments.createArray()
-        for (f in files) {
-          out.pushMap(Arguments.createMap().apply {
-            putString("uri", "file://${f.absolutePath}")
-            putString("path", f.absolutePath)
-            putString("name", f.name)
-            putBoolean("isVideo", f.name.endsWith(".mp4", true))
-            putDouble("mtimeMs", f.lastModified().toDouble())
-            putDouble("bytes", f.length().toDouble())
-          })
-        }
+        for (m in MediaLibrary.list(ctx)) out.pushMap(mediaToMap(m))
         promise.resolve(out)
       } catch (e: Exception) { promise.reject("MEDIA_LIST_ERROR", e) }
     }.start()
+  }
+
+  private fun mediaToMap(m: MediaLibrary.Item) = Arguments.createMap().apply {
+    putString("uri", m.uri)
+    putString("path", m.uri)
+    putString("name", m.name)
+    putBoolean("isVideo", m.isVideo)
+    putDouble("mtimeMs", m.mtimeMs.toDouble())
+    putDouble("bytes", m.bytes.toDouble())
+    putDouble("durationMs", m.durationMs.toDouble())
+    putInt("width", m.width); putInt("height", m.height)
+  }
+
+  private var pendingDelete: Promise? = null
+  private val deleteRequestCode = 4711
+  private val activityListener = object : BaseActivityEventListener() {
+    override fun onActivityResult(activity: android.app.Activity, requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+      if (requestCode != deleteRequestCode) return
+      pendingDelete?.resolve(resultCode == android.app.Activity.RESULT_OK)
+      pendingDelete = null
+    }
+  }
+  init { ctx.addActivityEventListener(activityListener) }
+
+  /**
+   * Permanently deletes captured items (from the app AND the phone's gallery). Items the app created
+   * are deleted directly; anything else needs the user's confirmation in Android's own dialog.
+   */
+  @ReactMethod fun deleteMedia(uris: ReadableArray, promise: Promise) {
+    val list = (0 until uris.size()).mapNotNull { uris.getString(it) }
+    Thread {
+      try {
+        val needConsent = MediaLibrary.delete(ctx, list)
+        list.forEach { u -> java.io.File(ctx.cacheDir, "thumbs").listFiles()?.filter { it.name.startsWith(thumbKey(u)) }?.forEach { it.delete() } }
+        if (needConsent.isEmpty()) { promise.resolve(true); return@Thread }
+        val activity = currentActivity
+        if (Build.VERSION.SDK_INT < 30 || activity == null) { promise.reject("DELETE_DENIED", "Android did not allow deleting this item."); return@Thread }
+        val req = android.provider.MediaStore.createDeleteRequest(ctx.contentResolver, needConsent)
+        activity.runOnUiThread {
+          try {
+            pendingDelete = promise
+            activity.startIntentSenderForResult(req.intentSender, deleteRequestCode, null, 0, 0, 0)
+          } catch (e: Exception) { pendingDelete = null; promise.reject("DELETE_ERROR", e) }
+        }
+      } catch (e: Exception) { promise.reject("DELETE_ERROR", e) }
+    }.start()
+  }
+
+  private fun thumbKey(uri: String) = uri.replace(Regex("[^A-Za-z0-9]"), "_").takeLast(60)
+
+  private fun emitGrade(progress: Float) {
+    runCatching {
+      ctx.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+        .emit("CineMediaGradeProgress", Arguments.createMap().apply { putDouble("progress", progress.toDouble()) })
+    }
+  }
+
+  /**
+   * Applies a look and/or LOG → Rec.709 conversion to a saved photo or video, saving a NEW item next to
+   * the original (which is never changed). payload: see Grading.buildLut, plus {uri, isVideo, label}.
+   */
+  @ReactMethod fun applyLookToMedia(payload: ReadableMap, promise: Promise) {
+    if (Build.VERSION.SDK_INT < 29) return promise.reject("GRADE_ERROR", "Needs Android 10 or newer.")
+    val uriStr = payload.getString("uri") ?: return promise.reject("GRADE_ERROR", "uri missing")
+    val uri = android.net.Uri.parse(uriStr)
+    if (uri.scheme != "content" && uri.scheme != "file") return promise.reject("GRADE_ERROR", "Unsupported media location.")
+    val isVideo = payload.hasKey("isVideo") && payload.getBoolean("isVideo")
+    val name = MediaLibrary.safeName(if (payload.hasKey("name")) payload.getString("name") ?: "CineCraft" else "CineCraft",
+      if (payload.hasKey("label")) payload.getString("label") ?: "Graded" else "Graded")
+    Thread {
+      try {
+        val lut = Grading.buildLut(payload)
+        if (!isVideo) {
+          val item = PostGrade.gradePhoto(ctx, uri, lut, name, progress = { emitGrade(it) })
+          promise.resolve(mediaToMap(item))
+        } else {
+          MediaLibrary.main.post {
+            PostGrade.gradeVideo(ctx, uri, lut, name, progress = { emitGrade(it) }, done = { item, err ->
+              if (item != null) promise.resolve(mediaToMap(item)) else promise.reject("GRADE_ERROR", err ?: "Export failed.")
+            })
+          }
+        }
+      } catch (e: Exception) { promise.reject("GRADE_ERROR", e.message ?: "Could not apply the look.", e) }
+    }.start()
+  }
+
+  /** Small before/after preview of a look on a saved photo or video frame (cache file, ~720 px). */
+  @ReactMethod fun previewLookOnMedia(payload: ReadableMap, promise: Promise) {
+    val uriStr = payload.getString("uri") ?: return promise.reject("GRADE_ERROR", "uri missing")
+    val isVideo = payload.hasKey("isVideo") && payload.getBoolean("isVideo")
+    Thread {
+      var bmp: android.graphics.Bitmap? = null
+      try {
+        val uri = android.net.Uri.parse(uriStr)
+        val base = previewBase(uri, isVideo)
+        bmp = base.copy(android.graphics.Bitmap.Config.ARGB_8888, true)
+        if (base !== bmp) base.recycle()
+        Grading.applyToBitmap(bmp!!, Grading.buildLut(payload))
+        val dir = java.io.File(ctx.cacheDir, "gradepreview").apply { mkdirs() }
+        // Keep the last few: the "before" image and the current preview must both stay on disk.
+        dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(8)?.forEach { it.delete() }
+        val f = java.io.File(dir, "p_${System.nanoTime()}.jpg")
+        f.outputStream().use { bmp!!.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, it) }
+        promise.resolve("file://${f.absolutePath}")
+      } catch (e: Exception) { promise.reject("GRADE_PREVIEW_ERROR", e.message ?: "Preview failed.", e) }
+      finally { bmp?.recycle() }
+    }.start()
+  }
+
+  private fun previewBase(uri: android.net.Uri, isVideo: Boolean): android.graphics.Bitmap {
+    val max = 720
+    if (isVideo) {
+      val r = MediaMetadataRetriever()
+      try {
+        if (uri.scheme == "file") r.setDataSource(uri.path) else r.setDataSource(ctx, uri)
+        val dur = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        val at = if (dur > 2000) 1_000_000L else 0L
+        return (if (Build.VERSION.SDK_INT >= 27) r.getScaledFrameAtTime(at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, max, max)
+          else r.getFrameAtTime(at)) ?: error("No frame available.")
+      } finally { runCatching { r.release() } }
+    }
+    val resolver = ctx.contentResolver
+    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= max) sample *= 2
+    val bmp = resolver.openInputStream(uri)?.use {
+      android.graphics.BitmapFactory.decodeStream(it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
+    } ?: error("Could not read the photo.")
+    val deg = runCatching {
+      resolver.openInputStream(uri)?.use {
+        when (android.media.ExifInterface(it).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)) {
+          android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90
+          android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180
+          android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270
+          else -> 0
+        }
+      }
+    }.getOrNull() ?: 0
+    if (deg == 0) return bmp
+    val m = android.graphics.Matrix().apply { postRotate(deg.toFloat()) }
+    return android.graphics.Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true).also { if (it !== bmp) bmp.recycle() }
+  }
+
+  @ReactMethod fun cancelApplyLook(promise: Promise) {
+    MediaLibrary.main.post { PostGrade.cancel(); promise.resolve(true) }
   }
 
   /** Small cached JPEG thumbnail + duration for a recorded clip (decoded once, off the JS thread). */
@@ -817,12 +965,13 @@ class CineCameraModule(private val ctx: ReactApplicationContext) : ReactContextB
     Thread {
       val retriever = MediaMetadataRetriever()
       try {
-        val src = java.io.File(path)
         val dir = java.io.File(ctx.cacheDir, "thumbs").apply { mkdirs() }
-        val thumb = java.io.File(dir, src.name + "_" + src.lastModified() + ".jpg")
-        val meta = java.io.File(dir, src.name + "_" + src.lastModified() + ".dur")
+        val key = thumbKey(path)
+        val thumb = java.io.File(dir, "$key.jpg")
+        val meta = java.io.File(dir, "$key.dur")
         if (!thumb.exists() || !meta.exists()) {
-          retriever.setDataSource(path)
+          if (path.startsWith("content://")) retriever.setDataSource(ctx, android.net.Uri.parse(path))
+          else retriever.setDataSource(path.removePrefix("file://"))
           val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
           val atUs = if (duration > 2000) 1_000_000L else 0L
           val frame = if (Build.VERSION.SDK_INT >= 27)

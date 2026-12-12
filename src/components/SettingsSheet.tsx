@@ -1,6 +1,7 @@
 import React from 'react';
 import {Modal, View, Text, Pressable, ScrollView, Switch, StyleSheet, Image, useWindowDimensions} from 'react-native';
 import {theme} from '../theme';
+import {Icon, type IconName} from './Icon';
 
 type Option<T> = {value: T; label: string; desc?: string};
 
@@ -37,9 +38,16 @@ function Section({title, children}: {title: string; children: React.ReactNode}) 
   );
 }
 
+const ROW_ICONS: Record<string, IconName> = {
+  'Self-timer': 'timer', Orientation: 'lock', Stabilization: 'scan', 'Motion-sharp exposure': 'gauge', Level: 'circle-minus',
+  Histogram: 'chart-column', 'Focus peaking': 'focus', Zebras: 'contrast', 'False colour': 'palette', 'False color': 'palette',
+};
+
 function Row({label, desc, right, last}: {label: string; desc?: string; right: React.ReactNode; last?: boolean}) {
+  const icon = ROW_ICONS[label] ?? (/grid|frame/i.test(label) ? 'grid-3x3' : /audio|mic/i.test(label) ? 'gauge' : 'sliders-horizontal');
   return (
     <View style={[s.row, !last && s.rowDivider]}>
+      <View style={s.rowIcon}><Icon name={icon} size={16} stroke={2} color={theme.textDim} /></View>
       <View style={{flex: 1, paddingRight: 12}}>
         <Text style={s.rowLabel}>{label}</Text>
         {desc ? <Text style={s.rowDesc}>{desc}</Text> : null}
@@ -70,7 +78,7 @@ const Toggle = ({on, onToggle}: {on: boolean; onToggle: () => void}) => (
   <Switch
     value={on}
     onValueChange={onToggle}
-    trackColor={{false: theme.surface3, true: 'rgba(255, 197, 61, 0.55)'}}
+    trackColor={{false: theme.surface3, true: 'rgba(255, 181, 52, 0.55)'}}
     thumbColor={on ? theme.accent : '#BDBDC2'}
   />
 );
@@ -89,7 +97,7 @@ export function SettingsSheet<G extends string>(p: SettingsSheetProps<G>) {
             <Text style={s.subtitle}>CineCraft Pro</Text>
           </View>
           <Pressable onPress={p.onClose} hitSlop={10} style={s.close}>
-            <Text style={s.closeText}>✕</Text>
+            <Icon name="x" size={18} stroke={2.2} color="#FFFFFF" />
           </Pressable>
         </View>
 
@@ -124,7 +132,6 @@ export function SettingsSheet<G extends string>(p: SettingsSheetProps<G>) {
                 const on = g.value === p.grid;
                 return (
                   <Pressable key={g.value} onPress={() => p.onGrid(g.value)} style={[s.gridChip, on && s.gridChipOn]}>
-                    <Text numberOfLines={1} adjustsFontSizeToFit style={[s.gridIcon, on && s.gridIconOn]}>{g.icon}</Text>
                     <Text numberOfLines={1} style={[s.gridLabel, on && s.gridLabelOn]}>{g.label}</Text>
                   </Pressable>
                 );
@@ -175,21 +182,22 @@ const s = StyleSheet.create({
   section: {marginTop: 16},
   sectionTitle: {color: theme.textFaint, fontSize: 11, fontWeight: '800', letterSpacing: 1.4, marginBottom: 8, marginLeft: 4},
   card: {backgroundColor: theme.surface2, borderRadius: theme.radius, paddingHorizontal: 14, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.line},
-  row: {flexDirection: 'row', alignItems: 'center', paddingVertical: 12, minHeight: 52},
+  row: {flexDirection: 'row', alignItems: 'center', paddingVertical: 12, minHeight: 56, gap: 12},
+  rowIcon: {width: 32, height: 32, borderRadius: 9, backgroundColor: theme.surface3, alignItems: 'center', justifyContent: 'center'},
   rowDivider: {borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.line},
   rowLabel: {color: theme.text, fontSize: 15, fontWeight: '600'},
   rowDesc: {color: theme.textDim, fontSize: 12, marginTop: 2},
   seg: {flexDirection: 'row', backgroundColor: theme.surface3, borderRadius: 10, padding: 2},
   segBtn: {paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8},
-  segBtnOn: {backgroundColor: theme.accent},
+  segBtnOn: {backgroundColor: theme.selected},
   segText: {color: theme.textDim, fontSize: 12, fontWeight: '700'},
   segTextOn: {color: '#000'},
   chipGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: 12},
-  gridChip: {width: '31%', flexGrow: 1, alignItems: 'center', paddingVertical: 10, borderRadius: 12, backgroundColor: theme.surface3, borderWidth: 1, borderColor: 'transparent'},
+  gridChip: {width: '31%', flexGrow: 1, alignItems: 'center', justifyContent: 'center', minHeight: 44, paddingHorizontal: 6, borderRadius: 12, backgroundColor: theme.surface3, borderWidth: 1, borderColor: 'transparent'},
   gridChipOn: {backgroundColor: theme.accentSoft, borderColor: theme.accent},
   gridIcon: {color: theme.textDim, fontSize: 13, fontWeight: '800', maxWidth: 60},
   gridIconOn: {color: theme.accent},
-  gridLabel: {color: theme.textDim, fontSize: 11, fontWeight: '600', marginTop: 3},
+  gridLabel: {color: theme.textDim, fontSize: 12, fontWeight: '600'},
   gridLabelOn: {color: theme.text},
   radio: {width: 22, height: 22, borderRadius: 11, borderWidth: 2, borderColor: theme.lineStrong, alignItems: 'center', justifyContent: 'center'},
   radioOn: {borderColor: theme.accent},

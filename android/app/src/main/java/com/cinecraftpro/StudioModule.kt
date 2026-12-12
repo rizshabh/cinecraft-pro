@@ -1,0 +1,248 @@
+package com.cinecraftpro
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Build
+import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.Promise
+import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.ReactContextBaseJavaModule
+import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.bridge.ReadableArray
+import com.facebook.react.bridge.ReadableMap
+import com.facebook.react.modules.core.DeviceEventManagerModule
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.Executors
+
+/** LUT Studio: LUT library, look thumbnails, .cube export and graded photo / video export. All on-device. */
+class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJavaModule(ctx) {
+  override fun getName() = "CineStudio"
+  private val exec = Executors.newSingleThreadExecutor()
+  private val thumbExec = Executors.newSingleThreadExecutor()
+
+  private fun entryMap(o: JSONObject) = Arguments.createMap().apply {
+    putString("id", o.optString("id")); putString("name", o.optString("name")); putInt("size", o.optInt("size"))
+    putString("source", o.optString("source")); putDouble("created", o.optDouble("created", 0.0))
+  }
+  private fun jsonToArray(a: JSONArray) = Arguments.createArray().also { out ->
+    for (i in 0 until a.length()) out.pushMap(entryMap(a.getJSONObject(i)))
+  }
+
+  @ReactMethod fun lutList(promise: Promise) { exec.execute { runCatching { promise.resolve(jsonToArray(LutLibrary.list(ctx))) }.onFailure { promise.reject("LUT_ERROR", it) } } }
+
+  @ReactMethod fun lutImport(uri: String, name: String?, promise: Promise) {
+    exec.execute {
+      try {
+        val e = LutLibrary.import(ctx, Uri.parse(uri), name)
+        promise.resolve(entryMap(e))
+      } catch (e: Exception) { promise.reject("LUT_IMPORT", e.message ?: "Import failed.", e) }
+    }
+  }
+
+  @ReactMethod fun lutDelete(id: String, promise: Promise) { exec.execute { LutLibrary.delete(ctx, id); promise.resolve(true) } }
+  @ReactMethod fun lutRename(id: String, name: String, promise: Promise) { exec.execute { LutLibrary.rename(ctx, id, name); promise.resolve(true) } }
+
+  @ReactMethod fun saveGradeAsLut(grade: String, name: String, promise: Promise) {
+    exec.execute {
+      try {
+        val rgb = GradeEngine.bakeJson(ctx, grade)
+        val e = LutLibrary.addBaked(ctx, rgb, GradeEngine.N, name)
+        promise.resolve(entryMap(e))
+      } catch (e: Exception) { promise.reject("LUT_SAVE", e.message ?: "Could not save.", e) }
+    }
+  }
+
+  @ReactMethod fun exportCube(grade: String, name: String, promise: Promise) {
+    exec.execute {
+      try { promise.resolve(LutLibrary.exportCube(ctx, GradeEngine.bakeJson(ctx, grade), GradeEngine.N, name)) }
+      catch (e: Exception) { promise.reject("CUBE_EXPORT", e.message ?: "Could not export.", e) }
+    }
+  }
+
+  /** Base frame for thumbnails (~220 px), cached per source. */
+  private var thumbBase: Pair<String, Bitmap>? = null
+  private fun base(uri: String, isVideo: Boolean): Bitmap {
+    thumbBase?.let { if (it.first == uri) return it.second }
+    val max = 220
+    val u = Uri.parse(uri)
+    val bmp: Bitmap = if (isVideo) {
+      val r = MediaMetadataRetriever()
+      try {
+        if (u.scheme == "file") r.setDataSource(u.path) else r.setDataSource(ctx, u)
+        val d = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        (if (Build.VERSION.SDK_INT >= 27) r.getScaledFrameAtTime(if (d > 2000) 1_000_000 else 0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, max, max)
+        else r.getFrameAtTime(0)) ?: error("No frame")
+      } finally { runCatching { r.release() } }
+    } else {
+      val b = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      ctx.contentResolver.openInputStream(u)?.use { BitmapFactory.decodeStream(it, null, b) }
+      var s = 1; while (maxOf(b.outWidth, b.outHeight) / (s * 2) >= max) s *= 2
+      ctx.contentResolver.openInputStream(u)?.use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = s }) } ?: error("decode")
+    }
+    val scaled = if (maxOf(bmp.width, bmp.height) > max) {
+      val k = max.toFloat() / maxOf(bmp.width, bmp.height)
+      Bitmap.createScaledBitmap(bmp, (bmp.width * k).toInt().coerceAtLeast(1), (bmp.height * k).toInt().coerceAtLeast(1), true).also { if (it !== bmp) bmp.recycle() }
+    } else bmp
+    thumbBase?.second?.recycle()
+    thumbBase = uri to scaled
+    return scaled
+  }
+
+  /**
+   * "Peek" thumbnails: the current photo / video frame through each LUT or look.
+   * variants: [{key, lut, lut2?}] merged into the base grade. Resolves {key: fileUri}.
+   */
+  @ReactMethod fun thumbs(uri: String, isVideo: Boolean, baseGrade: String, variants: ReadableArray, promise: Promise) {
+    val list = (0 until variants.size()).mapNotNull { variants.getMap(it) }.map { m ->
+      Triple(m.getString("key") ?: "", m.getString("lut"), if (m.hasKey("lut2")) m.getString("lut2") else null)
+    }
+    thumbExec.execute {
+      try {
+        val src = base(uri, isVideo)
+        val dir = File(ctx.cacheDir, "studiothumbs").apply { mkdirs() }
+        val out = Arguments.createMap()
+        val baseJ = runCatching { JSONObject(baseGrade) }.getOrElse { JSONObject() }
+        val n = 17
+        for ((key, lutJson, lut2Json) in list) {
+          val j = JSONObject(baseJ.toString())
+          if (lutJson != null) j.put("lut", JSONObject(lutJson)) else j.remove("lut")
+          if (lut2Json != null) j.put("lut2", JSONObject(lut2Json))
+          val rgb = GradeEngine.bakeJson(ctx, j.toString(), n)
+          val bmp = src.copy(Bitmap.Config.ARGB_8888, true)
+          Grading.applyToBitmap(bmp, GradeEngine.toArgb(rgb, n), n)
+          val f = File(dir, "t_${(uri + key + j.toString()).hashCode().toUInt()}.jpg")
+          f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+          bmp.recycle()
+          out.putString(key, "file://${f.absolutePath}")
+        }
+        // keep the cache small
+        dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(400)?.forEach { it.delete() }
+        promise.resolve(out)
+      } catch (e: Exception) { promise.reject("THUMBS", e.message ?: "Thumbnails failed.", e) }
+    }
+  }
+
+  private fun emitProgress(p: Float) {
+    runCatching {
+      ctx.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+        .emit("CineMediaGradeProgress", Arguments.createMap().apply { putDouble("progress", p.toDouble()) })
+    }
+  }
+
+  private fun itemMap(m: MediaLibrary.Item) = Arguments.createMap().apply {
+    putString("uri", m.uri); putString("path", m.uri); putString("name", m.name); putBoolean("isVideo", m.isVideo)
+    putDouble("mtimeMs", m.mtimeMs.toDouble()); putDouble("bytes", m.bytes.toDouble()); putDouble("durationMs", m.durationMs.toDouble())
+    putInt("width", m.width); putInt("height", m.height)
+  }
+
+  /** Exports a graded copy. payload: {uri, isVideo, name, label, grade (JSON string), bitrateScale}. */
+  @ReactMethod fun exportMedia(payload: ReadableMap, promise: Promise) {
+    if (Build.VERSION.SDK_INT < 29) return promise.reject("EXPORT", "Needs Android 10 or newer.")
+    val uri = payload.getString("uri") ?: return promise.reject("EXPORT", "uri missing")
+    val isVideo = payload.hasKey("isVideo") && payload.getBoolean("isVideo")
+    val grade = payload.getString("grade") ?: "{}"
+    val scale = if (payload.hasKey("bitrateScale")) payload.getDouble("bitrateScale").toFloat() else 1f
+    val keepHdr = !payload.hasKey("keepHdr") || payload.getBoolean("keepHdr")
+    val codec = (if (payload.hasKey("codec")) payload.getString("codec") else null) ?: "auto"
+    val format = (if (payload.hasKey("format")) payload.getString("format") else null) ?: "jpeg"
+    val name = MediaLibrary.safeName(payload.getString("name") ?: "CineCraft", payload.getString("label") ?: "Studio")
+    exec.execute {
+      try {
+        val j = runCatching { JSONObject(grade) }.getOrElse { JSONObject() }
+        j.optJSONObject("fx")?.remove("showMask")
+        val fx = FxParams(j.optJSONObject("fx"))
+        val lut = GradeEngine.toArgb(GradeEngine.bakeJson(ctx, j.toString()))
+        val src = Uri.parse(uri)
+        val aspect = mediaAspect(src, isVideo)
+        val rasters = if (fx.masks.any { it.active }) StudioGl.rasters(fx, if (isVideo) 768 else 1536, aspect) { m -> subjectFrame(src, isVideo, m.subjectFrameMs)?.let { MaskRaster.personMask(it) } } else emptyList()
+        if (!isVideo) {
+          val item = PostGrade.gradePhoto(ctx, src, lut, name, { emitProgress(it) }, if (fx.any) ({ b: Bitmap -> StudioFxShader.applyCpu(b, fx, rasters) }) else null,
+            PostGrade.PhotoOpts(format, keepHdr))
+          promise.resolve(itemMap(item))
+        } else {
+          var note: String? = null
+          MediaLibrary.main.post {
+            PostGrade.gradeVideo(ctx, src, lut, name, { emitProgress(it) }, { item, err ->
+              if (item != null) promise.resolve(itemMap(item).apply { note?.let { putString("note", it) } })
+              else promise.reject("EXPORT", err ?: "Export failed.")
+            }, if (fx.any) listOf(StudioFxEffect(fx, rasters)) else emptyList(), scale, PostGrade.VideoOpts(codec, keepHdr)) { note = it }
+          }
+        }
+      } catch (e: Exception) { promise.reject("EXPORT", e.message ?: "Export failed.", e) }
+    }
+  }
+
+  /** Displayed aspect (rotation / EXIF applied). */
+  private fun mediaAspect(u: Uri, isVideo: Boolean): Float = runCatching {
+    if (isVideo) {
+      val r = MediaMetadataRetriever()
+      if (u.scheme == "file") r.setDataSource(u.path) else r.setDataSource(ctx, u)
+      val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)!!.toFloat()
+      val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)!!.toFloat()
+      val rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+      r.release()
+      if (rot % 180 != 0) h / w else w / h
+    } else {
+      val b = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      ctx.contentResolver.openInputStream(u)?.use { BitmapFactory.decodeStream(it, null, b) }
+      val o = ctx.contentResolver.openInputStream(u)?.use { android.media.ExifInterface(it).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1) } ?: 1
+      val swap = o == android.media.ExifInterface.ORIENTATION_ROTATE_90 || o == android.media.ExifInterface.ORIENTATION_ROTATE_270
+      if (swap) b.outHeight.toFloat() / b.outWidth else b.outWidth.toFloat() / b.outHeight
+    }
+  }.getOrDefault(16f / 9f)
+
+  /** Frame used for the AI subject mask (photo itself, or the chosen video frame), ~1024 px. */
+  private fun subjectFrame(u: Uri, isVideo: Boolean, ms: Long): Bitmap? = runCatching {
+    if (isVideo) {
+      val r = MediaMetadataRetriever()
+      if (u.scheme == "file") r.setDataSource(u.path) else r.setDataSource(ctx, u)
+      val f = if (Build.VERSION.SDK_INT >= 27) r.getScaledFrameAtTime(ms * 1000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 1024, 1024) else r.getFrameAtTime(ms * 1000)
+      r.release(); f
+    } else {
+      val b = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      ctx.contentResolver.openInputStream(u)?.use { BitmapFactory.decodeStream(it, null, b) }
+      var sm = 1; while (maxOf(b.outWidth, b.outHeight) / (sm * 2) >= 1024) sm *= 2
+      val bmp = ctx.contentResolver.openInputStream(u)?.use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sm }) } ?: return@runCatching null
+      val o = ctx.contentResolver.openInputStream(u)?.use { android.media.ExifInterface(it).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1) } ?: 1
+      val deg = when (o) { android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90; android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180; android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270; else -> 0 }
+      if (deg == 0) bmp else Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, android.graphics.Matrix().apply { postRotate(deg.toFloat()) }, true)
+    }
+  }.getOrNull()
+
+  /** What the source is (HDR / transfer / codec / bit depth), so the export sheet can offer the right options. */
+  @ReactMethod fun probeMedia(uri: String, isVideo: Boolean, promise: Promise) {
+    exec.execute {
+      runCatching {
+        val m = PostGrade.probe(ctx, Uri.parse(uri), isVideo)
+        promise.resolve(Arguments.createMap().apply {
+          putBoolean("hdr", m["hdr"] as Boolean); putString("transfer", m["transfer"] as String)
+          putString("codec", m["codec"] as String); putInt("bitDepth", m["bitDepth"] as Int)
+        })
+      }.onFailure { promise.reject("PROBE", it.message ?: "Could not read the file.", it) }
+    }
+  }
+
+  /** Imports a picture to use as an image mask (upright, ≤ 1024 px, transparency kept). Resolves {id, w, h, uri}. */
+  @ReactMethod fun maskImageImport(uri: String, promise: Promise) {
+    exec.execute {
+      try {
+        val bmp = subjectFrame(Uri.parse(uri), false, 0) ?: error("Could not read that picture.")
+        val (id, w, h) = MaskRaster.importImage(bmp)
+        bmp.recycle()
+        promise.resolve(Arguments.createMap().apply {
+          putString("id", id); putInt("w", w); putInt("h", h)
+          putString("uri", Uri.fromFile(File(MaskRaster.imageDir, "$id.png")).toString())
+        })
+      } catch (e: Exception) { promise.reject("MASK_IMAGE", e.message ?: "Could not import the picture.", e) }
+    }
+  }
+
+  @ReactMethod fun cancelExport(promise: Promise) { MediaLibrary.main.post { PostGrade.cancel(); promise.resolve(true) } }
+
+  @ReactMethod fun addListener(eventName: String) {}
+  @ReactMethod fun removeListeners(count: Int) {}
+}

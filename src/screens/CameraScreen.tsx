@@ -3,7 +3,7 @@ import {
   View, Text, Pressable, StyleSheet, ScrollView,
   PermissionsAndroid, Platform, StatusBar,
   useWindowDimensions, Animated, Image, Linking, Modal, FlatList,
-  PanResponder, DeviceEventEmitter,
+  PanResponder, DeviceEventEmitter, AppState,
   type LayoutChangeEvent,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -21,7 +21,15 @@ import {NativeCameraPreview} from '../components/NativeCameraPreview';
 import {MediaGallery} from '../components/MediaGallery';
 import {LOOK_THUMBNAILS} from '../camera/lookThumbnails';
 import {FadeIn} from '../components/FadeIn';
+import {rememberLog} from '../camera/mediaMeta';
+import {LutStudio} from '../studio/LutStudio';
+import {Icon, type IconName} from '../components/Icon';
+import type {CapturedMedia} from '../native/CameraNative';
 import {SettingsSheet} from '../components/SettingsSheet';
+import {Panel, Row as UIRow, Segmented, Btn, Stepper, Sheet} from '../components/ui';
+import {theme} from '../theme';
+import {ShotPicker, ShotGuideOverlay} from '../components/ShotGuide';
+import type {Shot} from '../camera/shotLibrary';
 import type {CameraCapabilities} from '../types/camera';
 import {
   CAPCUT_FILTER_PRESETS,
@@ -69,19 +77,26 @@ const ISO_OPTIONS = [
   {label: '6400', value: 6400},
 ];
 
-// Shutter Speed Presets (ms)
-const SHUTTER_OPTIONS = [
+// Shutter speeds (value = exposure in ms). Long exposures are photo-only; the sensor's own range clamps them natively.
+const SHUTTER_DENOMS = [8000, 4000, 2000, 1000, 500, 250, 125, 120, 100, 60, 50, 48, 30, 25, 24, 15, 8, 4, 2];
+const shutterLabel = (ms: number) =>
+  ms >= 1000 ? `${(ms / 1000).toFixed(ms % 1000 ? 1 : 0)}"` : `1/${Math.round(1000 / ms)}`;
+const SHUTTER_OPTIONS: {label: string; value: number | null}[] = [
   {label: 'AUTO', value: null},
-  {label: '1/24', value: 41.66},
-  {label: '1/30', value: 33.33},
-  {label: '1/48', value: 20.83},
-  {label: '1/60', value: 16.66},
-  {label: '1/120', value: 8.33},
-  {label: '1/250', value: 4.0},
-  {label: '1/500', value: 2.0},
-  {label: '1/1000', value: 1.0},
-  {label: '1/2000', value: 0.5},
+  ...[...SHUTTER_DENOMS].reverse().map(d => ({label: `1/${d}`, value: Math.round((1000 / d) * 100) / 100})),
+  {label: '1"', value: 1000},
 ];
+/** Video speeds: only exposures that fit in one frame, always including the 180° speed (1 / 2·fps). */
+const videoShutterOptions = (fps: number): {label: string; value: number | null}[] => {
+  const frameMs = 1000 / Math.max(1, fps);
+  const denoms = new Set(SHUTTER_DENOMS.filter(d => 1000 / d <= frameMs + 0.01));
+  denoms.add(Math.round(2 * fps));
+  return [
+    {label: 'AUTO', value: null},
+    ...[...denoms].sort((a, b) => a - b).map(d => ({label: `1/${d}`, value: Math.round((1000 / d) * 100) / 100})),
+  ];
+};
+const SHUTTER_UNIT_KEY = 'cc.shutterUnit';
 
 // White Balance Kelvin Presets
 const WB_OPTIONS = [
@@ -151,7 +166,7 @@ function getToneCurves(preset: FilterPreset) {
   return curves;
 }
 
-const ACCENT = '#FFC53D';
+const ACCENT = theme.accent;
 const LAST_MEDIA_KEY = 'cinecraft.lastMedia.v1';
 const POSE_GUIDE_KEY = 'cinecraft.poseGuide.v1';
 const ORIENTATION_KEY = 'cinecraft.orientationLock.v1';
@@ -228,6 +243,10 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const [hdrActive, setHdrActive] = useState(false);
   const [logActive, setLogActive] = useState(false);
   const [selectedLogProfile, setSelectedLogProfile] = useState<CinemaLogProfile>(CINEMA_LOG_PROFILES[0]);
+  const logActiveRef = useRef(false); logActiveRef.current = logActive;
+  const [studioOpen, setStudioOpen] = useState(false);
+  const [studioItem, setStudioItem] = useState<CapturedMedia | null>(null);
+  const logProfileRef = useRef(selectedLogProfile.id); logProfileRef.current = selectedLogProfile.id;
   const [aeLocked, setAeLocked] = useState(false);
   const [focusMode, setFocusMode] = useState<'af' | 'mf'>('af');
 
@@ -252,6 +271,16 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const [activeTelemetryParam, setActiveTelemetryParam] = useState<TelemetryParam | null>(null);
   const [manualIso, setManualIso] = useState<number | null>(null);
   const [manualShutterMs, setManualShutterMs] = useState<number | null>(null);
+  // Video shutter shown as cinema ANGLE (180°) or as SPEED (1/50); photo always uses speed.
+  const [shutterUnit, setShutterUnit] = useState<'angle' | 'speed'>('angle');
+  useEffect(() => {
+    AsyncStorage.getItem(SHUTTER_UNIT_KEY).then(v => { if (v === 'angle' || v === 'speed') setShutterUnit(v); }).catch(() => {});
+  }, []);
+  const toggleShutterUnit = () => setShutterUnit(u => {
+    const next = u === 'angle' ? 'speed' : 'angle';
+    AsyncStorage.setItem(SHUTTER_UNIT_KEY, next).catch(() => {});
+    return next;
+  });
   const [manualWbKelvin, setManualWbKelvin] = useState<number | null>(null);
   const [manualFocus, setManualFocus] = useState<number | null>(null);
   const [exposureComp, setExposureComp] = useState<number>(0);
@@ -264,6 +293,14 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const modeSwitchingRef = useRef(false);
   // ── CINE tools (video): cinema 24p/180°, frame guides, smooth push, rack focus ──
   const [cineOpen, setCineOpen] = useState(false);
+  // Video auto exposure holds a 180° shutter (sharp motion); ISO adapts. Toggle in Settings.
+  const [motionSharp, setMotionSharp] = useState(true);
+  // Black "starting camera" gap → branded cover that fades out on the first live frame.
+  const [cameraLive, setCameraLive] = useState(false);
+  const liveFade = useRef(new Animated.Value(1)).current;
+  // Live cinematic Shot Guide.
+  const [shotPickerOpen, setShotPickerOpen] = useState(false);
+  const [activeShot, setActiveShot] = useState<Shot | null>(null);
   useEffect(() => {
     if (!modeSwitchingRef.current) shutterMode.setValue(captureMode === 'video' ? 1 : 0);
   }, [captureMode, shutterMode]);
@@ -385,9 +422,9 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const [lastThumbUri, setLastThumbUri] = useState<string | null>(null);
   useEffect(() => {
     setLastThumbUri(null);
-    if (!lastMedia?.isVideo || !lastMedia.uri.startsWith('file://')) return;
+    if (!lastMedia?.isVideo || !lastMedia.uri) return;
     let alive = true;
-    CameraAPI.getVideoThumbnail(lastMedia.uri.slice(7))
+    CameraAPI.getVideoThumbnail(lastMedia.uri)
       .then(t => { if (alive && t.uri) setLastThumbUri(t.uri); })
       .catch(() => {});
     return () => { alive = false; };
@@ -398,24 +435,27 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     if (m) AsyncStorage.setItem(LAST_MEDIA_KEY, JSON.stringify(m)).catch(() => {});
     else AsyncStorage.removeItem(LAST_MEDIA_KEY).catch(() => {});
   }, []);
+  // The corner thumbnail always mirrors the newest item that still exists in the phone's gallery
+  // (deleted there or in the app → it moves to the next one, or disappears).
+  const refreshLastMedia = useCallback(() => {
+    CameraAPI.listCapturedMedia().then(all => {
+      if (all.length > 0) setLastMediaState(prev => (prev?.uri === all[0].uri ? prev : {uri: all[0].uri, isVideo: all[0].isVideo}));
+      else { setLastMediaState(null); AsyncStorage.removeItem(LAST_MEDIA_KEY).catch(() => {}); }
+    }).catch(() => {});
+  }, []);
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', st => { if (st === 'active') refreshLastMedia(); });
+    return () => sub.remove();
+  }, [refreshLastMedia]);
   useEffect(() => {
     let alive = true;
     (async () => {
       try {
-        // Newest clip/photo on disk wins (survives restarts, reinstalls keep app storage).
-        const all = await CameraAPI.listCapturedMedia().catch(() => []);
-        if (all.length > 0) {
-          if (alive) setLastMediaState({uri: all[0].uri, isVideo: all[0].isVideo});
-          return;
-        }
-        const raw = await AsyncStorage.getItem(LAST_MEDIA_KEY);
-        if (!raw || !alive) return;
-        const saved = JSON.parse(raw) as LastMedia;
-        // The app's own copy may have been cleared; fall back to the gallery copy.
-        const localPath = saved.uri?.startsWith('file://') ? saved.uri.slice(7) : null;
-        const localOk = localPath ? await RNFS.exists(localPath).catch(() => false) : !!saved.uri;
-        const uri = localOk ? saved.uri : saved.galleryUri;
-        if (alive && uri) setLastMediaState({...saved, uri});
+        // The phone's gallery is the source of truth: newest existing item, or nothing.
+        const all = await CameraAPI.listCapturedMedia();
+        if (!alive) return;
+        if (all.length > 0) setLastMediaState({uri: all[0].uri, isVideo: all[0].isVideo});
+        else { setLastMediaState(null); AsyncStorage.removeItem(LAST_MEDIA_KEY).catch(() => {}); }
       } catch {}
     })();
     return () => { alive = false; };
@@ -438,10 +478,20 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
 
     const list: QualityProfile[] = [];
 
-    // Check for 8K UHD (7680x4320 or sensor formats >= 31 MP)
-    const has8K = formats.some(f => (f.width >= 7680 && f.height >= 4320) || (f.width * f.height >= 31_000_000));
-    const formats8K = formats.filter(f => (f.width >= 7680 && f.height >= 4320) || (f.width * f.height >= 31_000_000));
-    const maxFps8K = formats8K.reduce((m, f) => Math.max(m, f.maxFps), 30);
+    // Highest frame rate we can really RECORD at exactly w×h: the recorder must offer the size, and the
+    // encoder must accept it at that rate (8K is often HEVC-only, 24/30 fps). 0 = not recordable.
+    const recFps = (w: number, h: number) => formats
+      .filter(f => f.width === w && f.height === h && f.recordable !== false)
+      .reduce((m, f) => {
+        const enc = f.hevcMaxFps === undefined && f.h264MaxFps === undefined
+          ? f.maxFps
+          : Math.max(f.hevcMaxFps ?? 0, f.h264MaxFps ?? 0);
+        return Math.max(m, Math.min(f.maxFps, enc));
+      }, 0);
+
+    // 8K UHD: only when 7680×4320 itself is recordable (big photo-only sensor sizes do not count).
+    const maxFps8K = recFps(7680, 4320);
+    const has8K = maxFps8K >= 24;
     if (has8K) {
       if (maxFps8K >= 30) {
         list.push({label: '8K 30', width: 7680, height: 4320, fps: 30, desc: 'Ultra Cinema 8K 30fps Master (100 Mbps)', bitrate: 100_000_000});
@@ -450,15 +500,14 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     }
 
     // Check for DCI 4K Cinema Scope (4096x2160)
-    const hasDCI4K = formats.some(f => f.width >= 4096 && f.height >= 2160);
+    const hasDCI4K = recFps(4096, 2160) >= 24;
     if (hasDCI4K) {
       list.push({label: 'DCI 4K 24', width: 4096, height: 2160, fps: 24, desc: 'DCI 4K 24fps Cinema Scope Native (55 Mbps)', bitrate: 55_000_000});
     }
 
     // Check for 4K Ultra HD (3840x2160)
-    const has4K = formats.some(f => f.width >= 3840 && f.height >= 2160);
-    const formats4K = formats.filter(f => f.width >= 3840 && f.height >= 2160);
-    const maxFps4K = formats4K.reduce((m, f) => Math.max(m, f.maxFps), 30);
+    const maxFps4K = recFps(3840, 2160);
+    const has4K = maxFps4K >= 24;
     if (has4K) {
       if (maxFps4K >= 120) {
         list.push({label: '4K 120', width: 3840, height: 2160, fps: 120, desc: 'Ultra HD 120fps Cinema HFR (85 Mbps)', bitrate: 85_000_000});
@@ -466,14 +515,13 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
       if (maxFps4K >= 60) {
         list.push({label: '4K 60', width: 3840, height: 2160, fps: 60, desc: 'Ultra HD 60fps Cinema Master (60 Mbps)', bitrate: 60_000_000});
       }
-      list.push({label: '4K 30', width: 3840, height: 2160, fps: 30, desc: 'Ultra HD 30fps Cinema 4K (45 Mbps)', bitrate: 45_000_000});
+      if (maxFps4K >= 30) list.push({label: '4K 30', width: 3840, height: 2160, fps: 30, desc: 'Ultra HD 30fps Cinema 4K (45 Mbps)', bitrate: 45_000_000});
       list.push({label: '4K 24', width: 3840, height: 2160, fps: 24, desc: 'Ultra HD 24fps Film Native (40 Mbps)', bitrate: 40_000_000});
     }
 
     // Check for 1080p Full HD (1920x1080)
-    const has1080p = formats.some(f => f.width >= 1920 && f.height >= 1080);
-    const formats1080p = formats.filter(f => f.width >= 1920 && f.height >= 1080);
-    const maxFps1080p = formats1080p.reduce((m, f) => Math.max(m, f.maxFps), 30);
+    const maxFps1080p = recFps(1920, 1080);
+    const has1080p = maxFps1080p >= 24;
     if (has1080p) {
       if (maxFps1080p >= 240) {
         list.push({label: '1080p 240', width: 1920, height: 1080, fps: 240, desc: 'Full HD 240fps Super Slow-Mo (50 Mbps)', bitrate: 50_000_000});
@@ -489,9 +537,8 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     }
 
     // Check for 720p HD (1280x720)
-    const has720p = formats.some(f => f.width >= 1280 && f.height >= 720);
-    const formats720p = formats.filter(f => f.width >= 1280 && f.height >= 720);
-    const maxFps720p = formats720p.reduce((m, f) => Math.max(m, f.maxFps), 30);
+    const maxFps720p = Math.max(recFps(1280, 720), 30);
+    const has720p = recFps(1280, 720) >= 24;
     if (has720p || list.length === 0) {
       if (maxFps720p >= 240) {
         list.push({label: '720p 240', width: 1280, height: 720, fps: 240, desc: 'HD 240fps Action Slow-Mo (25 Mbps)', bitrate: 25_000_000});
@@ -520,6 +567,30 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     }
   }, [hardwareQualityProfiles]);
 
+  useEffect(() => {
+    Animated.timing(liveFade, {toValue: cameraLive ? 0 : 1, duration: cameraLive ? 320 : 0, useNativeDriver: true}).start();
+  }, [cameraLive, liveFade]);
+  // Never let the cover hide an error: reveal after 4 s even if no frame stats arrived.
+  useEffect(() => {
+    if (cameraLive) return;
+    const t = setTimeout(() => setCameraLive(true), 4000);
+    return () => clearTimeout(t);
+  }, [cameraLive]);
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', st => { if (st !== 'active') setCameraLive(false); });
+    return () => sub.remove();
+  }, []);
+  // Motion-sharp exposure is a video tool; photo keeps normal auto exposure.
+  // Re-sent whenever the camera (re)comes live: a call made before the preview view exists is rejected.
+  useEffect(() => {
+    if (!cameraLive) return;
+    const send = () => (CameraAPI.setManualControls as any)({
+      motionSharp: motionSharp && captureMode === 'video',
+      motionSharpFps: selectedQuality.fps,
+    });
+    send().catch(() => { setTimeout(() => send().catch(() => {}), 600); });
+  }, [motionSharp, captureMode, selectedQuality.fps, cameraLive]);
+
   // Screen turned off / app left while recording: native finished the clip — reflect that here.
   useEffect(() => {
     const sub = DeviceEventEmitter.addListener('CineCameraRecordingInterrupted', (e: {saved: boolean; uri?: string; galleryUri?: string; durationMs?: number}) => {
@@ -527,6 +598,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
       setBusy(false);
       if (e.saved && e.uri) {
         setLastMedia({uri: e.uri, galleryUri: e.galleryUri, isVideo: true, durationMs: e.durationMs});
+        if (logActiveRef.current) rememberLog(e.galleryUri ?? e.uri, logProfileRef.current);
         showToast('Recording saved when the screen turned off');
       } else {
         showToast('Recording stopped when the screen turned off');
@@ -584,6 +656,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   useEffect(() => {
     let last = 0;
     const sub = subscribeCameraTelemetry(data => {
+      setCameraLive(true);
       const now = Date.now();
       if (now - last < SENSOR_UI_INTERVAL_MS) return;
       last = now;
@@ -735,7 +808,10 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
 
     try {
       // Native treats negative / zero values as "back to auto", so always send explicit values.
-      await CameraAPI.setManualControls({
+      await (CameraAPI.setManualControls as any)({
+        // Every control sync also carries the motion-sharp state, so it can never be lost.
+        motionSharp: motionSharp && captureMode === 'video',
+        motionSharpFps: selectedQuality.fps,
         cameraId: selectedCamera,
         iso: i ?? 0,
         shutterMs: s ?? 0,
@@ -1019,6 +1095,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         const result = await CameraAPI.capturePhoto({saveToGallery: true});
         // Prefer the local file for the thumbnail (instant decode); the gallery copy is for the system library.
         setLastMedia({uri: result.uri ?? result.galleryUri ?? '', galleryUri: result.galleryUri, isVideo: false});
+        if (logActive) rememberLog(result.galleryUri ?? result.uri, selectedLogProfile.id);
         appliedLutRef.current = selectedLut;
         popThumbnail();
         if (result.galleryError) showToast('Saved to app storage (gallery unavailable)');
@@ -1035,6 +1112,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
           const recDurationMs = result.durationMs ?? recordingSeconds * 1000;
           setRecording(false);
           setLastMedia({uri: result.uri ?? result.galleryUri ?? '', galleryUri: result.galleryUri, isVideo: true, durationMs: recDurationMs});
+          if (logActive) rememberLog(result.galleryUri ?? result.uri, selectedLogProfile.id);
           appliedLutRef.current = selectedLut;
           popThumbnail();
           showToast(`Saved · ${formatTimer(Math.round(recDurationMs / 1000))}`);
@@ -1281,7 +1359,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const renderRoundButton = (
     label: string,
     onPress: () => void,
-    opts: {active?: boolean; onLongPress?: () => void; a11y?: string; dot?: string; disabled?: boolean} = {},
+    opts: {active?: boolean; onLongPress?: () => void; a11y?: string; dot?: string; disabled?: boolean; icon?: IconName; color?: string} = {},
   ) => (
     <Pressable
       key={opts.a11y ?? label}
@@ -1295,23 +1373,66 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
       style={({pressed}) => [
         styles.roundBtn,
         opts.active && styles.roundBtnActive,
+        opts.active && opts.color ? {borderColor: opts.color, backgroundColor: opts.color + '30'} : null,
         pressed && styles.pressedScale,
         opts.disabled && styles.disabledBtn,
       ]}
     >
       <Animated.View style={[styles.roundBtnInner, uiRotateStyle]}>
-        <Text numberOfLines={1} style={[styles.roundBtnText, opts.active && styles.roundBtnTextActive]}>
-          {label}
-        </Text>
+        {opts.icon ? (
+          <Icon name={opts.icon} size={18} stroke={1.9} color={opts.active ? (opts.color ?? ACCENT) : 'rgba(255,255,255,0.94)'} />
+        ) : (
+          <Text numberOfLines={1} style={[styles.roundBtnText, opts.active && styles.roundBtnTextActive, opts.active && opts.color ? {color: opts.color} : null]}>
+            {label}
+          </Text>
+        )}
       </Animated.View>
       {opts.dot ? <View style={[styles.roundBtnDot, {backgroundColor: opts.dot}]} /> : null}
     </Pressable>
   );
 
+  // ── Toolbar button: flat icon + caption, Blackmagic-style. Amber = on. Only the glyph rotates. ──
+  const uiSideways = deviceUiRotation === 90 || deviceUiRotation === 270;
+  const renderToolButton = (
+    caption: string,
+    onPress: () => void,
+    opts: {active?: boolean; on?: boolean; onLongPress?: () => void; a11y?: string; disabled?: boolean; icon?: IconName; glyph?: string; warn?: boolean} = {},
+  ) => {
+    const lit = !!opts.active;
+    const col = opts.warn ? '#E5252A' : lit ? ACCENT : 'rgba(255,255,255,0.92)';
+    return (
+      <Pressable
+        key={opts.a11y ?? caption}
+        onPress={onPress}
+        onLongPress={opts.onLongPress}
+        disabled={opts.disabled}
+        hitSlop={4}
+        accessibilityRole="button"
+        accessibilityLabel={opts.a11y ?? caption}
+        accessibilityState={{selected: lit, disabled: !!opts.disabled}}
+        style={({pressed}) => [styles.toolBtn, pressed && styles.pressedDim, opts.disabled && styles.disabledBtn]}
+      >
+        <Animated.View style={[styles.toolGlyphBox, uiRotateStyle]}>
+          {opts.icon ? (
+            <Icon name={opts.icon} size={20} stroke={1.8} color={col} />
+          ) : (
+            <View style={[styles.toolTextGlyph, {borderColor: col}]}>
+              <Text style={[styles.toolTextGlyphText, {color: col}]}>{opts.glyph ?? caption}</Text>
+            </View>
+          )}
+        </Animated.View>
+        <Text numberOfLines={1} style={[styles.toolCaption, lit && {color: ACCENT}, uiSideways && {opacity: 0}]}>{caption}</Text>
+        <View style={[styles.toolOnBar, (opts.on ?? lit) && {backgroundColor: opts.warn ? '#E5252A' : ACCENT}]} />
+      </Pressable>
+    );
+  };
+
   const qualityParts = selectedQuality.label.split(' ');
   const qualityRes = qualityParts.slice(0, -1).join(' ') || selectedQuality.label;
   const qualityFps = qualityParts.length > 1 ? qualityParts[qualityParts.length - 1] : '';
   const isLevel = Math.abs(horizonRoll) <= 0.8;
+  // Any panel over the viewfinder: side rails and the level step aside so nothing ever overlaps.
+  const panelOpen = cineOpen || filterDrawerOpen || !!activeShot || (!!poseGuide && poseVisible && captureMode === 'photo');
   const filterActive = !isNeutralFilter(activeFilter);
 
   // ── CINE tools ──
@@ -1398,37 +1519,40 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   // ── Top bar: one row, no scrolling, every control rotation-safe ──
   const topBar = (
     <View style={styles.topBarRow}>
-      {renderRoundButton(
-        flashMode === 'torch' ? 'TORCH' : flashMode === 'on' ? 'ON' : flashMode === 'auto' ? 'AUTO' : 'FLASH',
+      {renderToolButton(
+        flashMode === 'torch' ? 'TORCH' : flashMode === 'on' ? 'FLASH' : flashMode === 'auto' ? 'AUTO' : 'FLASH',
         cycleFlash,
-        {active: flashMode !== 'off', a11y: `Flash ${flashMode}`, disabled: !currentCamera?.supportsFlash},
+        {active: flashMode !== 'off', a11y: `Flash ${flashMode}`, disabled: !currentCamera?.supportsFlash,
+          icon: flashMode === 'off' ? 'zap-off' : flashMode === 'torch' ? 'flashlight' : 'zap'},
       )}
-
-      {Platform.OS !== 'android' && renderRoundButton('HDR', toggleHdr, {active: hdrActive, disabled: recording})}
-      {renderRoundButton('LOG', toggleLog, {active: logActive, onLongPress: cycleLogProfile, disabled: recording, a11y: 'Log profile'})}
-      {renderRoundButton('LEVEL', () => {
+      {Platform.OS !== 'android' && renderToolButton('HDR', toggleHdr, {active: hdrActive, disabled: recording, glyph: 'HDR'})}
+      {renderToolButton('LOG', toggleLog, {active: logActive, onLongPress: cycleLogProfile, disabled: recording, a11y: 'Log profile (long-press to change)', glyph: 'LOG'})}
+      {renderToolButton('LEVEL', () => {
         const next = !levelActive;
         setLevelActive(next);
         showToast(next ? 'Level on' : 'Level off');
-      }, {active: levelActive, dot: levelActive ? (isLevel ? '#34E37A' : ACCENT) : undefined, a11y: 'Electronic level'})}
-      {renderRoundButton(GRID_OPTIONS.find(g => g.type === gridType)?.icon ?? 'GRID', cycleGrid, {active: gridType !== 'off', a11y: 'Composition grid'})}
-      {renderRoundButton('LOOK', () => setFilterDrawerOpen(v => !v), {
+      }, {active: levelActive, a11y: 'Electronic level', icon: 'circle-minus'})}
+      {renderToolButton('GRID', cycleGrid, {active: gridType !== 'off', a11y: 'Composition grid', icon: 'grid-3x3'})}
+      {renderToolButton('LOOK', () => { setFilterDrawerOpen(v => !v); setCineOpen(false); }, {
         active: filterDrawerOpen || filterActive,
-        dot: filterActive ? ACCENT : undefined,
-        a11y: 'Filters',
+        a11y: 'Looks',
+        icon: 'palette',
       })}
-      {captureMode === 'video' && renderRoundButton('CINE', () => { setCineOpen(v => !v); setFilterDrawerOpen(false); }, {
-        active: cineOpen || cinemaActive || frameGuide !== null,
-        dot: cinemaActive ? '#E5252A' : undefined,
-        a11y: 'Cinematic tools',
-      })}
-      {captureMode === 'photo' && renderRoundButton(poseBusy ? '…' : 'POSE', onPosePress, {
-        active: !!poseGuide && poseVisible,
-        onLongPress: pickPoseReference,
-        disabled: poseBusy,
-        a11y: 'Pose guide',
-      })}
-      {renderRoundButton('•••', () => setSettingsModalOpen(true), {a11y: 'Settings'})}
+      {captureMode === 'video'
+        ? renderToolButton('CINE', () => { setCineOpen(v => !v); setFilterDrawerOpen(false); }, {
+            active: cineOpen || cinemaActive || frameGuide !== null,
+            a11y: 'Cinema tools',
+            icon: 'clapperboard',
+          })
+        : renderToolButton(poseBusy ? 'WAIT' : 'POSE', onPosePress, {
+            active: !!poseGuide && poseVisible,
+            onLongPress: pickPoseReference,
+            disabled: poseBusy,
+            a11y: 'Pose guide (long-press for a new photo)',
+            icon: 'user-round',
+          })}
+      {renderToolButton('STUDIO', () => { setStudioItem(null); setStudioOpen(true); }, {active: studioOpen, disabled: recording, a11y: 'LUT Studio', icon: 'sliders-horizontal'})}
+      {renderToolButton('SETUP', () => setSettingsModalOpen(true), {a11y: 'Settings', icon: 'settings-2'})}
     </View>
   );
 
@@ -1436,14 +1560,15 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   // Video speaks shutter ANGLE like a cinema camera (180° = 1/(2·fps)); photo speaks speed.
   const isVideoMode = captureMode === 'video';
   const exposureMsNow = manualShutterMs ?? telemetry?.exposureMs ?? null;
+  const showAngle = isVideoMode && shutterUnit === 'angle';
   const shutterReadout = exposureMsNow == null
     ? '—'
-    : isVideoMode
+    : showAngle
     ? `${Math.round(360 * selectedQuality.fps * exposureMsNow / 1000)}°`
-    : exposureMsNow >= 1000 ? `${(exposureMsNow / 1000).toFixed(1)}"` : `1/${Math.round(1000 / exposureMsNow)}`;
+    : shutterLabel(exposureMsNow);
   const telemetryCells: {param: TelemetryParam; label: string; value: string; manual: boolean}[] = [
     {param: 'iso', label: 'ISO', value: String(manualIso ?? telemetry?.iso ?? '—'), manual: manualIso !== null},
-    {param: 'shutter', label: isVideoMode ? 'ANGLE' : 'SHUT', value: shutterReadout, manual: manualShutterMs !== null},
+    {param: 'shutter', label: showAngle ? 'ANGLE' : 'SHUT', value: shutterReadout, manual: manualShutterMs !== null},
     {param: 'ev', label: 'EV', value: exposureComp > 0 ? `+${exposureComp.toFixed(1)}` : exposureComp.toFixed(1), manual: exposureComp !== 0},
     {param: 'wb', label: 'WB', value: manualWbKelvin ? `${manualWbKelvin}K` : 'AWB', manual: manualWbKelvin !== null},
     {param: 'focus', label: 'FOCUS', value: manualFocus !== null ? (manualFocus === 0 ? '∞' : `${Math.round(manualFocus * 100)}%`) : 'AF', manual: manualFocus !== null},
@@ -1513,7 +1638,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   // ── Quick dial options for the selected telemetry parameter ──
   const dialOptions: {label: string; value: number | null}[] | null =
     activeTelemetryParam === 'iso' ? ISO_OPTIONS :
-    activeTelemetryParam === 'shutter' ? (isVideoMode ? angleOptions : SHUTTER_OPTIONS) :
+    activeTelemetryParam === 'shutter' ? (!isVideoMode ? SHUTTER_OPTIONS : showAngle ? angleOptions : videoShutterOptions(selectedQuality.fps)) :
     activeTelemetryParam === 'ev' ? EV_OPTIONS :
     activeTelemetryParam === 'wb' ? WB_OPTIONS :
     activeTelemetryParam === 'focus' ? FOCUS_STEPS : null;
@@ -1539,7 +1664,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const viewfinder = (
     <View ref={vfRef} collapsable={false} style={styles.viewfinder} onLayout={onViewfinderLayout} {...viewfinderPanResponder.panHandlers}>
       <View style={StyleSheet.absoluteFill}>
-        {selectedCamera ? (
+        {selectedCamera && !studioOpen ? (
           <NativeCameraPreview
             style={StyleSheet.absoluteFill}
             cameraId={selectedCamera}
@@ -1556,7 +1681,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
 
         {renderCompositionGrid()}
 
-        {levelActive && (
+        {levelActive && !panelOpen && (
           <View pointerEvents="none" style={styles.levelOverlayCenter}>
             <Animated.View style={[styles.levelFrameRotate, uiRotateStyle]}>
               {/* Center Reference Crosshair */}
@@ -1687,7 +1812,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         )}
       </View>
 
-      <View style={styles.hudMiddle} pointerEvents="box-none">
+      <View style={[styles.hudMiddle, panelOpen && {opacity: 0}]} pointerEvents={panelOpen ? 'none' : 'box-none'}>
         <View style={styles.leftFloatingColumn} pointerEvents="box-none">
           {renderRoundButton(focusMode === 'mf' ? 'MF' : 'AF', toggleFocusMode, {active: focusMode === 'mf', a11y: 'Focus mode'})}
           <View style={{height: 10}} />
@@ -1841,7 +1966,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         style={({pressed}) => [styles.flipCameraBtn, pressed && styles.pressedScale, (recording || busy) && styles.disabledBtn]}
       >
         <Animated.View style={[styles.flipIconWrap, uiRotateStyle]}>
-          <Text style={styles.flipCameraIcon}>↻</Text>
+          <Icon name="switch-camera" size={22} stroke={1.8} color="#FFFFFF" />
         </Animated.View>
       </Pressable>
     </View>
@@ -1888,6 +2013,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
       {/* Top chrome: Blackmagic-style status strip */}
       <View style={[styles.bmTopChrome, {paddingTop: topInset}]}>
         {telemetryBar}
+        {topBar}
       </View>
 
       {/* Frame area: the exact recording frame, letterboxed on black */}
@@ -1917,57 +2043,60 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
             })()}
             {showPose && (
               <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-                <Image
-                  source={{uri: poseMode === 'photo' && poseGuide?.ghostUri ? poseGuide.ghostUri : poseGuide?.uri}}
-                  resizeMode="contain"
-                  fadeDuration={0}
-                  style={[StyleSheet.absoluteFill, {
-                    opacity: poseMode === 'photo' ? Math.min(poseOpacity, 0.75) : poseOpacity,
-                    transform: [{scale: poseScale}, ...(currentCamera?.facing === 'front' ? [{scaleX: -1}] : [])],
-                  }]}
-                />
+              <Image
+                source={{uri: poseMode === 'photo' && poseGuide?.ghostUri ? poseGuide.ghostUri : poseGuide?.uri}}
+                resizeMode="contain"
+                fadeDuration={0}
+                style={[StyleSheet.absoluteFill, {
+                  opacity: poseMode === 'photo' ? Math.min(poseOpacity, 0.75) : poseOpacity,
+                  transform: [{scale: poseScale}, ...(currentCamera?.facing === 'front' ? [{scaleX: -1}] : [])],
+                }]}
+              />
               </View>
             )}
             {showPose && poseGuide && (
-              <View style={styles.posePanel}>
-                <View style={styles.poseRow}>
-                  <Text style={styles.poseChipText}>POSE</Text>
-                  <View style={styles.poseSeg}>
-                    {(['outline', 'photo'] as const).map(m => (
-                      <Pressable
-                        key={m}
-                        disabled={m === 'photo' && !poseGuide.ghostUri}
-                        onPress={() => setPoseMode(m)}
-                        style={[styles.poseSegBtn, poseMode === m && styles.poseSegBtnActive, m === 'photo' && !poseGuide.ghostUri && styles.disabledBtn]}
-                      >
-                        <Text style={[styles.poseSegText, poseMode === m && styles.poseSegTextActive]}>{m === 'outline' ? 'OUTLINE' : 'PHOTO'}</Text>
-                      </Pressable>
-                    ))}
-                  </View>
-                  <Pressable onPress={pickPoseReference} hitSlop={8}><Text style={styles.poseChipAction}>CHANGE</Text></Pressable>
-                  <Pressable onPress={removePoseGuide} hitSlop={8}><Text style={styles.poseChipAction}>✕</Text></Pressable>
-                </View>
-                <View style={styles.poseRow}>
-                  <Text style={styles.poseLabel}>SIZE</Text>
-                  <Pressable hitSlop={6} onPress={() => setPoseScale(v => Math.max(0.4, Math.round((v - 0.1) * 10) / 10))} style={styles.poseStep}><Text style={styles.poseStepText}>−</Text></Pressable>
-                  <Text style={styles.poseValue}>{Math.round(poseScale * 100)}%</Text>
-                  <Pressable hitSlop={6} onPress={() => setPoseScale(v => Math.min(2.5, Math.round((v + 0.1) * 10) / 10))} style={styles.poseStep}><Text style={styles.poseStepText}>+</Text></Pressable>
-                  <Text style={[styles.poseLabel, {marginLeft: 10}]}>OPACITY</Text>
-                  <Pressable hitSlop={6} onPress={() => setPoseOpacity(v => Math.max(0.2, Math.round((v - 0.1) * 10) / 10))} style={styles.poseStep}><Text style={styles.poseStepText}>−</Text></Pressable>
-                  <Text style={styles.poseValue}>{Math.round(poseOpacity * 100)}%</Text>
-                  <Pressable hitSlop={6} onPress={() => setPoseOpacity(v => Math.min(1, Math.round((v + 0.1) * 10) / 10))} style={styles.poseStep}><Text style={styles.poseStepText}>+</Text></Pressable>
-                </View>
+              <View style={styles.posePanelWrap}>
+                <Panel title="Pose guide" onClose={removePoseGuide} right={<Btn label="Change" onPress={pickPoseReference} />}>
+                  <Segmented
+                    grow
+                    value={poseMode}
+                    onChange={setPoseMode}
+                    options={[{value: 'outline', label: 'Outline'}, {value: 'photo', label: 'Photo', disabled: !poseGuide.ghostUri}]}
+                  />
+                  <UIRow label="SIZE">
+                    <Stepper value={`${Math.round(poseScale * 100)}%`}
+                      onMinus={() => setPoseScale(v => Math.max(0.4, Math.round((v - 0.1) * 10) / 10))}
+                      onPlus={() => setPoseScale(v => Math.min(2.5, Math.round((v + 0.1) * 10) / 10))} />
+                  </UIRow>
+                  <UIRow label="OPACITY">
+                    <Stepper value={`${Math.round(poseOpacity * 100)}%`}
+                      onMinus={() => setPoseOpacity(v => Math.max(0.2, Math.round((v - 0.1) * 10) / 10))}
+                      onPlus={() => setPoseOpacity(v => Math.min(1, Math.round((v + 0.1) * 10) / 10))} />
+                  </UIRow>
+                </Panel>
               </View>
             )}
             <View style={styles.frameOverlay} pointerEvents="box-none">
-              <View style={styles.frameToggles} pointerEvents="box-none">
-                {topBar}
-              </View>
               <View style={styles.overlayMiddle} pointerEvents="box-none">
                 {hudMiddleView}
               </View>
             </View>
             {recording && <View pointerEvents="none" style={styles.frameRecBorder} />}
+            {activeShot && captureMode === 'video' && (
+              <ShotGuideOverlay
+                shot={activeShot}
+                recording={recording}
+                onToggleRecord={() => { executeShutter(); }}
+                onZoom={(target, ms) => { zoomFactorRef.current = target; setZoomFactor(target); CameraAPI.setZoom(target, ms).catch(() => {}); }}
+                zoom={zoomFactor}
+                maxZoom={maxZoom}
+                onExit={() => setActiveShot(null)}
+              />
+            )}
+            <Animated.View pointerEvents="none" style={[styles.startCover, {opacity: liveFade}]}>
+              <Image source={require('../assets/logo_mark.png')} style={styles.startLogo} />
+              <Text style={styles.startText}>Starting camera…</Text>
+            </Animated.View>
           </View>
         )}
 
@@ -1976,48 +2105,34 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         {/* Pop-up panels float over the frame so the image never jumps */}
         <View style={styles.framePopups} pointerEvents="box-none">
           {cineOpen && captureMode === 'video' && (
-            <FadeIn style={styles.cinePanel}>
-              <View style={styles.cineRow}>
-                <Text style={styles.cineLabel}>CINEMA</Text>
-                <Pressable onPress={toggleCinemaMode} style={[styles.cineChip, cinemaActive && styles.cineChipRec]}>
-                  <Text style={[styles.cineChipText, cinemaActive && styles.cineChipTextOn]}>24p · 180° SHUTTER</Text>
-                </Pressable>
-              </View>
-              <View style={styles.cineRow}>
-                <Text style={styles.cineLabel}>FRAME</Text>
-                {([null, 2.39, 2, 1.85, 4 / 3] as (number | null)[]).map(r => (
-                  <Pressable key={String(r)} onPress={() => setFrameGuide(r)} style={[styles.cineChip, frameGuide === r && styles.cineChipOn]}>
-                    <Text style={[styles.cineChipText, frameGuide === r && styles.cineChipTextOn]}>
-                      {r === null ? 'OFF' : r === 4 / 3 ? '4:3' : r.toFixed(2)}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-              <View style={styles.cineRow}>
-                <Text style={styles.cineLabel}>PUSH</Text>
-                <Pressable onPress={() => smoothPush('in')} style={styles.cineChip}><Text style={styles.cineChipText}>IN</Text></Pressable>
-                <Pressable onPress={() => smoothPush('out')} style={styles.cineChip}><Text style={styles.cineChipText}>OUT</Text></Pressable>
-                {[3, 6, 10].map(t => (
-                  <Pressable key={t} onPress={() => setPushSecs(t)} style={[styles.cineChip, pushSecs === t && styles.cineChipOn]}>
-                    <Text style={[styles.cineChipText, pushSecs === t && styles.cineChipTextOn]}>{t}s</Text>
-                  </Pressable>
-                ))}
-              </View>
-              <View style={styles.cineRow}>
-                <Text style={styles.cineLabel}>RACK</Text>
-                <Pressable onPress={() => markRack('A')} style={[styles.cineChip, rackA != null && styles.cineChipOn]}>
-                  <Text style={[styles.cineChipText, rackA != null && styles.cineChipTextOn]}>A</Text>
-                </Pressable>
-                <Pressable onPress={() => markRack('B')} style={[styles.cineChip, rackB != null && styles.cineChipOn]}>
-                  <Text style={[styles.cineChipText, rackB != null && styles.cineChipTextOn]}>B</Text>
-                </Pressable>
-                <Pressable onPress={playRack} style={[styles.cineChip, styles.cineChipPlay]}><Text style={styles.cineChipText}>▶ PULL</Text></Pressable>
-                {[2, 3, 5].map(t => (
-                  <Pressable key={t} onPress={() => setRackSecs(t)} style={[styles.cineChip, rackSecs === t && styles.cineChipOn]}>
-                    <Text style={[styles.cineChipText, rackSecs === t && styles.cineChipTextOn]}>{t}s</Text>
-                  </Pressable>
-                ))}
-              </View>
+            <FadeIn>
+              <Panel title="Cinema tools" onClose={() => setCineOpen(false)}>
+                <UIRow label="CINEMA">
+                  <Btn label="24p · 180° shutter" onPress={toggleCinemaMode} active={cinemaActive} grow />
+                </UIRow>
+                <UIRow label="FRAME">
+                  <Segmented
+                    grow
+                    value={frameGuide}
+                    onChange={setFrameGuide}
+                    options={[{value: null, label: 'Off'}, {value: 2.39, label: '2.39'}, {value: 2, label: '2.00'}, {value: 1.85, label: '1.85'}, {value: 4 / 3, label: '4:3'}]}
+                  />
+                </UIRow>
+                <UIRow label="PUSH">
+                  <Btn label="In" onPress={() => smoothPush('in')} />
+                  <Btn label="Out" onPress={() => smoothPush('out')} />
+                  <Segmented grow value={pushSecs} onChange={setPushSecs} options={[{value: 3, label: '3s'}, {value: 6, label: '6s'}, {value: 10, label: '10s'}]} />
+                </UIRow>
+                <UIRow label="RACK">
+                  <Btn label="Set A" onPress={() => markRack('A')} active={rackA != null} />
+                  <Btn label="Set B" onPress={() => markRack('B')} active={rackB != null} />
+                  <Btn label="Pull" variant="primary" onPress={playRack} />
+                  <Segmented value={rackSecs} onChange={setRackSecs} options={[{value: 2, label: '2s'}, {value: 3, label: '3s'}, {value: 5, label: '5s'}]} />
+                </UIRow>
+                <UIRow label="LEARN">
+                  <Btn label="Shot Guide · 12 cinematic moves" variant="primary" grow onPress={() => { setCineOpen(false); setShotPickerOpen(true); }} />
+                </UIRow>
+              </Panel>
             </FadeIn>
           )}
 
@@ -2029,6 +2144,16 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
                 keyboardShouldPersistTaps="handled"
                 contentContainerStyle={styles.quickDialScroll}
               >
+                {activeTelemetryParam === 'shutter' && isVideoMode && (
+                  <Pressable
+                    onPress={toggleShutterUnit}
+                    accessibilityRole="button"
+                    accessibilityLabel={showAngle ? 'Show shutter as speed' : 'Show shutter as angle'}
+                    style={({pressed}) => [styles.dialOptionChip, styles.dialUnitChip, pressed && styles.pressedDim]}
+                  >
+                    <Text style={[styles.dialOptionText, styles.dialUnitText]}>{showAngle ? 'ANGLE ⇄ SPEED' : 'SPEED ⇄ ANGLE'}</Text>
+                  </Pressable>
+                )}
                 {dialOptions.map(opt => {
                   const selected = dialCurrent === opt.value;
                   return (
@@ -2072,7 +2197,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
                       key={`cat-${cat}`}
                       onPress={() => setSelectedCategory(cat)}
                       hitSlop={{top: 6, bottom: 6}}
-                      style={styles.categoryChip}
+                      style={[styles.categoryChip, isCatActive && styles.categoryChipActive]}
                     >
                       <Text style={[styles.categoryChipText, isCatActive && styles.categoryChipTextActive]}>
                         {cat}
@@ -2156,7 +2281,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
               style={[styles.lockChip, orientationLock !== 'auto' && styles.lockChipOn]}
             >
               <Text style={[styles.lockChipText, orientationLock !== 'auto' && styles.lockChipTextOn]}>
-                {orientationLock === 'auto' ? '⟳ AUTO' : orientationLock === 'portrait' ? '🔒 PORTRAIT' : '🔒 LANDSCAPE'}
+                {orientationLock === 'auto' ? 'AUTO-ROTATE' : orientationLock === 'portrait' ? 'LOCKED · PORTRAIT' : 'LOCKED · LANDSCAPE'}
               </Text>
             </Pressable>
           </View>
@@ -2166,46 +2291,50 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
       </View>
 
       {/* All recorded videos and photos (in-app gallery) */}
-      <MediaGallery visible={galleryOpen} onClose={() => setGalleryOpen(false)} />
+      <MediaGallery visible={galleryOpen} onClose={() => { setGalleryOpen(false); refreshLastMedia(); }} onChanged={refreshLastMedia}
+        onOpenStudio={m => { setStudioItem(m); setStudioOpen(true); }} />
+      <LutStudio visible={studioOpen} initial={studioItem} onClose={() => { setStudioOpen(false); setStudioItem(null); refreshLastMedia(); }} />
 
       {/* HARDWARE RESOLUTION & FPS SELECTOR MODAL */}
-      <Modal
+      <Sheet
         visible={qualityModalOpen}
-        transparent
-        animationType="fade"
-        statusBarTranslucent
-        onRequestClose={() => setQualityModalOpen(false)}
+        onClose={() => setQualityModalOpen(false)}
+        title="Video format"
+        subtitle="Resolution and frame rate supported by this camera"
+        bottomInset={bottomInset}
       >
-        <Pressable style={styles.modalBackdrop} onPress={() => setQualityModalOpen(false)}>
-          <Pressable style={[styles.modalCard, {paddingBottom: 20 + bottomInset}]} onPress={() => {}}>
-            <Text style={styles.modalTitle}>Hardware Video Profiles</Text>
-            <ScrollView style={{maxHeight: modalListMax}}>
-              {hardwareQualityProfiles.map(prof => {
-                const isSelected = selectedQuality.label === prof.label;
-                return (
-                  <Pressable
-                    key={prof.label}
-                    onPress={() => {
-                      setSelectedQuality(prof);
-                      setQualityModalOpen(false);
-                      showToast(prof.label);
-                    }}
-                    style={[styles.modalItem, isSelected && styles.modalItemSelected]}
-                  >
-                    <View style={styles.modalItemText}>
-                      <Text style={[styles.modalItemLabel, isSelected && styles.modalItemLabelSelected]}>
-                        {prof.label}
-                      </Text>
-                      <Text style={styles.modalItemDesc}>{prof.desc}</Text>
-                    </View>
-                    {isSelected && <Text style={styles.modalCheck}>●</Text>}
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-          </Pressable>
-        </Pressable>
-      </Modal>
+        <ScrollView style={{maxHeight: modalListMax}} showsVerticalScrollIndicator={false}>
+          <View style={styles.sheetCard}>
+            {hardwareQualityProfiles.map((prof, idx) => {
+              const isSelected = selectedQuality.label === prof.label;
+              return (
+                <Pressable
+                  key={prof.label}
+                  onPress={() => {
+                    setSelectedQuality(prof);
+                    setQualityModalOpen(false);
+                    showToast(prof.label);
+                  }}
+                  style={[styles.sheetRow, idx < hardwareQualityProfiles.length - 1 && styles.sheetRowDivider]}
+                >
+                  <View style={{flex: 1}}>
+                    <Text style={styles.sheetRowLabel}>{prof.label}</Text>
+                    <Text style={styles.sheetRowDesc}>{prof.desc}</Text>
+                  </View>
+                  <View style={[styles.radio, isSelected && styles.radioOn]}>{isSelected ? <View style={styles.radioDot} /> : null}</View>
+                </Pressable>
+              );
+            })}
+          </View>
+        </ScrollView>
+      </Sheet>
+
+      <ShotPicker
+        visible={shotPickerOpen}
+        onClose={() => setShotPickerOpen(false)}
+        bottomInset={bottomInset}
+        onPick={shot => { setShotPickerOpen(false); setFilterDrawerOpen(false); setActiveShot(shot); }}
+      />
 
       {/* Settings: grouped sheet (capture · assists · grid · LOG · reset) */}
       <SettingsSheet
@@ -2223,6 +2352,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
           try { await CameraAPI.setStabilization(next, next); } catch {}
         }}
         toggles={[
+          {label: 'Motion-sharp exposure', desc: 'Video: 180° shutter, ISO adapts — no smear when moving', on: motionSharp, onToggle: () => setMotionSharp(v => !v)},
           {label: 'Level', desc: 'Electronic horizon', on: levelActive, onToggle: () => setLevelActive(v => !v)},
           {label: 'Histogram', desc: 'Live luma histogram', on: histogramActive, onToggle: () => setHistogramActive(v => !v)},
           {label: 'Focus peaking', desc: 'Highlights sharp edges', on: peakingActive, onToggle: () => setPeakingActive(v => !v)},
@@ -2281,7 +2411,7 @@ const styles = StyleSheet.create({
     flex: 1.15,
   },
   bmCellOpen: {
-    backgroundColor: 'rgba(255, 197, 61, 0.14)',
+    backgroundColor: 'rgba(255, 181, 52, 0.14)',
   },
   bmCellLocked: {
     opacity: 0.55,
@@ -2372,6 +2502,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
+    height: 22, // fixed: swapping info line ↔ audio meter must never change the frame size
   },
   lockChip: {
     paddingHorizontal: 8,
@@ -2391,13 +2522,32 @@ const styles = StyleSheet.create({
     letterSpacing: 0.6,
   },
   lockChipTextOn: {
-    color: '#000000',
+    color: '#121212',
   },
   bmMeterRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    height: 15,
+    height: 22,
     gap: 8,
+  },
+  startCover: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: '#000000',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+    zIndex: 40,
+  },
+  startLogo: {
+    width: 64,
+    height: 64,
+    opacity: 0.9,
+  },
+  startText: {
+    color: 'rgba(255, 255, 255, 0.55)',
+    fontSize: 12,
+    fontWeight: '700',
+    letterSpacing: 1.2,
   },
   bmMeterLabel: {
     color: 'rgba(255, 255, 255, 0.5)',
@@ -2869,8 +3019,8 @@ const styles = StyleSheet.create({
     bottom: 24,
     backgroundColor: 'rgba(10, 10, 10, 0.88)',
     borderWidth: 1,
-    borderColor: '#D4AF37',
-    borderRadius: 20,
+    borderColor: 'rgba(255, 255, 255, 0.18)',
+    borderRadius: 10,
     paddingHorizontal: 14,
     paddingVertical: 6,
     alignItems: 'center',
@@ -2892,7 +3042,7 @@ const styles = StyleSheet.create({
   },
   dynamicZoomBarFill: {
     height: '100%',
-    backgroundColor: '#D4AF37',
+    backgroundColor: ACCENT,
   },
 
   // ── HUD design system ──
@@ -2959,7 +3109,7 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
     borderRadius: 5,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255, 197, 61, 0.6)',
+    borderColor: 'rgba(255, 181, 52, 0.6)',
   },
   assistBadgeText: {
     color: ACCENT,
@@ -3026,24 +3176,64 @@ const styles = StyleSheet.create({
   // Top bar
   topBarRow: {
     flexDirection: 'row',
+    alignItems: 'stretch',
+    marginTop: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: 'rgba(255, 255, 255, 0.08)',
+    paddingTop: 6,
+  },
+  toolBtn: {
+    flex: 1,
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
+    justifyContent: 'center',
+    paddingTop: 2,
+    minHeight: 48,
+  },
+  toolGlyphBox: {
+    width: 28,
+    height: 24,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  toolTextGlyph: {
+    borderWidth: 1.5,
+    borderRadius: 4,
+    paddingHorizontal: 3,
+    height: 18,
+    justifyContent: 'center',
+  },
+  toolTextGlyphText: {
+    fontSize: 9,
+    fontWeight: '800',
+    letterSpacing: 0.4,
+  },
+  toolCaption: {
+    marginTop: 3,
+    color: 'rgba(255, 255, 255, 0.5)',
+    fontSize: 9,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+  },
+  toolOnBar: {
+    marginTop: 4,
+    width: 14,
+    height: 2,
+    borderRadius: 1,
+    backgroundColor: 'transparent',
   },
   roundBtn: {
     width: 40,
     height: 40,
-    borderRadius: 20,
-    backgroundColor: 'rgba(14, 16, 20, 0.55)',
+    borderRadius: 10,
+    backgroundColor: 'rgba(0, 0, 0, 0.5)',
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255, 255, 255, 0.16)',
+    borderColor: 'rgba(255, 255, 255, 0.18)',
     alignItems: 'center',
     justifyContent: 'center',
   },
   roundBtnActive: {
-    backgroundColor: 'rgba(255, 197, 61, 0.16)',
-    borderColor: 'rgba(255, 197, 61, 0.75)',
+    backgroundColor: 'rgba(0, 0, 0, 0.6)',
+    borderColor: ACCENT,
   },
   roundBtnInner: {
     width: 40,
@@ -3147,8 +3337,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   zoomStepperContainer: {
-    backgroundColor: 'rgba(14, 16, 20, 0.45)',
-    borderRadius: 22,
+    backgroundColor: 'rgba(0, 0, 0, 0.5)',
+    borderRadius: 12,
     padding: 3,
     gap: 2,
     borderWidth: StyleSheet.hairlineWidth,
@@ -3156,8 +3346,8 @@ const styles = StyleSheet.create({
   },
   zoomStepBtn: {
     width: 38,
-    height: 38,
-    borderRadius: 19,
+    height: 36,
+    borderRadius: 9,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -3179,11 +3369,11 @@ const styles = StyleSheet.create({
 
   // Quick dial
   quickDialContainer: {
-    backgroundColor: 'rgba(14, 16, 20, 0.78)',
-    borderRadius: 14,
-    paddingVertical: 6,
+    backgroundColor: 'rgba(14, 14, 16, 0.95)',
+    borderRadius: 16,
+    paddingVertical: 8,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255, 255, 255, 0.12)',
+    borderColor: theme.lineStrong,
   },
   quickDialScroll: {
     flexDirection: 'row',
@@ -3191,13 +3381,15 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
     gap: 6,
   },
+  dialUnitChip: {backgroundColor: 'transparent', borderWidth: 1, borderColor: ACCENT},
+  dialUnitText: {color: ACCENT, letterSpacing: 0.5},
   dialOptionChip: {
     minWidth: 48,
     alignItems: 'center',
     paddingHorizontal: 12,
     paddingVertical: 8,
     borderRadius: 10,
-    backgroundColor: 'rgba(255, 255, 255, 0.07)',
+    backgroundColor: theme.surface3,
   },
   dialOptionChipActive: {
     backgroundColor: ACCENT,
@@ -3209,7 +3401,7 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
   },
   dialOptionTextActive: {
-    color: '#000000',
+    color: '#121212',
   },
 
   // Telemetry
@@ -3260,12 +3452,12 @@ const styles = StyleSheet.create({
 
   // Looks drawer
   filterStripContainer: {
-    backgroundColor: 'rgba(14, 16, 20, 0.72)',
+    backgroundColor: 'rgba(14, 14, 16, 0.95)',
     borderRadius: 16,
-    paddingTop: 8,
+    paddingTop: 10,
     paddingBottom: 10,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255, 255, 255, 0.12)',
+    borderColor: theme.lineStrong,
   },
   filterStripLocked: {
     opacity: 0.45,
@@ -3286,16 +3478,21 @@ const styles = StyleSheet.create({
     paddingBottom: 8,
   },
   categoryChip: {
-    paddingHorizontal: 9,
-    paddingVertical: 3,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    borderRadius: 9,
+    backgroundColor: theme.surface3,
+  },
+  categoryChipActive: {
+    backgroundColor: theme.selected,
   },
   categoryChipText: {
-    color: 'rgba(255, 255, 255, 0.5)',
+    color: theme.textDim,
     fontSize: 12,
-    fontWeight: '600',
+    fontWeight: '700',
   },
   categoryChipTextActive: {
-    color: '#FFFFFF',
+    color: '#000000',
     fontWeight: '800',
   },
   filterCardsScroll: {
@@ -3360,8 +3557,13 @@ const styles = StyleSheet.create({
   cineChipRec: {
     backgroundColor: '#E5252A',
   },
+  cineChipGuide: {
+    backgroundColor: ACCENT,
+    flex: 1,
+    alignItems: 'center',
+  },
   cineChipPlay: {
-    backgroundColor: 'rgba(255, 197, 61, 0.22)',
+    backgroundColor: 'rgba(255, 181, 52, 0.22)',
   },
   cineChipText: {
     color: '#FFFFFF',
@@ -3370,7 +3572,28 @@ const styles = StyleSheet.create({
     letterSpacing: 0.6,
   },
   cineChipTextOn: {
-    color: '#000000',
+    color: '#121212',
+  },
+  sheetCard: {
+    backgroundColor: theme.surface2,
+    borderRadius: theme.radius,
+    paddingHorizontal: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: theme.line,
+  },
+  sheetRow: {flexDirection: 'row', alignItems: 'center', paddingVertical: 12, minHeight: 52},
+  sheetRowDivider: {borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.line},
+  sheetRowLabel: {color: theme.text, fontSize: 15, fontWeight: '600'},
+  sheetRowDesc: {color: theme.textDim, fontSize: 12, marginTop: 2},
+  radio: {width: 22, height: 22, borderRadius: 11, borderWidth: 2, borderColor: theme.lineStrong, alignItems: 'center', justifyContent: 'center'},
+  radioOn: {borderColor: theme.accent},
+  radioDot: {width: 10, height: 10, borderRadius: 5, backgroundColor: theme.accent},
+  posePanelWrap: {
+    position: 'absolute',
+    left: 8,
+    right: 8,
+    bottom: 8,
+    zIndex: 25,
   },
   posePanel: {
     position: 'absolute',
@@ -3384,7 +3607,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 7,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255, 197, 61, 0.5)',
+    borderColor: 'rgba(255, 181, 52, 0.5)',
   },
   poseRow: {
     flexDirection: 'row',
@@ -3414,7 +3637,7 @@ const styles = StyleSheet.create({
     letterSpacing: 0.8,
   },
   poseSegTextActive: {
-    color: '#000000',
+    color: '#121212',
   },
   poseLabel: {
     color: 'rgba(255, 255, 255, 0.55)',
@@ -3638,7 +3861,7 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: 20,
     borderTopRightRadius: 20,
     borderTopWidth: 1,
-    borderColor: '#D4AF37',
+    borderColor: ACCENT,
     padding: 16,
     maxHeight: '90%',
   },
@@ -3652,7 +3875,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   postShotTitle: {
-    color: '#D4AF37',
+    color: ACCENT,
     fontSize: 13,
     fontWeight: '900',
     letterSpacing: 1,
@@ -3707,7 +3930,7 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(212, 175, 55, 0.5)',
   },
   postShotPreviewBadgeText: {
-    color: '#D4AF37',
+    color: ACCENT,
     fontSize: 9,
     fontWeight: '800',
     letterSpacing: 0.5,
@@ -3728,7 +3951,7 @@ const styles = StyleSheet.create({
   },
   compareBtnActive: {
     backgroundColor: '#2b2313',
-    borderColor: '#D4AF37',
+    borderColor: ACCENT,
   },
   compareBtnText: {
     color: '#83919e',
@@ -3737,10 +3960,10 @@ const styles = StyleSheet.create({
     letterSpacing: 0.6,
   },
   compareBtnTextActive: {
-    color: '#D4AF37',
+    color: ACCENT,
   },
   postShotSectionTitle: {
-    color: '#D4AF37',
+    color: ACCENT,
     fontSize: 10,
     fontWeight: '900',
     letterSpacing: 0.8,
@@ -3761,7 +3984,7 @@ const styles = StyleSheet.create({
   },
   lutCardActive: {
     backgroundColor: '#262013',
-    borderColor: '#D4AF37',
+    borderColor: ACCENT,
   },
   lutCardHeader: {
     flexDirection: 'row',
@@ -3795,7 +4018,7 @@ const styles = StyleSheet.create({
     marginBottom: 3,
   },
   lutCardTitleActive: {
-    color: '#D4AF37',
+    color: ACCENT,
   },
   lutCardDesc: {
     color: '#7a8794',
@@ -3829,7 +4052,7 @@ const styles = StyleSheet.create({
   },
   intensityChipActive: {
     backgroundColor: '#2b2313',
-    borderColor: '#D4AF37',
+    borderColor: ACCENT,
   },
   intensityText: {
     color: '#83919e',
@@ -3837,7 +4060,7 @@ const styles = StyleSheet.create({
     fontWeight: '800',
   },
   intensityTextActive: {
-    color: '#D4AF37',
+    color: ACCENT,
   },
   postShotActionRow: {
     flexDirection: 'row',
@@ -3846,7 +4069,7 @@ const styles = StyleSheet.create({
   },
   oneGoSaveBtn: {
     flex: 1,
-    backgroundColor: '#D4AF37',
+    backgroundColor: ACCENT,
     paddingVertical: 10,
     borderRadius: 8,
     alignItems: 'center',

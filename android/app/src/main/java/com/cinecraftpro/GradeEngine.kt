@@ -1,0 +1,453 @@
+package com.cinecraftpro
+
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.math.abs
+import kotlin.math.ln
+import kotlin.math.log10
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+
+/**
+ * LUT Studio colour engine. Every colour operation of a grade (input colour-space transform, exposure,
+ * white balance, creative LUT, tone, colour wheels, curves, HSL mixer, split toning, saturation, fade)
+ * is a per-pixel colour function, so the whole grade is baked into ONE 33³ 3D LUT. The live GL preview,
+ * photo export and video export all use that same LUT, so what you see is exactly what you get.
+ * Spatial effects (vignette, grain, halation, chromatic aberration) are separate: see StudioFx.
+ */
+object GradeEngine {
+  const val N = 33
+
+  class Params(j: JSONObject) {
+    val input = j.optString("input", "standard")
+    val exposure = j.optDouble("exposure", 0.0).toFloat()
+    val temperature = j.optDouble("temperature", 0.0).toFloat()
+    val tint = j.optDouble("tint", 0.0).toFloat()
+    val contrast = j.optDouble("contrast", 0.0).toFloat()
+    val highlights = j.optDouble("highlights", 0.0).toFloat()
+    val shadows = j.optDouble("shadows", 0.0).toFloat()
+    val whites = j.optDouble("whites", 0.0).toFloat()
+    val blacks = j.optDouble("blacks", 0.0).toFloat()
+    val saturation = j.optDouble("saturation", 0.0).toFloat()
+    val vibrance = j.optDouble("vibrance", 0.0).toFloat()
+    val fade = j.optDouble("fade", 0.0).toFloat()
+    val lift = vec4(j.optJSONArray("lift"))
+    val gamma = vec4(j.optJSONArray("gamma"))
+    val gain = vec4(j.optJSONArray("gain"))
+    val curves = j.optJSONObject("curves")
+    val curveM = curve(curves?.optJSONArray("m"))
+    val curveR = curve(curves?.optJSONArray("r"))
+    val curveG = curve(curves?.optJSONArray("g"))
+    val curveB = curve(curves?.optJSONArray("b"))
+    val hsl = j.optJSONObject("hsl")
+    val hslHue = arr8(hsl?.optJSONArray("hue"))
+    val hslSat = arr8(hsl?.optJSONArray("sat"))
+    val hslLum = arr8(hsl?.optJSONArray("lum"))
+    val split = j.optJSONObject("split")
+    val shHue = split?.optDouble("shHue", 200.0)?.toFloat() ?: 200f
+    val shSat = split?.optDouble("shSat", 0.0)?.toFloat() ?: 0f
+    val hiHue = split?.optDouble("hiHue", 35.0)?.toFloat() ?: 35f
+    val hiSat = split?.optDouble("hiSat", 0.0)?.toFloat() ?: 0f
+    val balance = split?.optDouble("balance", 0.0)?.toFloat() ?: 0f
+    val lut = j.optJSONObject("lut")
+    val lutIntensity = lut?.optDouble("intensity", 1.0)?.toFloat() ?: 1f
+    val lut2 = j.optJSONObject("lut2")
+    val lut2Intensity = lut2?.optDouble("intensity", 1.0)?.toFloat() ?: 1f
+    val offset = vec4(j.optJSONArray("offset"))
+    val technicolor = j.optDouble("technicolor", 0.0).toFloat()
+    val filmSat = j.optDouble("filmSat", 0.0).toFloat()
+    val qual = j.optJSONObject("qualifier")?.takeIf { it.optBoolean("enabled", false) }
+    val qHue = qual?.optDouble("hue", 30.0)?.toFloat() ?: 30f
+    val qWidth = qual?.optDouble("width", 30.0)?.toFloat() ?: 30f
+    val qSatMin = qual?.optDouble("satMin", 0.15)?.toFloat() ?: 0.15f
+    val qLumMin = qual?.optDouble("lumMin", 0.05)?.toFloat() ?: 0.05f
+    val qLumMax = qual?.optDouble("lumMax", 0.95)?.toFloat() ?: 0.95f
+    val qSoft = qual?.optDouble("soft", 0.5)?.toFloat() ?: 0.5f
+    val qHueShift = qual?.optDouble("hueShift", 0.0)?.toFloat() ?: 0f
+    val qSat = qual?.optDouble("sat", 0.0)?.toFloat() ?: 0f
+    val qExp = qual?.optDouble("exposure", 0.0)?.toFloat() ?: 0f
+
+    private fun vec4(a: JSONArray?) = FloatArray(4) { i -> a?.optDouble(i, 0.0)?.toFloat() ?: 0f }
+    private fun arr8(a: JSONArray?) = FloatArray(8) { i -> a?.optDouble(i, 0.0)?.toFloat() ?: 0f }
+    /** 5 control points at x = 0, .25, .5, .75, 1 → null when it is the identity. */
+    private fun curve(a: JSONArray?): FloatArray? {
+      if (a == null || a.length() != 5) return null
+      val ys = FloatArray(5) { a.optDouble(it, it / 4.0).toFloat() }
+      return if ((0 until 5).all { abs(ys[it] - it / 4f) < 1e-4f }) null else ys
+    }
+  }
+
+  // ───────── input colour spaces (camera log curves + gamuts) ─────────
+
+  /** Log signal (0..1) → scene linear for the given curve. */
+  private fun logToLinear(curve: String, v: Double): Double = when (curve) {
+    "vlog" -> if (v < 0.181) (v - 0.125) / 5.6 else 10.0.pow((v - 0.598206) / 0.241514) - 0.00873
+    "applelog" -> {
+      val r0 = -0.05641088; val rt = 0.01; val c = 47.28711236; val b = 0.00964052; val g = 0.08550479; val d = 0.69336945
+      val pt = c * (rt - r0) * (rt - r0)
+      when {
+        v >= pt -> 2.0.pow((v - d) / g) - b
+        v > 0 -> kotlin.math.sqrt(v / c) + r0
+        else -> r0
+      }
+    }
+    "flog" -> if (v >= 0.100537775223865) (10.0.pow((v - 0.790453) / 0.344676) - 0.009468) / 0.555556 else (v - 0.092864) / 8.735631
+    "bmdfilm" -> if (v < 0.13388) (v - 0.09246575342465753) / 8.283605932402494 else kotlin.math.exp((v - 0.5300133392291939) / 0.08692876065491224) - 0.005494072432257808
+    "flog2" -> if (v >= 0.100686685) (10.0.pow((v - 0.384316) / 0.245281) - 0.064829) / 5.555556 else (v - 0.092864) / 8.799461
+    "log3g10" -> (10.0.pow(v / 0.224282) - 1.0) / 155.975327 - 0.01
+    "nlog" -> if (v < 452.0 / 1023.0) (v * 1023.0 / 650.0).pow(3.0) - 0.0075 else kotlin.math.exp((v * 1023.0 - 619.0) / 150.0)
+    "logc4" -> {
+      val a = (2.0.pow(18) - 16) / 117.45; val b = (1023.0 - 95) / 1023; val c = 95.0 / 1023
+      val s = (7 * ln(2.0) * 2.0.pow(7 - 14 * c / b)) / (a * b); val t = (2.0.pow(14 * (-c / b) + 6) - 64) / a
+      if (v >= 0) (2.0.pow(14 * (v - c) / b + 6) - 64) / a else v * s + t
+    }
+    else -> invert(curve, v) // the app's own curves + S-Log3, LogC3, C-Log, D-Log via Grading.logEncode
+  }
+
+  private val inverseCache = HashMap<String, FloatArray>()
+  private fun invert(curve: String, v: Double): Double {
+    val t = inverseCache.getOrPut(curve) {
+      FloatArray(2048) { i ->
+        val target = i / 2047.0
+        var lo = 0.0; var hi = 16.0
+        if (target <= Grading.logEncode(curve, 0.0)) 0f else {
+          repeat(48) { val mid = (lo + hi) / 2; if (Grading.logEncode(curve, mid) < target) lo = mid else hi = mid }
+          ((lo + hi) / 2).toFloat()
+        }
+      }
+    }
+    val p = (v.coerceIn(0.0, 1.0) * 2047); val i = p.toInt().coerceIn(0, 2046); val f = p - i
+    return t[i] * (1 - f) + t[i + 1] * f
+  }
+
+  private val GAMUTS = mapOf(
+    "709" to null,
+    "sgamut3cine" to floatArrayOf(1.6269f, -0.5401f, -0.0868f, -0.1785f, 1.4179f, -0.2394f, -0.0444f, -0.1966f, 1.2410f),
+    "sgamut3" to floatArrayOf(1.8467f, -0.5259f, -0.3208f, -0.2442f, 1.3393f, -0.0951f, -0.0262f, -0.1418f, 1.1680f),
+    "awg3" to floatArrayOf(1.6175f, -0.5373f, -0.0802f, -0.0706f, 1.3346f, -0.2640f, -0.0211f, -0.2270f, 1.2481f),
+    "awg4" to floatArrayOf(1.6513f, -0.5428f, -0.1085f, -0.0858f, 1.2838f, -0.1980f, -0.0293f, -0.1460f, 1.1753f),
+    "vgamut" to floatArrayOf(1.8065f, -0.6955f, -0.1110f, -0.1700f, 1.3059f, -0.1359f, -0.0255f, -0.1544f, 1.1799f),
+    "2020" to floatArrayOf(1.6605f, -0.5876f, -0.0728f, -0.1246f, 1.1329f, -0.0083f, -0.0182f, -0.1006f, 1.1187f),
+    "cinema" to floatArrayOf(1.4890f, -0.2667f, -0.2223f, -0.0283f, 1.0974f, -0.0691f, -0.0255f, -0.1219f, 1.1474f),
+  )
+
+  /** input id → (curve, gamut). "standard" = normal footage (no transform). */
+  private fun inputOf(id: String): Pair<String, String>? = when (id) {
+    "standard" -> null
+    "slog3" -> "slog3" to "sgamut3cine"
+    "slog3_sg3" -> "slog3" to "sgamut3"
+    "logc3" -> "logc" to "awg3"
+    "logc4" -> "logc4" to "awg4"
+    "vlog" -> "vlog" to "vgamut"
+    "applelog" -> "applelog" to "2020"
+    "clog" -> "clog" to "cinema"
+    "dlog" -> "dlog" to "709"
+    "flog" -> "flog" to "709"
+    "nlog" -> "nlog" to "2020"
+    "bmdfilm" -> "bmdfilm" to "2020"
+    "flog2" -> "flog2" to "2020"
+    "log3g10" -> "log3g10" to "2020"
+    "dlogm" -> "dlog" to "709"       // approximation: DJI does not publish the D-Log M curve
+    "ilog" -> "slog3" to "709"       // approximation (Insta360 I-Log)
+    "olog2" -> "slog3" to "2020"     // approximation (OPPO O-Log2)
+    else -> if (id.startsWith("app:")) id.removePrefix("app:") to "709" else null
+  }
+
+  // ───────── helpers ─────────
+  private fun srgbDecode(v: Float) = if (v <= 0.04045f) v / 12.92f else ((v + 0.055f) / 1.055f).toDouble().pow(2.4).toFloat()
+  private fun srgbEncode(l: Float): Float {
+    val x = max(0f, l)
+    return if (x <= 0.0031308f) 12.92f * x else (1.055 * x.toDouble().pow(1 / 2.4) - 0.055).toFloat()
+  }
+  /** Filmic display transform for scene-linear log footage (soft highlight roll-off, 18% grey ≈ 0.43). */
+  private fun tonemap(x: Float): Float {
+    val a = max(0f, x) * 0.9f
+    val y = (a * (2.51f * a + 0.03f)) / (a * (2.43f * a + 0.59f) + 0.14f)
+    return srgbEncode(y.coerceIn(0f, 1f))
+  }
+  private fun luma(r: Float, g: Float, b: Float) = 0.2126f * r + 0.7152f * g + 0.0722f * b
+  private fun smooth(e0: Float, e1: Float, x: Float): Float { val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f); return t * t * (3 - 2 * t) }
+
+  /** Monotone cubic through 5 points at x = 0, .25, .5, .75, 1. */
+  private fun evalCurve(ys: FloatArray, x: Float): Float {
+    val xc = x.coerceIn(0f, 1f) * 4f
+    val i = min(3, xc.toInt()); val t = xc - i
+    val m = FloatArray(5) { k ->
+      when (k) { 0 -> ys[1] - ys[0]; 4 -> ys[4] - ys[3]; else -> (ys[k + 1] - ys[k - 1]) / 2f }
+    }
+    for (k in 0 until 4) { val d = ys[k + 1] - ys[k]; if (abs(d) < 1e-6f) { m[k] = 0f; m[k + 1] = 0f } }
+    val h00 = 2 * t * t * t - 3 * t * t + 1; val h10 = t * t * t - 2 * t * t + t
+    val h01 = -2 * t * t * t + 3 * t * t; val h11 = t * t * t - t * t
+    val out = h00 * ys[i] + h10 * m[i] + h01 * ys[i + 1] + h11 * m[i + 1]
+    // extrapolate linearly beyond 1 so highlights above white are not clipped early
+    return if (x > 1f) ys[4] + (x - 1f) * (ys[4] - ys[3]) * 4f else out
+  }
+
+  private fun rgbToHsv(r: Float, g: Float, b: Float, out: FloatArray) {
+    val mx = max(r, max(g, b)); val mn = min(r, min(g, b)); val d = mx - mn
+    var h = 0f
+    if (d > 1e-6f) h = when (mx) { r -> ((g - b) / d).mod(6f); g -> (b - r) / d + 2f; else -> (r - g) / d + 4f } * 60f
+    out[0] = h; out[1] = if (mx > 1e-6f) d / mx else 0f; out[2] = mx
+  }
+  private fun hsvToRgb(h: Float, s: Float, v: Float, out: FloatArray) {
+    val c = v * s; val hp = (h.mod(360f)) / 60f; val x = c * (1 - abs(hp.mod(2f) - 1))
+    val (r, g, b) = when (hp.toInt()) { 0 -> Triple(c, x, 0f); 1 -> Triple(x, c, 0f); 2 -> Triple(0f, c, x); 3 -> Triple(0f, x, c); 4 -> Triple(x, 0f, c); else -> Triple(c, 0f, x) }
+    val m = v - c; out[0] = r + m; out[1] = g + m; out[2] = b + m
+  }
+  private val HSL_CENTERS = floatArrayOf(0f, 30f, 60f, 120f, 180f, 225f, 275f, 320f)
+  private fun hueWeight(h: Float, center: Float): Float {
+    val d = abs(((h - center + 540f) % 360f) - 180f)
+    return (1f - d / 45f).coerceIn(0f, 1f).let { it * it * (3 - 2 * it) }
+  }
+
+  /** Trilinear sample of an N³ float LUT (r fastest). */
+  private fun sampleLut(l: StudioLut, r: Float, g: Float, b: Float, out: FloatArray) {
+    val n = l.size; val s = (n - 1).toFloat()
+    val fr = (r.coerceIn(0f, 1f)) * s; val fg = (g.coerceIn(0f, 1f)) * s; val fb = (b.coerceIn(0f, 1f)) * s
+    val r0 = min(n - 2, fr.toInt()); val g0 = min(n - 2, fg.toInt()); val b0 = min(n - 2, fb.toInt())
+    val dr = fr - r0; val dg = fg - g0; val db = fb - b0
+    var sr = 0f; var sg = 0f; var sb = 0f
+    for (k in 0..1) for (j in 0..1) for (i in 0..1) {
+      val w = (if (i == 0) 1 - dr else dr) * (if (j == 0) 1 - dg else dg) * (if (k == 0) 1 - db else db)
+      if (w == 0f) continue
+      val idx = 3 * ((r0 + i) + n * ((g0 + j) + n * (b0 + k)))
+      sr += l.data[idx] * w; sg += l.data[idx + 1] * w; sb += l.data[idx + 2] * w
+    }
+    out[0] = sr; out[1] = sg; out[2] = sb
+  }
+
+  /** The look slot: an imported/bundled .cube LUT, or one of the app's built-in looks (curve based). */
+  class Look(val lut: StudioLut?, val curves: Array<FloatArray>?, val neutral: Array<FloatArray>?, val effect: String?)
+
+  fun look2From(p: Params, loadLut: (String) -> StudioLut?): Look? {
+    val l = p.lut2 ?: return null
+    return if (l.optString("kind") == "file") loadLut(l.optString("id"))?.let { Look(it, null, null, null) } else null
+  }
+
+  fun lookFrom(p: Params, loadLut: (String) -> StudioLut?): Look? {
+    val l = p.lut ?: return null
+    return when (l.optString("kind")) {
+      "file" -> loadLut(l.optString("id"))?.let { Look(it, null, null, null) }
+      "builtin" -> {
+        fun c(o: JSONObject?, k: String) = o?.optJSONArray(k)?.let { a -> FloatArray(a.length()) { a.optDouble(it).toFloat() } }
+        val cu = l.optJSONObject("curves"); val ne = l.optJSONObject("neutral")
+        val cs = arrayOf(c(cu, "r"), c(cu, "g"), c(cu, "b")); val ns = arrayOf(c(ne, "r"), c(ne, "g"), c(ne, "b"))
+        if (cs.any { it == null } || ns.any { it == null }) null
+        else Look(null, cs.map { it!! }.toTypedArray(), ns.map { it!! }.toTypedArray(), l.optString("effect", "none"))
+      }
+      else -> null
+    }
+  }
+
+  private fun interpCurve(c: FloatArray, x: Float): Float {
+    val cnt = c.size / 2
+    if (x <= c[0]) return c[1]
+    var lo = 0; var hi = cnt - 1
+    if (x >= c[hi * 2]) return c[hi * 2 + 1]
+    while (hi - lo > 1) { val mid = (lo + hi) / 2; if (c[mid * 2] <= x) lo = mid else hi = mid }
+    val x0 = c[lo * 2]; val y0 = c[lo * 2 + 1]; val x1 = c[hi * 2]; val y1 = c[hi * 2 + 1]
+    return if (x1 > x0) y0 + (y1 - y0) * (x - x0) / (x1 - x0) else y1
+  }
+
+  /**
+   * Bakes the full colour grade into an N³ table, r fastest, as RGB floats (0..1).
+   * Order: input transform → exposure / white balance → look (LUT at intensity) → tone →
+   * wheels → curves → HSL mixer → split toning → saturation / vibrance → fade.
+   */
+  fun bake(p: Params, look: Look?, n: Int = N, look2: Look? = null): FloatArray {
+    val inp = inputOf(p.input)
+    val gamut = inp?.let { GAMUTS[it.second] }
+    val out = FloatArray(n * n * n * 3)
+    val c = FloatArray(3); val t = FloatArray(3); val hsv = FloatArray(3)
+    val expGain = 2.0.pow(p.exposure.toDouble()).toFloat()
+    val wbR = 1f + 0.22f * p.temperature + 0.06f * p.tint
+    val wbG = 1f - 0.14f * p.tint
+    val wbB = 1f - 0.22f * p.temperature + 0.06f * p.tint
+    val satK = 1f + p.saturation
+    val hasHsl = p.hslHue.any { it != 0f } || p.hslSat.any { it != 0f } || p.hslLum.any { it != 0f }
+    val shTint = FloatArray(3).also { hsvToRgb(p.shHue, 1f, 1f, it) }
+    val hiTint = FloatArray(3).also { hsvToRgb(p.hiHue, 1f, 1f, it) }
+
+    for (bi in 0 until n) for (gi in 0 until n) for (ri in 0 until n) {
+      c[0] = ri / (n - 1f); c[1] = gi / (n - 1f); c[2] = bi / (n - 1f)
+
+      // 1. input transform → scene linear (log) or display-linear (standard)
+      if (inp != null) {
+        for (k in 0..2) c[k] = logToLinear(inp.first, c[k].toDouble()).toFloat()
+        if (gamut != null) {
+          val r = gamut[0] * c[0] + gamut[1] * c[1] + gamut[2] * c[2]
+          val g = gamut[3] * c[0] + gamut[4] * c[1] + gamut[5] * c[2]
+          val b = gamut[6] * c[0] + gamut[7] * c[1] + gamut[8] * c[2]
+          c[0] = r; c[1] = g; c[2] = b
+        }
+      } else for (k in 0..2) c[k] = srgbDecode(c[k])
+
+      // 2. exposure + white balance in linear light
+      c[0] *= expGain * wbR; c[1] *= expGain * wbG; c[2] *= expGain * wbB
+
+      // back to display space (log footage gets the filmic tone map = "Rec.709" output)
+      if (inp != null) for (k in 0..2) c[k] = tonemap(c[k]) else for (k in 0..2) c[k] = srgbEncode(c[k])
+
+      // 3. look
+      if (look != null && p.lutIntensity > 0f) {
+        if (look.lut != null) {
+          sampleLut(look.lut, c[0], c[1], c[2], t)
+        } else if (look.curves != null && look.neutral != null) {
+          var lin0 = srgbDecode(c[0].coerceIn(0f, 1f)); var lin1 = srgbDecode(c[1].coerceIn(0f, 1f)); var lin2 = srgbDecode(c[2].coerceIn(0f, 1f))
+          val base = floatArrayOf(c[0], c[1], c[2])
+          if (look.effect == "mono" || look.effect == "sepia") {
+            val y = luma(lin0, lin1, lin2)
+            val tint = if (look.effect == "sepia") floatArrayOf(1.12f, 0.98f, 0.78f) else floatArrayOf(1f, 1f, 1f)
+            lin0 = (y * tint[0]).coerceIn(0f, 1f); lin1 = (y * tint[1]).coerceIn(0f, 1f); lin2 = (y * tint[2]).coerceIn(0f, 1f)
+            base[0] = srgbEncode(lin0); base[1] = srgbEncode(lin1); base[2] = srgbEncode(lin2)
+          }
+          val lins = floatArrayOf(lin0, lin1, lin2)
+          for (k in 0..2) t[k] = base[k] + interpCurve(look.curves[k], lins[k]) - interpCurve(look.neutral[k], lins[k])
+        } else { t[0] = c[0]; t[1] = c[1]; t[2] = c[2] }
+        val a = p.lutIntensity
+        for (k in 0..2) c[k] = c[k] + (t[k] - c[k]) * a
+      }
+      if (look2?.lut != null && p.lut2Intensity > 0f) {
+        sampleLut(look2.lut, c[0], c[1], c[2], t)
+        for (k in 0..2) c[k] = c[k] + (t[k] - c[k]) * p.lut2Intensity
+      }
+
+      // 4. tone: contrast (around mid grey), highlights / shadows / whites / blacks (luma masked)
+      if (p.contrast != 0f) {
+        val k = 1f + p.contrast * 0.8f
+        for (i in 0..2) {
+          val x = c[i]; val s = 0.435f + (x - 0.435f) * k
+          // soft-clip so added contrast rolls off instead of clipping hard
+          c[i] = if (p.contrast > 0) mixf(s, x, smooth(0.85f, 1.2f, x) * 0.5f) else s
+        }
+      }
+      if (p.highlights != 0f || p.shadows != 0f || p.whites != 0f || p.blacks != 0f) {
+        val y = luma(c[0], c[1], c[2])
+        val hm = smooth(0.35f, 0.95f, y); val sm = 1f - smooth(0.05f, 0.6f, y)
+        val wm = smooth(0.7f, 1.05f, y); val bm = 1f - smooth(0f, 0.25f, y)
+        val delta = p.highlights * 0.22f * hm + p.shadows * 0.22f * sm + p.whites * 0.15f * wm + p.blacks * 0.10f * bm
+        for (i in 0..2) c[i] += delta
+      }
+
+      // 5. colour wheels (lift / gamma / gain; index 3 = master)
+      if (p.lift.any { it != 0f } || p.gamma.any { it != 0f } || p.gain.any { it != 0f }) {
+        for (i in 0..2) {
+          val lift = (p.lift[i] + p.lift[3]) * 0.25f
+          val gain = 1f + (p.gain[i] + p.gain[3]) * 0.5f
+          val gam = 1f / max(0.2f, 1f + (p.gamma[i] + p.gamma[3]) * 0.5f)
+          var x = c[i] * gain + lift * (1f - c[i])
+          x = if (x > 0) x.toDouble().pow(gam.toDouble()).toFloat() else x
+          c[i] = x
+        }
+      }
+
+      if (p.offset.any { it != 0f }) for (i in 0..2) c[i] += (p.offset[i] + p.offset[3]) * 0.1f
+
+      // 6. curves (master then per channel)
+      p.curveM?.let { for (i in 0..2) c[i] = evalCurve(it, c[i]) }
+      p.curveR?.let { c[0] = evalCurve(it, c[0]) }
+      p.curveG?.let { c[1] = evalCurve(it, c[1]) }
+      p.curveB?.let { c[2] = evalCurve(it, c[2]) }
+
+      // 7. HSL colour mixer (8 hue bands)
+      if (hasHsl) {
+        rgbToHsv(c[0].coerceIn(0f, 1.5f), c[1].coerceIn(0f, 1.5f), c[2].coerceIn(0f, 1.5f), hsv)
+        var dh = 0f; var ds = 0f; var dl = 0f
+        for (k in 0 until 8) { val w = hueWeight(hsv[0], HSL_CENTERS[k]) * hsv[1].coerceAtMost(1f); dh += w * p.hslHue[k]; ds += w * p.hslSat[k]; dl += w * p.hslLum[k] }
+        hsvToRgb(hsv[0] + dh * 30f, (hsv[1] * (1f + ds)).coerceIn(0f, 1f), hsv[2] * (1f + dl * 0.35f), c)
+      }
+
+      // 7b. HSL qualifier: secondary correction on one colour range only (e.g. skin, sky)
+      if (p.qual != null) {
+        rgbToHsv(c[0].coerceIn(0f, 1.5f), c[1].coerceIn(0f, 1.5f), c[2].coerceIn(0f, 1.5f), hsv)
+        val dh = abs(((hsv[0] - p.qHue + 540f) % 360f) - 180f)
+        val soft = max(0.02f, p.qSoft)
+        val wh = 1f - smooth(p.qWidth, p.qWidth * (1f + soft * 1.5f) + 4f, dh)
+        val ws = smooth(p.qSatMin * (1f - soft), p.qSatMin + 0.02f, hsv[1])
+        val l = luma(c[0], c[1], c[2])
+        val wl = smooth(p.qLumMin - soft * 0.1f, p.qLumMin + 0.01f, l) * (1f - smooth(p.qLumMax - 0.01f, p.qLumMax + soft * 0.1f, l))
+        val w = wh * ws * wl
+        if (w > 0f) {
+          hsvToRgb(hsv[0] + p.qHueShift * 40f * w, (hsv[1] * (1f + p.qSat * w)).coerceIn(0f, 1f), hsv[2] * 2f.pow(p.qExp * 0.7f * w), c)
+        }
+      }
+
+      // 8. split toning
+      if (p.shSat > 0f || p.hiSat > 0f) {
+        val y = luma(c[0], c[1], c[2])
+        val hiW = smooth(0.35f + p.balance * 0.25f, 0.9f, y); val shW = 1f - smooth(0.1f, 0.6f + p.balance * 0.25f, y)
+        for (i in 0..2) c[i] += (shTint[i] - 0.5f) * p.shSat * 0.18f * shW + (hiTint[i] - 0.5f) * p.hiSat * 0.18f * hiW
+      }
+
+      // 9. saturation / vibrance
+      if (p.saturation != 0f || p.vibrance != 0f) {
+        val y = luma(c[0], c[1], c[2])
+        val mx = max(c[0], max(c[1], c[2])); val mn = min(c[0], min(c[1], c[2]))
+        val sat = if (mx > 1e-5f) (mx - mn) / mx else 0f
+        val k = satK * (1f + p.vibrance * (1f - sat) * 0.8f)
+        for (i in 0..2) c[i] = y + (c[i] - y) * max(0f, k)
+      }
+
+      // 9b. Technicolor 3-strip (dye-separation look) and subtractive film saturation
+      if (p.technicolor > 0f) {
+        val r = c[0]; val g = c[1]; val b = c[2]
+        val tr = r - (g + b) * 0.25f + 0.08f; val tg = g - (r + b) * 0.25f + 0.08f; val tb = b - (r + g) * 0.25f + 0.08f
+        val k = p.technicolor
+        c[0] = r + (tr * 1.18f - r) * k; c[1] = g + (tg * 1.12f - g) * k; c[2] = b + (tb * 1.2f - b) * k
+      }
+      if (p.filmSat != 0f) {
+        val y = luma(c[0], c[1], c[2])
+        val mx = max(c[0], max(c[1], c[2])); val mn = min(c[0], min(c[1], c[2]))
+        val sat = if (mx > 1e-5f) (mx - mn) / mx else 0f
+        val k = 1f + p.filmSat
+        for (i in 0..2) c[i] = (y + (c[i] - y) * k) * (1f - p.filmSat.coerceAtLeast(0f) * sat * 0.25f)
+      }
+
+      // 10. fade (lifted blacks, softened whites)
+      if (p.fade > 0f) for (i in 0..2) c[i] = c[i] * (1f - p.fade * 0.18f) + p.fade * 0.09f
+
+      val o = 3 * (ri + n * (gi + n * bi))
+      out[o] = c[0].coerceIn(0f, 1f); out[o + 1] = c[1].coerceIn(0f, 1f); out[o + 2] = c[2].coerceIn(0f, 1f)
+    }
+    return out
+  }
+
+  /** Bakes a grade JSON string (as sent from JS). */
+  fun bakeJson(ctx: android.content.Context, json: String, n: Int = N): FloatArray {
+    val p = Params(runCatching { JSONObject(json) }.getOrElse { JSONObject() })
+    val loader = { id: String -> LutLibrary.load(ctx, id) }
+    return bake(p, lookFrom(p, loader), n, look2From(p, loader))
+  }
+
+  private fun mixf(a: Float, b: Float, t: Float) = a + (b - a) * t
+
+  /** RGB float table (r fastest) → ARGB ints indexed [r][g][b] (b fastest), as Grading/Media3 expect. */
+  fun toArgb(rgb: FloatArray, n: Int = N): IntArray {
+    val out = IntArray(n * n * n)
+    for (b in 0 until n) for (g in 0 until n) for (r in 0 until n) {
+      val i = 3 * (r + n * (g + n * b))
+      val ri = (rgb[i] * 255f + 0.5f).toInt().coerceIn(0, 255)
+      val gi = (rgb[i + 1] * 255f + 0.5f).toInt().coerceIn(0, 255)
+      val bi = (rgb[i + 2] * 255f + 0.5f).toInt().coerceIn(0, 255)
+      out[b + n * (g + n * r)] = (0xff shl 24) or (ri shl 16) or (gi shl 8) or bi
+    }
+    return out
+  }
+
+  /** Writes a standard Adobe/Resolve .cube (r fastest). */
+  fun toCubeText(rgb: FloatArray, n: Int, title: String): String {
+    val sb = StringBuilder(n * n * n * 26 + 200)
+    sb.append("# Created with CineCraft Pro LUT Studio\n")
+    sb.append("TITLE \"").append(title.replace("\"", "")).append("\"\n")
+    sb.append("LUT_3D_SIZE ").append(n).append('\n')
+    sb.append("DOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n")
+    for (i in 0 until n * n * n) {
+      sb.append(String.format(java.util.Locale.US, "%.6f %.6f %.6f\n", rgb[3 * i], rgb[3 * i + 1], rgb[3 * i + 2]))
+    }
+    return sb.toString()
+  }
+}
+
+/** A parsed 3D LUT: RGB floats, r fastest (the .cube order). */
+class StudioLut(val size: Int, val data: FloatArray, val title: String)
