@@ -30,6 +30,8 @@ import kotlin.math.sqrt
 class FxParams(j: JSONObject?) {
   val vignette = f(j, "vignette"); val grain = f(j, "grain"); val grainSize = f(j, "grainSize", 1f).coerceIn(0.3f, 3f)
   val halation = f(j, "halation"); val bloom = f(j, "bloom"); val ca = f(j, "ca"); val distort = f(j, "distort")
+  /** Emulsion grain: 0 = even digital noise, 1 = film-like clumps that sit in the shadows and mids. Colour = per-dye-layer grain. */
+  val grainRough = f(j, "grainRough").coerceIn(0f, 1f); val grainColor = f(j, "grainColor").coerceIn(0f, 1f)
   val glow = f(j, "glow").coerceIn(0f, 1f); val soft = f(j, "soft").coerceIn(0f, 1f); val vhs = f(j, "vhs").coerceIn(0f, 1f)
   val masks: List<MaskDef> = run {
     val a = j?.optJSONArray("masks")
@@ -63,6 +65,7 @@ class FxParams(j: JSONObject?) {
     val u = HashMap<String, FloatArray>()
     u["uCA"] = floatArrayOf(ca); u["uHalation"] = floatArrayOf(halation); u["uBloom"] = floatArrayOf(bloom)
     u["uVignette"] = floatArrayOf(vignette); u["uGrain"] = floatArrayOf(grain); u["uGrainSize"] = floatArrayOf(grainSize)
+    u["uGrainRough"] = floatArrayOf(grainRough); u["uGrainColor"] = floatArrayOf(grainColor)
     u["uDistort"] = floatArrayOf(distort); u["uAspect"] = floatArrayOf(aspect)
     u["uGlow"] = floatArrayOf(glow); u["uSoft"] = floatArrayOf(soft); u["uVhs"] = floatArrayOf(vhs)
     for (i in 0 until MAX_MASKS) {
@@ -88,7 +91,7 @@ object StudioFxShader {
   /** Uniform declarations (GLSL ES 1.00 / 3.00 compatible). */
   const val DECLS = """
     uniform float uCA; uniform float uHalation; uniform float uBloom; uniform float uVignette; uniform float uGrain;
-    uniform float uGrainSize; uniform float uDistort; uniform float uAspect; uniform float uSeed; uniform float uShowMask;
+    uniform float uGrainSize; uniform float uGrainRough; uniform float uGrainColor; uniform float uDistort; uniform float uAspect; uniform float uSeed; uniform float uShowMask;
     uniform float uGlow; uniform float uSoft; uniform float uVhs;
     uniform sampler2D uMk0; uniform sampler2D uMk1; uniform sampler2D uMk2; uniform sampler2D uMk3;
     uniform float uMk0On; uniform vec4 uMk0Range; uniform float uMk0Inv; uniform vec4 uMk0A; uniform vec4 uMk0B;
@@ -101,6 +104,10 @@ object StudioFxShader {
   const val FX = """
     float fxHash(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
     float fxLuma(vec3 c){ return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+    float fxNoise(vec2 p){
+      vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(fxHash(i), fxHash(i + vec2(1.0, 0.0)), f.x), mix(fxHash(i + vec2(0.0, 1.0)), fxHash(i + vec2(1.0, 1.0)), f.x), f.y);
+    }
     vec2 fxWarp(vec2 uv){
       if (uDistort == 0.0) return uv;
       vec2 p = (uv - 0.5) * vec2(uAspect, 1.0) / max(uAspect, 1.0);
@@ -192,9 +199,20 @@ object StudioFxShader {
       }
       if (uGrain > 0.0) {
         float cells = 1100.0 / uGrainSize;
-        float n = fxHash(floor(uv0 * vec2(cells, cells / uAspect)) + uSeed) - 0.5;
+        vec2 gp = uv0 * vec2(cells, cells / uAspect);
+        float fine = fxHash(floor(gp) + uSeed) - 0.5;
+        // Emulsion: silver-halide crystals clump, so mix fine grain with a softer, larger noise.
+        float clump = fxNoise(gp * 0.35 + uSeed * 3.1) - 0.5;
+        float n = mix(fine, fine * 0.55 + clump * 0.9, uGrainRough);
+        vec3 cn = vec3(n);
+        if (uGrainColor > 0.0) {
+          vec3 dye = vec3(n, fxHash(floor(gp) + uSeed + 17.0) - 0.5, fxHash(floor(gp) + uSeed + 41.0) - 0.5);
+          cn = mix(cn, dye, uGrainColor);
+        }
         float l = fxLuma(c);
-        c += n * uGrain * 0.18 * (1.0 - abs(l - 0.5) * 1.2);
+        // Digital noise peaks in the mids; film grain is strongest in shadows and mids and fades out in highlights.
+        float resp = mix(1.0 - abs(l - 0.5) * 1.2, smoothstep(0.0, 0.18, l) * (1.0 - smoothstep(0.55, 1.0, l)) * 1.15 + 0.1, uGrainRough);
+        c += cn * uGrain * 0.18 * resp;
       }
       c = clamp(c, 0.0, 1.0);
       if (uShowMask > -0.5) {
@@ -223,6 +241,13 @@ object StudioFxShader {
     val cosA = FloatArray(8) { cos(it * 0.785398f) }; val sinA = FloatArray(8) { sin(it * 0.785398f) }
     val cosB = FloatArray(8) { cos(it * 0.785398f + 0.39f) }; val sinB = FloatArray(8) { sin(it * 0.785398f + 0.39f) }
     val cells = 1100f / fx.grainSize
+    fun hash2(x: Float, y: Float): Float { val v = sin(x * 12.9898f + y * 78.233f) * 43758.5453f; return v - floor(v) }
+    fun vnoise(x: Float, y: Float): Float {
+      val ix = floor(x); val iy = floor(y); var fx0 = x - ix; var fy0 = y - iy
+      fx0 = fx0 * fx0 * (3 - 2 * fx0); fy0 = fy0 * fy0 * (3 - 2 * fy0)
+      val a = hash2(ix, iy); val b = hash2(ix + 1, iy); val c = hash2(ix, iy + 1); val d = hash2(ix + 1, iy + 1)
+      return (a + (b - a) * fx0) + ((c + (d - c) * fx0) - (a + (b - a) * fx0)) * fy0
+    }
     val seed = 0.37f
     val px = FloatArray(3)
     fun range(m: FxParams.MaskDef, r: Float, g: Float, b: Float): Float {
@@ -321,11 +346,21 @@ object StudioFxShader {
           val k = 1f - fx.vignette * smooth(0.25f, 0.85f, len) * 0.85f; r *= k; g *= k; b *= k
         }
         if (fx.grain > 0f) {
-          val gx = floor(u0 * cells) + seed; val gy = floor((1f - v0) * cells / aspect) + seed
-          val hsh = (sin(gx * 12.9898f + gy * 78.233f) * 43758.5453f).let { it - floor(it) } - 0.5f
+          val gpx = u0 * cells; val gpy = (1f - v0) * cells / aspect
+          val gx = floor(gpx) + seed; val gy = floor(gpy) + seed
+          val fine = hash2(gx, gy) - 0.5f
+          val clump = vnoise(gpx * 0.35f + seed * 3.1f, gpy * 0.35f + seed * 3.1f) - 0.5f
+          val n = fine + (fine * 0.55f + clump * 0.9f - fine) * fx.grainRough
+          var nr = n; var ng = n; var nb = n
+          if (fx.grainColor > 0f) {
+            ng = n + (hash2(gx + 17f, gy + 17f) - 0.5f - n) * fx.grainColor
+            nb = n + (hash2(gx + 41f, gy + 41f) - 0.5f - n) * fx.grainColor
+          }
           val l = luma(r, g, b)
-          val n = hsh * fx.grain * 0.18f * (1f - abs(l - 0.5f) * 1.2f)
-          r += n; g += n; b += n
+          val digital = 1f - abs(l - 0.5f) * 1.2f
+          val film = smooth(0f, 0.18f, l) * (1f - smooth(0.55f, 1f, l)) * 1.15f + 0.1f
+          val k = fx.grain * 0.18f * (digital + (film - digital) * fx.grainRough)
+          r += nr * k; g += ng * k; b += nb * k
         }
         tmp[0] = r; tmp[1] = g; tmp[2] = b
         out[yy * w + xx] = (0xff shl 24) or ((tmp[0].coerceIn(0f, 1f) * 255f + 0.5f).toInt() shl 16) or

@@ -21,6 +21,9 @@ object GradeEngine {
 
   class Params(j: JSONObject) {
     val input = j.optString("input", "standard")
+    /** Colour management for LOG footage: display transform (filmic / neutral / clip) and gamut mapping (soft / clip). */
+    val tone = j.optString("tone", "filmic")
+    val gamutSoft = j.optString("gamutMap", "soft") != "clip"
     val exposure = j.optDouble("exposure", 0.0).toFloat()
     val temperature = j.optDouble("temperature", 0.0).toFloat()
     val tint = j.optDouble("tint", 0.0).toFloat()
@@ -166,6 +169,30 @@ object GradeEngine {
     val y = (a * (2.51f * a + 0.03f)) / (a * (2.43f * a + 0.59f) + 0.14f)
     return srgbEncode(y.coerceIn(0f, 1f))
   }
+  /** Scene linear → display for LOG footage. filmic = contrasty S-curve roll-off, neutral = gentle roll-off, clip = none. */
+  private fun displayTransform(kind: String, x: Float): Float = when (kind) {
+    "neutral" -> { val a = max(0f, x); srgbEncode((a * (1f + a / 64f) / (1f + a)).coerceIn(0f, 1f)) }
+    "clip" -> srgbEncode(x.coerceIn(0f, 1f))
+    else -> tonemap(x)
+  }
+
+  /**
+   * Gamut compression in linear RGB: each channel's distance from the achromatic axis (max channel) is left alone
+   * up to 80 %, then compressed so a distance of 1.2 (well outside Rec.709) lands exactly on the gamut edge.
+   */
+  private fun compressGamut(c: FloatArray) {
+    val ach = max(c[0], max(c[1], c[2]))
+    if (ach <= 1e-6f) return
+    val thr = 0.8f; val lim = 1.2f
+    val s = (lim - thr) * (1f - thr) / (lim - 1f)
+    for (i in 0..2) {
+      val d = (ach - c[i]) / ach
+      if (d > thr) {
+        val x = (d - thr) / s
+        c[i] = ach - (thr + s * x / (1f + x)) * ach
+      }
+    }
+  }
   private fun luma(r: Float, g: Float, b: Float) = 0.2126f * r + 0.7152f * g + 0.0722f * b
   private fun smooth(e0: Float, e1: Float, x: Float): Float { val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f); return t * t * (3 - 2 * t) }
 
@@ -280,6 +307,9 @@ object GradeEngine {
           val g = gamut[3] * c[0] + gamut[4] * c[1] + gamut[5] * c[2]
           val b = gamut[6] * c[0] + gamut[7] * c[1] + gamut[8] * c[2]
           c[0] = r; c[1] = g; c[2] = b
+          // Wide-gamut colours (neon, saturated lights) land outside Rec.709 as negative values; clipping them
+          // shifts their hue. Soft gamut mapping pulls them back in smoothly instead.
+          if (p.gamutSoft) compressGamut(c)
         }
       } else for (k in 0..2) c[k] = srgbDecode(c[k])
 
@@ -287,7 +317,7 @@ object GradeEngine {
       c[0] *= expGain * wbR; c[1] *= expGain * wbG; c[2] *= expGain * wbB
 
       // back to display space (log footage gets the filmic tone map = "Rec.709" output)
-      if (inp != null) for (k in 0..2) c[k] = tonemap(c[k]) else for (k in 0..2) c[k] = srgbEncode(c[k])
+      if (inp != null) for (k in 0..2) c[k] = displayTransform(p.tone, c[k]) else for (k in 0..2) c[k] = srgbEncode(c[k])
 
       // 3. look
       if (look != null && p.lutIntensity > 0f) {

@@ -20,6 +20,7 @@ import {
 import {NativeCameraPreview} from '../components/NativeCameraPreview';
 import {MediaGallery} from '../components/MediaGallery';
 import {LOOK_THUMBNAILS} from '../camera/lookThumbnails';
+import {useCameraLookPreviews} from '../studio/samplePreviews';
 import {FadeIn} from '../components/FadeIn';
 import {rememberLog} from '../camera/mediaMeta';
 import {LutStudio} from '../studio/LutStudio';
@@ -271,6 +272,10 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const [activeTelemetryParam, setActiveTelemetryParam] = useState<TelemetryParam | null>(null);
   const [manualIso, setManualIso] = useState<number | null>(null);
   const [manualShutterMs, setManualShutterMs] = useState<number | null>(null);
+  // Look drawer previews: every look on the real sample photo, rendered once the drawer is first opened.
+  const [lookDrawerUsed, setLookDrawerUsed] = useState(false);
+  const lookPreviews = useCameraLookPreviews(lookDrawerUsed);
+  useEffect(() => { if (filterDrawerOpen) setLookDrawerUsed(true); }, [filterDrawerOpen]);
   // Video shutter shown as cinema ANGLE (180°) or as SPEED (1/50); photo always uses speed.
   const [shutterUnit, setShutterUnit] = useState<'angle' | 'speed'>('angle');
   useEffect(() => {
@@ -2230,8 +2235,9 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
                       style={({pressed}) => [styles.filterCard, pressed && styles.pressedScale, !usable && styles.disabledBtn]}
                     >
                       <View style={[styles.filterCardThumbnail, isSelected && styles.filterCardThumbSelected]}>
-                        {LOOK_THUMBNAILS[item.id] ? (
-                          <Image source={LOOK_THUMBNAILS[item.id]} style={styles.filterThumbImage} fadeDuration={0} />
+                        {lookPreviews[item.id] || LOOK_THUMBNAILS[item.id] ? (
+                          <Image source={lookPreviews[item.id] ? {uri: lookPreviews[item.id]} : LOOK_THUMBNAILS[item.id]}
+                            style={styles.filterThumbImage} fadeDuration={0} />
                         ) : (
                           item.swatchColors.map((c, i) => (
                             <View key={i} style={[styles.filterSwatchBand, {backgroundColor: c}]} />

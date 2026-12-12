@@ -33,6 +33,10 @@ export type LutRef =
 /** Everything a grade is. Plain JSON: stored in projects / presets, sent to the native engine. */
 export interface Grade {
   input: string;
+  /** Display transform used for LOG footage. */
+  tone: 'filmic' | 'neutral' | 'clip';
+  /** How colours outside Rec.709 are brought in. */
+  gamutMap: 'soft' | 'clip';
   exposure: number; temperature: number; tint: number;
   contrast: number; highlights: number; shadows: number; whites: number; blacks: number;
   saturation: number; vibrance: number; fade: number;
@@ -45,13 +49,15 @@ export interface Grade {
   technicolor: number; filmSat: number;
   lut: LutRef | null;
   lut2: (LutRef & {kind: 'file'}) | null;
-  fx: {vignette: number; grain: number; grainSize: number; halation: number; bloom: number; ca: number; distort: number;
+  fx: {vignette: number; grain: number; grainSize: number; grainRough: number; grainColor: number; halation: number; bloom: number; ca: number; distort: number;
     glow: number; soft: number; vhs: number; masks: Mask[]};
 }
 
 const LIN = [0, 0.25, 0.5, 0.75, 1];
 export const DEFAULT_GRADE: Grade = {
   input: 'standard',
+  tone: 'filmic',
+  gamutMap: 'soft',
   exposure: 0, temperature: 0, tint: 0,
   contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0,
   saturation: 0, vibrance: 0, fade: 0,
@@ -62,7 +68,7 @@ export const DEFAULT_GRADE: Grade = {
   qualifier: {enabled: false, hue: 25, width: 25, satMin: 0.15, lumMin: 0.1, lumMax: 0.95, soft: 0.5, hueShift: 0, sat: 0, exposure: 0},
   technicolor: 0, filmSat: 0,
   lut: null, lut2: null,
-  fx: {vignette: 0, grain: 0, grainSize: 1, halation: 0, bloom: 0, ca: 0, distort: 0, glow: 0, soft: 0, vhs: 0, masks: []},
+  fx: {vignette: 0, grain: 0, grainSize: 1, grainRough: 0.6, grainColor: 0.2, halation: 0, bloom: 0, ca: 0, distort: 0, glow: 0, soft: 0, vhs: 0, masks: []},
 };
 
 export const cloneGrade = (g: Grade): Grade => JSON.parse(JSON.stringify(g));
@@ -223,7 +229,7 @@ export type ToolId =
 
 export const TOOL_GROUPS: Array<{id: string; label: string; tools: Array<{id: ToolId; label: string}>}> = [
   {id: 'color', label: 'Colour', tools: [
-    {id: 'cst', label: 'Input'}, {id: 'lut', label: 'LUTs'}, {id: 'light', label: 'Light'}, {id: 'wb', label: 'White bal.'},
+    {id: 'cst', label: 'Colour mgmt'}, {id: 'lut', label: 'LUTs'}, {id: 'light', label: 'Light'}, {id: 'wb', label: 'White bal.'},
     {id: 'wheels', label: 'Wheels'}, {id: 'curves', label: 'Curves'}, {id: 'hsl', label: 'HSL'},
     {id: 'qualifier', label: 'Qualifier'}, {id: 'split', label: 'Split tone'}, {id: 'masks', label: 'Masks'},
   ]},
@@ -262,11 +268,11 @@ export const TOOL_INFO: Record<ToolId, {what: string; tip: string}> = {
     tip: 'Apply a stock, then adjust exposure and white balance for your shot.'},
   film: {what: 'Film-style colour response. Technicolor 3-strip recreates rich dye-transfer colour; film saturation shapes colour like film instead of digital; fade lifts the blacks.',
     tip: 'A little film saturation helps digital footage feel less harsh.'},
-  grain: {what: 'Adds film grain texture that moves frame to frame in video. Size controls how coarse it is.',
+  grain: {what: 'Adds film grain that moves frame to frame in video. Size sets how coarse it is, Emulsion turns even digital noise into film-like clumps that sit in the shadows and mids, and Colour grain gives each colour layer its own grain.',
     tip: 'Grain hides banding and makes heavy grades feel organic. Keep it subtle for phones.'},
   halation: {what: 'Halation is the red-orange glow film produces around bright highlights. Bloom spreads light from bright areas.',
     tip: 'Most visible on lights, windows and the sun. Pair with grain for a film look.'},
-  lens: {what: 'Chromatic aberration splits colour at the edges like a vintage lens. Distortion adds barrel (positive) or pincushion (negative) bending.',
+  lens: {what: 'The character of the lens. Pick a lens look to set everything at once, then fine-tune: chromatic aberration splits colour at the edges, distortion bends the frame (barrel or pincushion), softness and glow bloom the highlights, halation adds the red glow around bright edges, vignette darkens the corners.',
     tip: 'Small amounts add character; large amounts look like a cheap or broken lens.'},
   glow: {what: 'Glow lays a soft, light version of the image on top, like a diffusion filter. Softness reduces harsh detail and lifts the blacks a little, like a mist filter.',
     tip: 'Great for portraits and night lights. Lower contrast in Light if it gets milky.'},

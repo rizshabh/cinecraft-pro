@@ -5,6 +5,8 @@ import type {CapturedMedia} from '../native/CameraNative';
 /** Extra export choices. codec: video only. format / keepHdr (Ultra HDR): photos. keepHdr: 10-bit HDR video. */
 export interface ExportOptions {codec?: 'auto' | 'h264' | 'hevc'; keepHdr?: boolean; format?: 'jpeg' | 'png'}
 export interface MediaProbe {hdr: boolean; transfer: string; codec: string; bitDepth: number}
+/** A preview to render: a LUT (merged into the base grade) or a complete grade. */
+export type ThumbVariant = {key: string; lut?: string | null; lut2?: string; grade?: string};
 export interface LibraryLut {id: string; name: string; size: number; source: string; created: number}
 
 interface StudioModule {
@@ -14,7 +16,8 @@ interface StudioModule {
   lutRename(id: string, name: string): Promise<boolean>;
   saveGradeAsLut(grade: string, name: string): Promise<LibraryLut>;
   exportCube(grade: string, name: string): Promise<string>;
-  thumbs(uri: string, isVideo: boolean, baseGrade: string, variants: Array<{key: string; lut: string | null; lut2?: string}>): Promise<Record<string, string>>;
+  thumbs(uri: string, isVideo: boolean, baseGrade: string, variants: ThumbVariant[]): Promise<Record<string, string>>;
+  sampleImage(): Promise<string>;
   exportMedia(p: {uri: string; isVideo: boolean; name: string; label: string; grade: string; bitrateScale: number} & ExportOptions): Promise<CapturedMedia & {note?: string}>;
   probeMedia(uri: string, isVideo: boolean): Promise<MediaProbe>;
   cancelExport(): Promise<boolean>;
@@ -34,8 +37,9 @@ export const Studio = {
   lutRename: (id: string, name: string) => need().lutRename(id, name),
   saveGradeAsLut: (grade: string, name: string) => need().saveGradeAsLut(grade, name),
   exportCube: (grade: string, name: string) => need().exportCube(grade, name),
-  thumbs: (uri: string, isVideo: boolean, base: string, variants: Array<{key: string; lut: string | null; lut2?: string}>) =>
+  thumbs: (uri: string, isVideo: boolean, base: string, variants: ThumbVariant[]) =>
     need().thumbs(uri, isVideo, base, variants),
+  sampleImage: () => need().sampleImage(),
   exportMedia: (p: {uri: string; isVideo: boolean; name: string; label: string; grade: string; bitrateScale: number} & ExportOptions) => need().exportMedia(p),
   probeMedia: (uri: string, isVideo: boolean) => need().probeMedia(uri, isVideo),
   cancelExport: () => need().cancelExport(),

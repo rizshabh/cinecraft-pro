@@ -8,6 +8,7 @@ import {CameraAPI, type CapturedMedia} from '../native/CameraNative';
 import {theme} from '../theme';
 import {Btn, CloseButton, Segmented, Sheet, ui} from './ui';
 import {LOOK_THUMBNAILS} from '../camera/lookThumbnails';
+import {CAMERA_LOOK_VARIANTS, usePreviews} from '../studio/samplePreviews';
 import {GRADE_INPUTS, GRADE_LOOKS, gradePayload} from '../camera/gradePayload';
 import {logProfileFor, pruneMeta} from '../camera/mediaMeta';
 import type {FilterPreset} from '../camera/filterPresets';
@@ -237,6 +238,8 @@ function GradeSheet({visible, item, onClose, onSaved}: {
   const {width} = useWindowDimensions();
   const [input, setInput] = useState('none');
   const [look, setLook] = useState<FilterPreset>(GRADE_LOOKS[0]);
+  // Every look previewed on THIS photo / video, rendered by the grading engine.
+  const lookThumbs = usePreviews(CAMERA_LOOK_VARIANTS, `gallery:${item.uri}`, {uri: item.uri, isVideo: item.isVideo, enabled: visible});
   const [preview, setPreview] = useState<string | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [showBefore, setShowBefore] = useState(false);
@@ -319,7 +322,8 @@ function GradeSheet({visible, item, onClose, onSaved}: {
             const on = p.id === look.id;
             return (
               <Pressable key={p.id} onPress={() => setLook(p)} style={[styles.lookCard, on && styles.lookCardOn]}>
-                {LOOK_THUMBNAILS[p.id] ? <Image source={LOOK_THUMBNAILS[p.id]} style={styles.lookImg} /> : <View style={styles.lookImg} />}
+                {lookThumbs[`look:${p.id}`] ? <Image source={{uri: lookThumbs[`look:${p.id}`]}} style={styles.lookImg} fadeDuration={0} />
+                  : LOOK_THUMBNAILS[p.id] ? <Image source={LOOK_THUMBNAILS[p.id]} style={styles.lookImg} /> : <View style={styles.lookImg} />}
                 <Text numberOfLines={1} style={[styles.lookName, on && {color: theme.accent}]}>
                   {p.id === 'original' && input !== 'none' ? 'Rec.709' : p.name}
                 </Text>

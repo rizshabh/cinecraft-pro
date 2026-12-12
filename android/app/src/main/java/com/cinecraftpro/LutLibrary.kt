@@ -58,10 +58,11 @@ object LutLibrary {
     saveIndex(ctx, a)
   }
 
-  /** Imports a .cube or HaldCLUT image from a content/file uri. Returns the library entry. */
+  /** Imports a .cube, a colour .dctl (baked to a 33³ LUT) or a HaldCLUT image from a content/file uri. Returns the library entry. */
   fun import(ctx: Context, uri: Uri, displayName: String?): JSONObject {
     val name = (displayName ?: uri.lastPathSegment ?: "LUT").substringAfterLast('/')
     val lower = name.lowercase()
+    var source = "hald"
     val lut = if (lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".tif") || lower.endsWith(".tiff")) {
       parseHald(ctx, uri, name)
     } else {
@@ -70,9 +71,13 @@ object LutLibrary {
         require(bytes.size <= 40 * 1024 * 1024) { "This LUT file is too large." }
         String(bytes, Charsets.UTF_8)
       } ?: error("Could not read the file.")
-      parseCube(text, name)
+      if (lower.endsWith(".dctl") || (!lower.endsWith(".cube") && text.contains("transform") && text.contains("__DEVICE__"))) {
+        source = "dctl"
+        try { StudioLut(33, Dctl.bake(text, 33), name.substringBeforeLast('.')) }
+        catch (e: Dctl.DctlError) { error("DCTL: ${e.message}") }
+      } else { source = "cube"; parseCube(text, name) }
     }
-    return add(ctx, lut, name.substringBeforeLast('.'), if (lower.endsWith(".cube")) "cube" else "hald")
+    return add(ctx, lut, name.substringBeforeLast('.'), source)
   }
 
   @Synchronized private fun add(ctx: Context, lut: StudioLut, name: String, source: String): JSONObject {

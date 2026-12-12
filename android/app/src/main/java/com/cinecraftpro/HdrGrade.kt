@@ -54,16 +54,49 @@ object HdrGl {
     GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
     GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, n, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
   }
+
+  /**
+   * 16-bit LUT on any GPU (OpenGL ES 2 included): the float table (index 3·(r + n·(g + n·b))) is split into a high-byte
+   * and a low-byte RGBA8 texture. value = (hi·256 + lo)·255 / 65535, and because that is linear in hi and lo,
+   * hardware filtering of the two textures still interpolates the 16-bit value correctly.
+   */
+  fun uploadLut16(texHi: Int, texLo: Int, rgb: FloatArray, n: Int) {
+    val w = n * n
+    val hi = java.nio.ByteBuffer.allocateDirect(w * n * 4); val lo = java.nio.ByteBuffer.allocateDirect(w * n * 4)
+    for (g in 0 until n) for (r in 0 until n) for (b in 0 until n) {
+      val o = 3 * (r + n * (g + n * b))
+      for (k in 0..2) {
+        val v = (rgb[o + k].coerceIn(0f, 1f) * 65535f + 0.5f).toInt()
+        hi.put((v shr 8).toByte()); lo.put((v and 0xff).toByte())
+      }
+      hi.put(0xff.toByte()); lo.put(0)
+    }
+    for ((tex, buf) in listOf(texHi to hi, texLo to lo)) {
+      buf.position(0)
+      GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex)
+      GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+      GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+      GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+      GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+      GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+      GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, n, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
+    }
+  }
 }
 
-/** The colour LUT as a Media3 effect that also works on 10-bit HDR frames (Media3's own LUT effect is SDR-only). */
+/**
+ * The colour LUT as a Media3 effect. Works on 10-bit HDR frames (Media3's own LUT effect is SDR-only) and, given the
+ * float table `rgb`, grades with 16-bit LUT precision plus a 1/255 dither on 8-bit output, so skies and skin gradients
+ * do not band.
+ */
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
-class HdrGradeEffect(private val lut: IntArray, private val n: Int = Grading.LUT_SIZE) : GlEffect {
-  override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram = Program(lut, n, useHdr)
+class HdrGradeEffect(private val lut: IntArray, private val n: Int = Grading.LUT_SIZE, private val rgb: FloatArray? = null) : GlEffect {
+  override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram = Program(lut, n, useHdr, rgb)
 
-  private class Program(private val lut: IntArray, private val n: Int, private val hdr: Boolean) : BaseGlShaderProgram(hdr, 1) {
+  private class Program(private val lut: IntArray, private val n: Int, private val hdr: Boolean, private val rgb: FloatArray?) :
+    BaseGlShaderProgram(hdr || rgb != null, 1) {
     private val program: GlProgram
-    private val lutTex = IntArray(1)
+    private val lutTex = IntArray(2)
     init {
       val vs = """
         attribute vec4 aFramePosition;
@@ -75,20 +108,30 @@ class HdrGradeEffect(private val lut: IntArray, private val n: Int = Grading.LUT
         varying vec2 vUv;
         uniform sampler2D uTex;
         uniform sampler2D uLut;
+        uniform sampler2D uLutLo;
         uniform float uHdr;
+        uniform float uHi;
         const float N = ${n}.0;
         ${HdrGl.CODEC}
         vec3 lutAt(vec3 c){
           c = clamp(c, 0.0, 1.0) * (N - 1.0);
           float r0 = floor(c.r); float r1 = min(r0 + 1.0, N - 1.0); float f = c.r - r0;
           float y = (c.g + 0.5) / N;
-          vec3 a = texture2D(uLut, vec2((r0 * N + c.b + 0.5) / (N * N), y)).rgb;
-          vec3 b = texture2D(uLut, vec2((r1 * N + c.b + 0.5) / (N * N), y)).rgb;
+          vec2 pa = vec2((r0 * N + c.b + 0.5) / (N * N), y); vec2 pb = vec2((r1 * N + c.b + 0.5) / (N * N), y);
+          vec3 a = texture2D(uLut, pa).rgb;
+          vec3 b = texture2D(uLut, pb).rgb;
+          if (uHi > 0.5) {
+            a = (a * 256.0 + texture2D(uLutLo, pa).rgb) * (255.0 / 65535.0);
+            b = (b * 256.0 + texture2D(uLutLo, pb).rgb) * (255.0 / 65535.0);
+          }
           return mix(a, b, f);
         }
+        float dith(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453) + fract(sin(dot(p, vec2(39.346, 11.135))) * 24634.6345) - 1.0; }
         void main(){
           vec3 c = texture2D(uTex, vUv).rgb;
-          gl_FragColor = vec4(uHdr > 0.5 ? hdrDec(lutAt(hdrEnc(c))) : lutAt(c), 1.0);
+          vec3 o = uHdr > 0.5 ? hdrDec(lutAt(hdrEnc(c))) : lutAt(c);
+          if (uHdr < 0.5 && uHi > 0.5) o += dith(gl_FragCoord.xy) / 255.0;  // triangular dither before the 8-bit encoder
+          gl_FragColor = vec4(o, 1.0);
         }
       """
       try {
@@ -100,17 +143,22 @@ class HdrGradeEffect(private val lut: IntArray, private val n: Int = Grading.LUT
     override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
       try {
         program.use()
-        if (lutTex[0] == 0) { GLES20.glGenTextures(1, lutTex, 0); HdrGl.uploadLut(lutTex[0], lut, n) }
+        if (lutTex[0] == 0) {
+          GLES20.glGenTextures(2, lutTex, 0)
+          if (rgb != null) HdrGl.uploadLut16(lutTex[0], lutTex[1], rgb, n) else { HdrGl.uploadLut(lutTex[0], lut, n); HdrGl.uploadLut(lutTex[1], lut, n) }
+        }
         program.setSamplerTexIdUniform("uTex", inputTexId, 0)
         program.setSamplerTexIdUniform("uLut", lutTex[0], 1)
+        program.setSamplerTexIdUniform("uLutLo", lutTex[1], 2)
         program.setFloatUniform("uHdr", if (hdr) 1f else 0f)
+        program.setFloatUniform("uHi", if (rgb != null) 1f else 0f)
         program.bindAttributesAndUniforms()
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
       } catch (e: GlUtil.GlException) { throw VideoFrameProcessingException(e, presentationTimeUs) }
     }
     override fun release() {
       super.release()
-      if (lutTex[0] != 0) GLES20.glDeleteTextures(1, lutTex, 0)
+      if (lutTex[0] != 0) GLES20.glDeleteTextures(2, lutTex, 0)
       try { program.delete() } catch (e: GlUtil.GlException) { throw VideoFrameProcessingException(e) }
     }
   }

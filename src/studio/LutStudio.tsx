@@ -11,7 +11,8 @@ import {theme} from '../theme';
 import {Btn, CloseButton, Segmented, Sheet, ui} from '../components/ui';
 import {logProfileFor} from '../camera/mediaMeta';
 import {CINEMA_LOG_PROFILES} from '../camera/logProfiles';
-import {Studio, StudioPreview, type LibraryLut, type MediaProbe} from './StudioNative';
+import {Studio, StudioPreview, type LibraryLut, type MediaProbe, type ThumbVariant} from './StudioNative';
+import {sampleImageUri, usePreviews} from './samplePreviews';
 import {
   BUILTIN_LOOKS, COMP_LABEL, DEFAULT_GRADE, FILM_PRESETS, HSL_BANDS, INPUTS, MAX_MASKS, TOOL_GROUPS, cloneGrade, gradeJson, lutPayload,
   newComp, newImageComp, newMask, normalizeGrade, TOOL_INFO, type CompKind, type Grade, type LutRef, type Mask, type MaskComp, type ToolId,
@@ -114,6 +115,17 @@ function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLo
   const [toast, setToast] = useState<string | null>(null);
   const [confirmDel, setConfirmDel] = useState<LibraryLut | null>(null);
   const [groupSheet, setGroupSheet] = useState<GradeGroup | null>(null);
+  // LUT library previews: every LUT, saved look, built-in look and film preset on the sample photo.
+  const libVariants = useMemo<ThumbVariant[]>(() => [
+    ...library.map(l => ({key: `f:${l.id}`, lut: JSON.stringify({kind: 'file', id: l.id, intensity: 1})})),
+    ...looks.map(l => ({key: `l:${l.id}`, grade: gradeJson({...cloneGrade(l.grade), input: 'none'})})),
+    ...BUILTIN_LOOKS.map(b => ({key: `b:${b.id}`, lut: JSON.stringify(lutPayload({kind: 'builtin', id: b.id, name: b.name, intensity: 1}))})),
+    ...FILM_PRESETS.map(p => ({key: `p:${p.id}`, grade: gradeJson(p.apply(cloneGrade(DEFAULT_GRADE)))})),
+  ], [library, looks]);
+  const libThumbs = usePreviews(libVariants, `lib:${library.map(l => l.id).join(',')}|${looks.map(l => l.id).join(',')}`, {enabled: tab === 'luts'});
+  const trySample = useCallback(() => {
+    sampleImageUri().then(uri => uri && onOpen({uri, isVideo: false, name: 'Sample photo'}));
+  }, [onOpen]);
   const [batchItems, setBatchItems] = useState<CapturedMedia[] | null>(null);
   const flash = (m: string) => { setToast(m); setTimeout(() => setToast(null), 2400); };
 
@@ -210,15 +222,16 @@ function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLo
       ) : (
         <ScrollView contentContainerStyle={{paddingHorizontal: 14, paddingBottom: 60, gap: 10}}>
           <View style={{flexDirection: 'row', gap: 8}}>
-            <Btn grow variant="primary" label="Import .cube" onPress={() => importLut('cube')} />
+            <Btn grow variant="primary" label="Import .cube / DCTL" onPress={() => importLut('cube')} />
             <Btn grow label="Import HaldCLUT" onPress={() => importLut('hald')} />
           </View>
-          <Text style={st.hint}>.cube (3D or 1D, any size up to 129) and HaldCLUT images. Stored privately in the app.</Text>
+          <Text style={st.hint}>.cube (3D or 1D, any size up to 129), HaldCLUT images and colour DCTLs (DaVinci Resolve scripts; their slider defaults are used and they are baked to a 33³ LUT). Stored privately in the app.</Text>
           <Text style={[ui.section, {marginTop: 6}]}>MY LUTS</Text>
           {library.length === 0 && <Text style={st.emptySmall}>No LUTs imported yet.</Text>}
           {library.map(l => (
             <View key={l.id} style={st.lutRow}>
-              <View style={st.lutBadge}><Text style={st.lutBadgeText}>{l.source === 'hald' ? 'HALD' : l.source === 'studio' ? 'LOOK' : 'CUBE'}</Text></View>
+              <View style={st.lutThumb}>{libThumbs[`f:${l.id}`] && <Image source={{uri: libThumbs[`f:${l.id}`]}} style={StyleSheet.absoluteFill} fadeDuration={0} />}</View>
+              <View style={st.lutBadge}><Text style={st.lutBadgeText}>{l.source === 'hald' ? 'HALD' : l.source === 'studio' ? 'LOOK' : l.source === 'dctl' ? 'DCTL' : 'CUBE'}</Text></View>
               <View style={{flex: 1}}>
                 <Text style={st.lutName} numberOfLines={1}>{l.name}</Text>
                 <Text style={st.lutMeta}>{l.size}×{l.size}×{l.size}</Text>
@@ -230,6 +243,7 @@ function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLo
           {looks.length === 0 && <Text style={st.emptySmall}>Save a grade as a look from the editor (Effects, My looks).</Text>}
           {looks.map(l => (
             <View key={l.id} style={st.lutRow}>
+              <View style={st.lutThumb}>{libThumbs[`l:${l.id}`] && <Image source={{uri: libThumbs[`l:${l.id}`]}} style={StyleSheet.absoluteFill} fadeDuration={0} />}</View>
               <View style={[st.lutBadge, {backgroundColor: theme.accent + '30'}]}><Text style={[st.lutBadgeText, {color: theme.accent}]}>LOOK</Text></View>
               <Text style={[st.lutName, {flex: 1}]} numberOfLines={1}>{l.name}</Text>
               <Btn label="Export .cube" onPress={() => Studio.exportCube(gradeJson(l.grade), l.name).then(p => flash(`Saved to ${p}`)).catch(e => flash(e?.message ?? 'Failed'))} />
@@ -237,7 +251,22 @@ function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLo
             </View>
           ))}
           <Text style={[ui.section, {marginTop: 10}]}>BUILT-IN</Text>
-          <Text style={st.emptySmall}>{BUILTIN_LOOKS.length} looks, {FILM_PRESETS.length} film presets and {INPUTS.length - 1} LOG → Rec.709 transforms are built in.</Text>
+          <Text style={st.emptySmall}>{BUILTIN_LOOKS.length} looks, {FILM_PRESETS.length} film presets and {INPUTS.length - 1} LOG → Rec.709 transforms are built in. Shown on a sample photo; tap one to try it.</Text>
+          <View style={st.presetGrid}>
+            {BUILTIN_LOOKS.map(b => (
+              <Pressable key={b.id} style={st.sampleCard} onPress={trySample} accessibilityRole="button" accessibilityLabel={`${b.name}: try on the sample photo`}>
+                <View style={st.presetImg}>{libThumbs[`b:${b.id}`] ? <Image source={{uri: libThumbs[`b:${b.id}`]}} style={StyleSheet.absoluteFill} fadeDuration={0} /> : <ActivityIndicator color={theme.textFaint} />}</View>
+                <Text style={st.presetName} numberOfLines={1}>{b.name}</Text>
+              </Pressable>
+            ))}
+            {FILM_PRESETS.map(p => (
+              <Pressable key={p.id} style={st.sampleCard} onPress={trySample} accessibilityRole="button" accessibilityLabel={`${p.name}: try on the sample photo`}>
+                <View style={st.presetImg}>{libThumbs[`p:${p.id}`] ? <Image source={{uri: libThumbs[`p:${p.id}`]}} style={StyleSheet.absoluteFill} fadeDuration={0} /> : <ActivityIndicator color={theme.textFaint} />}</View>
+                <Text style={st.presetName} numberOfLines={1}>{p.name}</Text>
+              </Pressable>
+            ))}
+          </View>
+          <Btn label="Open the sample photo in the editor" onPress={trySample} />
         </ScrollView>
       )}
 
@@ -554,7 +583,21 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
             <Icon name="info" size={14} color={theme.textDim} />
             <Text style={st.infoRowText}>About {toolLabel(tool)}</Text>
           </Pressable>
-          {tool === 'cst' && <InputPanel value={grade.input} onPick={v => apply(g => ({...g, input: v}))} />}
+          {tool === 'cst' && <>
+            <InputPanel value={grade.input} onPick={v => apply(g => ({...g, input: v}))} />
+            <Text style={[ui.section, {marginTop: 12}]}>DISPLAY TRANSFORM</Text>
+            <Segmented value={grade.tone} onChange={v => apply(g => ({...g, tone: v}))}
+              options={[{value: 'filmic', label: 'Filmic'}, {value: 'neutral', label: 'Neutral'}, {value: 'clip', label: 'Clip'}]} />
+            <Text style={st.hint}>How LOG highlights are rolled off to the screen. Filmic: contrasty, cinema-like. Neutral: flatter, keeps more highlight detail. Clip: no roll-off.</Text>
+            <Text style={[ui.section, {marginTop: 10}]}>GAMUT MAPPING</Text>
+            <Segmented value={grade.gamutMap} onChange={v => apply(g => ({...g, gamutMap: v}))}
+              options={[{value: 'soft', label: 'Soft'}, {value: 'clip', label: 'Clip'}]} />
+            <Text style={st.hint}>Colours a LOG camera records outside Rec.709 (neon, stage lights, saturated flowers). Soft keeps their hue; Clip can shift it.</Text>
+            <View style={st.srcRow}>
+              <Text style={st.srcLabel}>WORKING / OUTPUT</Text>
+              <Text style={st.srcValue}>Rec.709 · sRGB for SDR exports · BT.2020 HLG for HDR exports</Text>
+            </View>
+          </>}
           {tool === 'lut' && <LutPanel media={media} grade={grade} library={library} apply={apply} live={live} commit={commit}
             onImported={onLibraryChanged} flash={flash} />}
           {tool === 'light' && <>
@@ -578,26 +621,41 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
           {tool === 'masks' && <MasksPanel masks={masks} sel={maskSel} setSel={i => { setMaskSel(i); setCompSel(0); }} compSel={compSel} setCompSel={setCompSel}
             showMask={showMask} setShowMask={setShowMask} apply={apply} update={updateMask} commit={commit} painting={painting} setPainting={setPainting}
             brush={brush} setBrush={setBrush} isVideo={media.isVideo} frameMs={pos.positionMs} live={live} />}
-          {tool === 'filmlooks' && <View style={st.presetGrid}>
-            {FILM_PRESETS.map(p => (
-              <Pressable key={p.id} style={st.presetCard} onPress={() => { apply(g => p.apply({...g, fx: {...g.fx}})); flash(p.name); }}>
-                <Text style={st.presetName}>{p.name}</Text>
-                <Text style={st.presetNote}>{p.note}</Text>
-              </Pressable>
-            ))}
-          </View>}
+          {tool === 'filmlooks' && <FilmLooksGrid media={media} grade={grade} onPick={p => { apply(g => p.apply({...g, fx: {...g.fx}})); flash(p.name); }} />}
           {tool === 'film' && <>
             {S('3-Strip', 'technicolor', {min: 0, max: 1})}
             {S('Film satur.', 'filmSat')}
             {S('Fade', 'fade', {min: 0, max: 1})}
           </>}
-          {tool === 'grain' && <>{FX('Amount', 'grain')}{FX('Size', 'grainSize', {min: 0.5, max: 3, def: 1, format: v => v.toFixed(1)})}</>}
+          {tool === 'grain' && <>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{gap: 6, paddingBottom: 4}}>
+              {GRAIN_STOCKS.map(s => (
+                <Pressable key={s.name} style={st.grainChip} accessibilityRole="button" accessibilityLabel={`${s.name} grain`}
+                  onPress={() => { apply(g => ({...g, fx: {...g.fx, ...s.fx}})); flash(`${s.name} grain`); }}>
+                  <Text style={st.grainChipText}>{s.name}</Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+            {FX('Amount', 'grain')}{FX('Size', 'grainSize', {min: 0.5, max: 3, def: 1, format: v => v.toFixed(1)})}
+            {FX('Emulsion', 'grainRough', {def: 0.6})}{FX('Colour grain', 'grainColor', {def: 0.2})}
+          </>}
           {tool === 'halation' && <>{FX('Halation', 'halation')}{FX('Bloom', 'bloom')}</>}
-          {tool === 'lens' && <>{FX('Chromatic ab.', 'ca', {max: 2})}{FX('Distortion', 'distort', {min: -1, max: 1})}</>}
+          {tool === 'lens' && <>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{gap: 6, paddingBottom: 4}}>
+              {LENS_LOOKS.map(s => (
+                <Pressable key={s.name} style={st.grainChip} accessibilityRole="button" accessibilityLabel={`${s.name} lens look`}
+                  onPress={() => { apply(g => ({...g, fx: {...g.fx, ...s.fx}})); flash(`${s.name} lens`); }}>
+                  <Text style={st.grainChipText}>{s.name}</Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+            {FX('Chromatic ab.', 'ca', {max: 2})}{FX('Distortion', 'distort', {min: -1, max: 1})}
+            {FX('Softness', 'soft')}{FX('Glow', 'glow')}{FX('Halation', 'halation')}{FX('Vignette', 'vignette', {min: -1, max: 1})}
+          </>}
           {tool === 'glow' && <>{FX('Glow', 'glow')}{FX('Softness', 'soft')}</>}
           {tool === 'vhs' && FX('Tape (VHS)', 'vhs')}
           {tool === 'vignette' && FX('Vignette', 'vignette', {min: -1, max: 1})}
-          {tool === 'presets' && <LooksPanel grade={grade} looks={looks} onLooksChanged={onLooksChanged} apply={apply} flash={flash}
+          {tool === 'presets' && <LooksPanel media={media} grade={grade} looks={looks} onLooksChanged={onLooksChanged} apply={apply} flash={flash}
             onLibraryChanged={onLibraryChanged} />}
           <Pressable onPress={() => apply(() => ({...cloneGrade(DEFAULT_GRADE), input: grade.input}))} style={st.resetAll}>
             <Text style={st.resetAllText}>Reset all (keep input)</Text>
@@ -641,7 +699,7 @@ function toolChanged(g: Grade, t: ToolId): boolean {
   const d = DEFAULT_GRADE;
   const ne = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify(b);
   switch (t) {
-    case 'cst': return g.input !== d.input;
+    case 'cst': return g.input !== d.input || g.tone !== d.tone || g.gamutMap !== d.gamutMap;
     case 'lut': return !!g.lut || !!g.lut2;
     case 'light': return [g.exposure, g.contrast, g.highlights, g.shadows, g.whites, g.blacks].some(v => v !== 0);
     case 'wb': return [g.temperature, g.tint, g.saturation, g.vibrance].some(v => v !== 0);
@@ -1098,11 +1156,32 @@ function MasksPanel({masks, sel, setSel, compSel, setCompSel, showMask, setShowM
   );
 }
 
-function LooksPanel({grade, looks, onLooksChanged, apply, flash, onLibraryChanged}: {
-  grade: Grade; looks: SavedLook[]; onLooksChanged: (l: SavedLook[]) => void; apply: (fn: (g: Grade) => Grade) => void;
+/** Film presets, each previewed on the clip being graded (your current grade + the preset, film effects included). */
+function FilmLooksGrid({media, grade, onPick}: {media: Media; grade: Grade; onPick: (p: typeof FILM_PRESETS[number]) => void}) {
+  const variants = useMemo<ThumbVariant[]>(() => FILM_PRESETS.map(p => ({
+    key: p.id, grade: gradeJson(p.apply({...cloneGrade(grade), fx: {...grade.fx, masks: []}})),
+  })), [grade]);
+  const thumbs = usePreviews(variants, `film:${media.uri}:${gradeJson(grade)}`, {uri: media.uri, isVideo: media.isVideo});
+  return (
+    <View style={st.presetGrid}>
+      {FILM_PRESETS.map(p => (
+        <Pressable key={p.id} style={st.presetCard} onPress={() => onPick(p)} accessibilityRole="button" accessibilityLabel={`${p.name} film look`}>
+          <View style={st.presetImg}>{thumbs[p.id] ? <Image source={{uri: thumbs[p.id]}} style={StyleSheet.absoluteFill} fadeDuration={0} /> : <ActivityIndicator color={theme.textFaint} />}</View>
+          <Text style={st.presetName}>{p.name}</Text>
+          <Text style={st.presetNote} numberOfLines={2}>{p.note}</Text>
+        </Pressable>
+      ))}
+    </View>
+  );
+}
+
+function LooksPanel({media, grade, looks, onLooksChanged, apply, flash, onLibraryChanged}: {
+  media: Media; grade: Grade; looks: SavedLook[]; onLooksChanged: (l: SavedLook[]) => void; apply: (fn: (g: Grade) => Grade) => void;
   flash: (m: string) => void; onLibraryChanged: () => void;
 }) {
   const [name, setName] = useState('');
+  const variants = useMemo<ThumbVariant[]>(() => looks.map(l => ({key: l.id, grade: gradeJson({...cloneGrade(l.grade), input: grade.input})})), [looks, grade.input]);
+  const thumbs = usePreviews(variants, `looks:${media.uri}:${grade.input}:${looks.map(l => l.id).join(',')}`, {uri: media.uri, isVideo: media.isVideo});
   return (
     <View style={{gap: 8}}>
       <Text style={st.hint}>Save this grade as a look to reuse on other clips (and in batch export).</Text>
@@ -1116,6 +1195,7 @@ function LooksPanel({grade, looks, onLooksChanged, apply, flash, onLibraryChange
       </View>
       {looks.map(l => (
         <View key={l.id} style={st.lutRow}>
+          <View style={st.lutThumb}>{thumbs[l.id] && <Image source={{uri: thumbs[l.id]}} style={StyleSheet.absoluteFill} fadeDuration={0} />}</View>
           <Text style={[st.lutName, {flex: 1}]} numberOfLines={1}>{l.name}</Text>
           <Btn label="Apply" onPress={() => apply(g => ({...cloneGrade(l.grade), input: g.input}))} />
           <Btn label="As LUT" onPress={() => Studio.saveGradeAsLut(gradeJson(l.grade), l.name).then(() => { onLibraryChanged(); flash('Added to My LUTs'); }).catch(e => flash(e?.message ?? 'Failed'))} />
@@ -1124,6 +1204,26 @@ function LooksPanel({grade, looks, onLooksChanged, apply, flash, onLibraryChange
     </View>
   );
 }
+
+/** Grain starting points (amount, size, clumping, colour). Our own approximations of common film gauges and speeds. */
+const GRAIN_STOCKS: Array<{name: string; fx: Partial<Grade['fx']>}> = [
+  {name: 'Fine 50', fx: {grain: 0.14, grainSize: 0.8, grainRough: 0.45, grainColor: 0.15}},
+  {name: 'Daylight 250', fx: {grain: 0.25, grainSize: 1.0, grainRough: 0.6, grainColor: 0.2}},
+  {name: 'Tungsten 500', fx: {grain: 0.38, grainSize: 1.25, grainRough: 0.7, grainColor: 0.3}},
+  {name: '16 mm', fx: {grain: 0.5, grainSize: 1.7, grainRough: 0.8, grainColor: 0.3}},
+  {name: 'Super 8', fx: {grain: 0.7, grainSize: 2.4, grainRough: 0.9, grainColor: 0.35}},
+  {name: 'Digital', fx: {grain: 0.2, grainSize: 0.7, grainRough: 0, grainColor: 0}},
+];
+
+/** Lens character starting points: each sets the optical effects together. */
+const LENS_LOOKS: Array<{name: string; fx: Partial<Grade['fx']>}> = [
+  {name: 'Clean modern', fx: {ca: 0, distort: 0, soft: 0, glow: 0, halation: 0, vignette: 0.08}},
+  {name: 'Vintage prime', fx: {ca: 0.5, distort: 0.12, soft: 0.22, glow: 0.15, halation: 0.2, vignette: 0.35}},
+  {name: 'Anamorphic', fx: {ca: 0.7, distort: -0.12, soft: 0.1, glow: 0.3, halation: 0.35, vignette: 0.3}},
+  {name: 'Diffusion filter', fx: {ca: 0.1, distort: 0, soft: 0.5, glow: 0.45, halation: 0.15, vignette: 0.1}},
+  {name: 'Cheap zoom', fx: {ca: 1.3, distort: 0.3, soft: 0.12, glow: 0, halation: 0, vignette: 0.25}},
+  {name: 'Wide fisheye', fx: {ca: 0.6, distort: 0.7, soft: 0, glow: 0, halation: 0, vignette: 0.45}},
+];
 
 /* ─────────────────────────── export ─────────────────────────── */
 
@@ -1328,6 +1428,12 @@ const st = StyleSheet.create({
   lutCardName: {color: theme.textDim, fontSize: 10.5, fontWeight: '700', textAlign: 'center', marginTop: 4},
   presetGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
   presetCard: {width: '48%', backgroundColor: theme.surface2, borderRadius: 12, padding: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.lineStrong},
+  grainChip: {paddingHorizontal: 12, paddingVertical: 7, borderRadius: 16, backgroundColor: theme.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.lineStrong},
+  grainChipText: {color: theme.text, fontSize: 12, fontWeight: '700'},
+  presetImg: {width: '100%', aspectRatio: 1.25, borderRadius: 8, overflow: 'hidden', backgroundColor: theme.surface3, marginBottom: 6,
+    alignItems: 'center', justifyContent: 'center'},
+  sampleCard: {width: '31.5%', backgroundColor: theme.surface2, borderRadius: 12, padding: 6, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.lineStrong},
+  lutThumb: {width: 46, height: 37, borderRadius: 6, overflow: 'hidden', backgroundColor: theme.surface2},
   presetName: {color: theme.text, fontSize: 13, fontWeight: '800'},
   presetNote: {color: theme.textFaint, fontSize: 11, marginTop: 3},
   resetAll: {alignSelf: 'center', marginTop: 16, paddingVertical: 8, paddingHorizontal: 14},

@@ -34,7 +34,8 @@ object PostGrade {
   private const val MAX_PHOTO_PIXELS = 26_000_000
 
   /** Photo output: JPEG (keeps Ultra HDR gain map when asked) or lossless PNG. Both are tagged sRGB. */
-  class PhotoOpts(val format: String = "jpeg", val keepHdr: Boolean = true, val quality: Int = 95)
+  /** rgb = the float LUT (16-bit precision path, dithered to 8-bit); null = the 8-bit ARGB table only. */
+  class PhotoOpts(val format: String = "jpeg", val keepHdr: Boolean = true, val quality: Int = 95, val rgb: FloatArray? = null)
 
   /** What the source photo / video is, for the export sheet. */
   fun probe(ctx: Context, src: Uri, isVideo: Boolean): Map<String, Any> {
@@ -67,7 +68,8 @@ object PostGrade {
       resolver.openInputStream(src)?.use { ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL) }
     }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
     try {
-      Grading.applyToBitmap(bmp, lut) { progress(it * (if (post != null) 0.6f else 0.9f)) }
+      val prog = { f: Float -> progress(f * (if (post != null) 0.6f else 0.9f)) }
+      if (opts.rgb != null) Grading.applyFloatToBitmap(bmp, opts.rgb, Grading.LUT_SIZE, prog) else Grading.applyToBitmap(bmp, lut, onProgress = prog)
       post?.let { it(bmp); progress(0.9f) }
       val png = opts.format == "png"
       // Ultra HDR: the original gain map rides along on the graded SDR base (Android 14+ writes it into the JPEG).
@@ -138,7 +140,7 @@ object PostGrade {
   }
 
   /** codec: auto (same as source) / h264 / hevc. keepHdr: 10-bit HDR HEVC out for HDR sources, else tone-mapped SDR. */
-  class VideoOpts(val codec: String = "auto", val keepHdr: Boolean = true)
+  class VideoOpts(val codec: String = "auto", val keepHdr: Boolean = true, val rgb: FloatArray? = null)
 
   /**
    * Must be called on the main thread. fxFor builds the position-based effects (masks, grain…); it runs on the
@@ -165,7 +167,10 @@ object PostGrade {
     val tmp = File(ctx.cacheDir, "grade_${System.nanoTime()}.mp4")
     val encoderSettings = VideoEncoderSettings.Builder().apply { if (bitrate > 0) setBitrate((bitrate * bitrateScale).toInt().coerceAtLeast(2_000_000)) }.build()
     // Media3's LUT effect is SDR-only, so HDR output uses our own LUT shader.
-    val effect: androidx.media3.common.Effect = if (keepHdr) HdrGradeEffect(lut) else SingleColorLut.createFromCube(Grading.toCube(lut))
+    val effect: androidx.media3.common.Effect = when {
+      keepHdr || opts.rgb != null -> HdrGradeEffect(lut, Grading.LUT_SIZE, opts.rgb)
+      else -> SingleColorLut.createFromCube(Grading.toCube(lut))
+    }
     val item = EditedMediaItem.Builder(MediaItem.fromUri(src))
       .setEffects(Effects(emptyList(), listOf(effect) + extraEffects))
       .build()
@@ -209,7 +214,7 @@ object PostGrade {
           if (keepHdr) {
             // This phone could not encode 10-bit HDR: try again as tone-mapped SDR rather than failing.
             MediaLibrary.main.post {
-              gradeVideo(ctx, src, lut, displayName, progress, done, extraEffects, bitrateScale, VideoOpts(opts.codec, keepHdr = false)) {
+              gradeVideo(ctx, src, lut, displayName, progress, done, extraEffects, bitrateScale, VideoOpts(opts.codec, keepHdr = false, rgb = opts.rgb)) {
                 note("$it (this phone could not export HDR)")
               }
             }

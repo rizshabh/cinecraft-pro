@@ -122,6 +122,40 @@ object Grading {
     Array(n) { r -> Array(n) { g -> IntArray(n) { b -> lut[b + n * (g + n * r)] } } }
 
   /** Applies the LUT to a bitmap in place (trilinear), row by row. */
+  /**
+   * Like [applyToBitmap] but with the float LUT (index 3·(r + n·(g + n·b))): no 8-bit rounding inside the table,
+   * and a triangular dither when writing 8-bit pixels so smooth gradients do not band.
+   */
+  fun applyFloatToBitmap(bmp: Bitmap, rgb: FloatArray, n: Int = LUT_SIZE, onProgress: ((Float) -> Unit)? = null) {
+    val w = bmp.width; val h = bmp.height
+    val row = IntArray(w)
+    val scale = (n - 1) / 255f
+    var seed = 0x9E3779B9.toInt()
+    fun rnd(): Float { seed = seed xor (seed shl 13); seed = seed xor (seed ushr 17); seed = seed xor (seed shl 5); return (seed ushr 8) / 16777216f }
+    val nn = n * n
+    for (y in 0 until h) {
+      bmp.getPixels(row, 0, w, 0, y, w, 1)
+      for (x in 0 until w) {
+        val p = row[x]
+        val fr = ((p shr 16) and 0xff) * scale; val fg = ((p shr 8) and 0xff) * scale; val fb = (p and 0xff) * scale
+        val r0 = fr.toInt().coerceAtMost(n - 2); val g0 = fg.toInt().coerceAtMost(n - 2); val b0 = fb.toInt().coerceAtMost(n - 2)
+        val dr = fr - r0; val dg = fg - g0; val db = fb - b0
+        var sr = 0f; var sg = 0f; var sb = 0f
+        for (i in 0..1) for (j in 0..1) for (k in 0..1) {
+          val wgt = (if (i == 0) 1 - dr else dr) * (if (j == 0) 1 - dg else dg) * (if (k == 0) 1 - db else db)
+          if (wgt == 0f) continue
+          val o = 3 * ((r0 + i) + n * (g0 + j) + nn * (b0 + k))
+          sr += rgb[o] * wgt; sg += rgb[o + 1] * wgt; sb += rgb[o + 2] * wgt
+        }
+        val d = rnd() + rnd() - 1f
+        row[x] = (0xff shl 24) or ((sr * 255f + 0.5f + d).toInt().coerceIn(0, 255) shl 16) or
+          ((sg * 255f + 0.5f + d).toInt().coerceIn(0, 255) shl 8) or (sb * 255f + 0.5f + d).toInt().coerceIn(0, 255)
+      }
+      bmp.setPixels(row, 0, w, 0, y, w, 1)
+      if (onProgress != null && y % 64 == 0) onProgress(y / h.toFloat())
+    }
+  }
+
   fun applyToBitmap(bmp: Bitmap, lut: IntArray, n: Int = LUT_SIZE, onProgress: ((Float) -> Unit)? = null) {
     val w = bmp.width; val h = bmp.height
     val row = IntArray(w)

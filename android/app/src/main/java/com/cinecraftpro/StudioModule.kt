@@ -67,7 +67,7 @@ class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJ
   private var thumbBase: Pair<String, Bitmap>? = null
   private fun base(uri: String, isVideo: Boolean): Bitmap {
     thumbBase?.let { if (it.first == uri) return it.second }
-    val max = 220
+    val max = 320
     val u = Uri.parse(uri)
     val bmp: Bitmap = if (isVideo) {
       val r = MediaMetadataRetriever()
@@ -94,11 +94,15 @@ class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJ
 
   /**
    * "Peek" thumbnails: the current photo / video frame through each LUT or look.
-   * variants: [{key, lut, lut2?}] merged into the base grade. Resolves {key: fileUri}.
+   * variants: [{key, lut, lut2?}] merged into the base grade, or [{key, grade}] = a complete grade (film looks,
+   * saved looks). Film effects (grain, halation, glow…) are drawn too, so previews match the export.
+   * Resolves {key: fileUri}. Thumbnails already rendered for the same source and grade are reused.
    */
   @ReactMethod fun thumbs(uri: String, isVideo: Boolean, baseGrade: String, variants: ReadableArray, promise: Promise) {
+    class V(val key: String, val lut: String?, val lut2: String?, val grade: String?)
     val list = (0 until variants.size()).mapNotNull { variants.getMap(it) }.map { m ->
-      Triple(m.getString("key") ?: "", m.getString("lut"), if (m.hasKey("lut2")) m.getString("lut2") else null)
+      V(m.getString("key") ?: "", if (m.hasKey("lut")) m.getString("lut") else null, if (m.hasKey("lut2")) m.getString("lut2") else null,
+        if (m.hasKey("grade")) m.getString("grade") else null)
     }
     thumbExec.execute {
       try {
@@ -107,17 +111,23 @@ class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJ
         val out = Arguments.createMap()
         val baseJ = runCatching { JSONObject(baseGrade) }.getOrElse { JSONObject() }
         val n = 17
-        for ((key, lutJson, lut2Json) in list) {
-          val j = JSONObject(baseJ.toString())
-          if (lutJson != null) j.put("lut", JSONObject(lutJson)) else j.remove("lut")
-          if (lut2Json != null) j.put("lut2", JSONObject(lut2Json))
-          val rgb = GradeEngine.bakeJson(ctx, j.toString(), n)
-          val bmp = src.copy(Bitmap.Config.ARGB_8888, true)
-          Grading.applyToBitmap(bmp, GradeEngine.toArgb(rgb, n), n)
-          val f = File(dir, "t_${(uri + key + j.toString()).hashCode().toUInt()}.jpg")
-          f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 85, it) }
-          bmp.recycle()
-          out.putString(key, "file://${f.absolutePath}")
+        for (v in list) {
+          val j = if (v.grade != null) runCatching { JSONObject(v.grade) }.getOrElse { JSONObject() } else JSONObject(baseJ.toString()).also { j ->
+            if (v.lut != null) j.put("lut", JSONObject(v.lut)) else j.remove("lut")
+            if (v.lut2 != null) j.put("lut2", JSONObject(v.lut2))
+          }
+          j.optJSONObject("fx")?.let { it.remove("showMask"); it.put("masks", JSONArray()) }  // masks are per-photo, not part of a look preview
+          val f = File(dir, "t_${(uri + v.key + j.toString()).hashCode().toUInt()}.jpg")
+          if (!f.exists()) {
+            val rgb = GradeEngine.bakeJson(ctx, j.toString(), n)
+            val bmp = src.copy(Bitmap.Config.ARGB_8888, true)
+            Grading.applyToBitmap(bmp, GradeEngine.toArgb(rgb, n), n)
+            val fx = FxParams(j.optJSONObject("fx"))
+            if (fx.any) StudioFxShader.applyCpu(bmp, fx)
+            f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 88, it) }
+            bmp.recycle()
+          } else f.setLastModified(System.currentTimeMillis())
+          out.putString(v.key, "file://${f.absolutePath}")
         }
         // keep the cache small
         dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(400)?.forEach { it.delete() }
@@ -155,13 +165,14 @@ class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJ
         val j = runCatching { JSONObject(grade) }.getOrElse { JSONObject() }
         j.optJSONObject("fx")?.remove("showMask")
         val fx = FxParams(j.optJSONObject("fx"))
-        val lut = GradeEngine.toArgb(GradeEngine.bakeJson(ctx, j.toString()))
+        val rgb = GradeEngine.bakeJson(ctx, j.toString())
+        val lut = GradeEngine.toArgb(rgb)
         val src = Uri.parse(uri)
         val aspect = mediaAspect(src, isVideo)
         val rasters = if (fx.masks.any { it.active }) StudioGl.rasters(fx, if (isVideo) 768 else 1536, aspect) { m -> subjectFrame(src, isVideo, m.subjectFrameMs)?.let { MaskRaster.personMask(it) } } else emptyList()
         if (!isVideo) {
           val item = PostGrade.gradePhoto(ctx, src, lut, name, { emitProgress(it) }, if (fx.any) ({ b: Bitmap -> StudioFxShader.applyCpu(b, fx, rasters) }) else null,
-            PostGrade.PhotoOpts(format, keepHdr))
+            PostGrade.PhotoOpts(format, keepHdr, rgb = rgb))
           promise.resolve(itemMap(item))
         } else {
           var note: String? = null
@@ -169,7 +180,7 @@ class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJ
             PostGrade.gradeVideo(ctx, src, lut, name, { emitProgress(it) }, { item, err ->
               if (item != null) promise.resolve(itemMap(item).apply { note?.let { putString("note", it) } })
               else promise.reject("EXPORT", err ?: "Export failed.")
-            }, if (fx.any) listOf(StudioFxEffect(fx, rasters)) else emptyList(), scale, PostGrade.VideoOpts(codec, keepHdr)) { note = it }
+            }, if (fx.any) listOf(StudioFxEffect(fx, rasters)) else emptyList(), scale, PostGrade.VideoOpts(codec, keepHdr, rgb)) { note = it }
           }
         }
       } catch (e: Exception) { promise.reject("EXPORT", e.message ?: "Export failed.", e) }
@@ -212,6 +223,20 @@ class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJ
       if (deg == 0) bmp else Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, android.graphics.Matrix().apply { postRotate(deg.toFloat()) }, true)
     }
   }.getOrNull()
+
+  /**
+   * The built-in sample photo used to preview looks and LUTs everywhere in the app (camera look drawer,
+   * LUT library, film looks). Copied once from the APK's assets to a file. Resolves its file:// uri.
+   */
+  @ReactMethod fun sampleImage(promise: Promise) {
+    exec.execute {
+      runCatching {
+        val f = File(ctx.filesDir, "sample_preview_v1.jpg")
+        if (!f.exists() || f.length() == 0L) ctx.assets.open("sample_preview.jpg").use { input -> f.outputStream().use { input.copyTo(it) } }
+        promise.resolve(Uri.fromFile(f).toString())
+      }.onFailure { promise.reject("SAMPLE", it.message ?: "Sample photo missing.", it) }
+    }
+  }
 
   /** What the source is (HDR / transfer / codec / bit depth), so the export sheet can offer the right options. */
   @ReactMethod fun probeMedia(uri: String, isVideo: Boolean, promise: Promise) {
