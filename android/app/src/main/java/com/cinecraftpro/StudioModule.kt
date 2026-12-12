@@ -160,30 +160,78 @@ class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJ
     val codec = (if (payload.hasKey("codec")) payload.getString("codec") else null) ?: "auto"
     val format = (if (payload.hasKey("format")) payload.getString("format") else null) ?: "jpeg"
     val name = MediaLibrary.safeName(payload.getString("name") ?: "CineCraft", payload.getString("label") ?: "Studio")
+    // frameMs ≥ 0 on a video = save that frame as a graded photo (Ultra HDR when the clip is HDR).
+    val frameMs = if (isVideo && payload.hasKey("frameMs")) payload.getDouble("frameMs").toLong() else -1L
     exec.execute {
+      var frameFile: java.io.File? = null
       try {
         val j = runCatching { JSONObject(grade) }.getOrElse { JSONObject() }
         j.optJSONObject("fx")?.remove("showMask")
         val fx = FxParams(j.optJSONObject("fx"))
-        val rgb = GradeEngine.bakeJson(ctx, j.toString())
+        val hdrTools = PostGrade.HdrTools.from(j.optJSONObject("hdr"))
+        var frameNote: String? = null
+        val asPhoto = !isVideo || frameMs >= 0
+        val src = if (frameMs >= 0) {
+          val fr = FrameGrab.grab(ctx, Uri.parse(uri), frameMs)
+          frameFile = fr.file; frameNote = fr.note ?: if (fr.hdr) "Ultra HDR frame" else null
+          Uri.fromFile(fr.file)
+        } else Uri.parse(uri)
+        // Display P3 is a photo option: photos are graded in P3 (display = false); videos stay Rec.709.
+        val p3 = asPhoto && j.optString("outSpace") == "p3"
+        val rgb = GradeEngine.bakeJson(ctx, j.toString(), display = !p3)
         val lut = GradeEngine.toArgb(rgb)
-        val src = Uri.parse(uri)
+        val isVideo = !asPhoto
         val aspect = mediaAspect(src, isVideo)
         val rasters = if (fx.masks.any { it.active }) StudioGl.rasters(fx, if (isVideo) 768 else 1536, aspect) { m -> subjectFrame(src, isVideo, m.subjectFrameMs)?.let { MaskRaster.personMask(it) } } else emptyList()
         if (!isVideo) {
           val item = PostGrade.gradePhoto(ctx, src, lut, name, { emitProgress(it) }, if (fx.any) ({ b: Bitmap -> StudioFxShader.applyCpu(b, fx, rasters) }) else null,
-            PostGrade.PhotoOpts(format, keepHdr, rgb = rgb))
-          promise.resolve(itemMap(item))
+            PostGrade.PhotoOpts(format, keepHdr, rgb = rgb, p3 = p3, hdr = hdrTools))
+          promise.resolve(itemMap(item).apply { frameNote?.let { putString("note", it) } })
         } else {
           var note: String? = null
           MediaLibrary.main.post {
             PostGrade.gradeVideo(ctx, src, lut, name, { emitProgress(it) }, { item, err ->
               if (item != null) promise.resolve(itemMap(item).apply { note?.let { putString("note", it) } })
               else promise.reject("EXPORT", err ?: "Export failed.")
-            }, if (fx.any) listOf(StudioFxEffect(fx, rasters)) else emptyList(), scale, PostGrade.VideoOpts(codec, keepHdr, rgb)) { note = it }
+            }, if (fx.any) listOf(StudioFxEffect(fx, rasters)) else emptyList(), scale, PostGrade.VideoOpts(codec, keepHdr, rgb, hdrTools)) { note = it }
           }
         }
       } catch (e: Exception) { promise.reject("EXPORT", e.message ?: "Export failed.", e) }
+      finally { frameFile?.delete() }
+    }
+  }
+
+  /**
+   * True HDR preview: grades the photo (or the video frame at frameMs) into a ~2 MP Ultra HDR JPEG in the cache, for
+   * [HdrImageViewManager] to show with the screen in HDR mode. Resolves {uri, hdr, note?}. Android 14+.
+   */
+  @ReactMethod fun hdrPreview(payload: ReadableMap, promise: Promise) {
+    if (Build.VERSION.SDK_INT < 34) return promise.reject("HDR_PREVIEW", "HDR preview needs Android 14 or newer.")
+    val uri = payload.getString("uri") ?: return promise.reject("HDR_PREVIEW", "uri missing")
+    val isVideo = payload.hasKey("isVideo") && payload.getBoolean("isVideo")
+    val frameMs = if (payload.hasKey("frameMs")) payload.getDouble("frameMs").toLong() else 0L
+    val grade = payload.getString("grade") ?: "{}"
+    exec.execute {
+      var frameFile: java.io.File? = null
+      try {
+        val j = runCatching { JSONObject(grade) }.getOrElse { JSONObject() }
+        j.optJSONObject("fx")?.remove("showMask")
+        j.put("outSpace", "srgb")
+        val fx = FxParams(j.optJSONObject("fx"))
+        val src = if (isVideo) FrameGrab.grab(ctx, Uri.parse(uri), frameMs, 2048).let { frameFile = it.file; Uri.fromFile(it.file) } else Uri.parse(uri)
+        val rgb = GradeEngine.bakeJson(ctx, j.toString())
+        val dir = java.io.File(ctx.cacheDir, "hdrpreview").apply { mkdirs(); listFiles()?.forEach { it.delete() } }
+        val out = java.io.File(dir, "p_${System.nanoTime()}.jpg")
+        val rasters = if (fx.masks.any { it.active }) StudioGl.rasters(fx, 1024, mediaAspect(src, false)) { m -> subjectFrame(src, false, m.subjectFrameMs)?.let { MaskRaster.personMask(it) } } else emptyList()
+        PostGrade.gradePhoto(ctx, src, GradeEngine.toArgb(rgb), "preview", {}, if (fx.any) ({ b: Bitmap -> StudioFxShader.applyCpu(b, fx, rasters) }) else null,
+          PostGrade.PhotoOpts("jpeg", true, 92, rgb, hdr = PostGrade.HdrTools.from(j.optJSONObject("hdr")), outFile = out, maxPixels = 2_400_000))
+        val hdr = runCatching { BitmapFactory.decodeFile(out.absolutePath)?.let { b -> b.hasGainmap().also { b.recycle() } } }.getOrNull() == true
+        promise.resolve(Arguments.createMap().apply {
+          putString("uri", Uri.fromFile(out).toString()); putBoolean("hdr", hdr)
+          if (!hdr) putString("note", "This picture has no HDR range: it looks the same in HDR.")
+        })
+      } catch (e: Exception) { promise.reject("HDR_PREVIEW", e.message ?: "HDR preview failed.", e) }
+      finally { frameFile?.delete() }
     }
   }
 

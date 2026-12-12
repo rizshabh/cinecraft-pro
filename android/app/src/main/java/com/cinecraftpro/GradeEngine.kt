@@ -24,6 +24,8 @@ object GradeEngine {
     /** Colour management for LOG footage: display transform (filmic / neutral / clip) and gamut mapping (soft / clip). */
     val tone = j.optString("tone", "filmic")
     val gamutSoft = j.optString("gamutMap", "soft") != "clip"
+    /** Working / output colour space for photos: "srgb" (Rec.709 primaries) or "p3" (Display P3, wider). */
+    val outP3 = j.optString("outSpace", "srgb") == "p3"
     val exposure = j.optDouble("exposure", 0.0).toFloat()
     val temperature = j.optDouble("temperature", 0.0).toFloat()
     val tint = j.optDouble("tint", 0.0).toFloat()
@@ -282,9 +284,17 @@ object GradeEngine {
    * Order: input transform → exposure / white balance → look (LUT at intensity) → tone →
    * wheels → curves → HSL mixer → split toning → saturation / vibrance → fade.
    */
-  fun bake(p: Params, look: Look?, n: Int = N, look2: Look? = null): FloatArray {
+  /**
+   * @param display true when the table is applied to sRGB pixels and shown on an sRGB screen (preview, thumbnails,
+   *   video export, .cube files). With a Display P3 grade it then converts sRGB in → P3 working values → sRGB out.
+   *   false = the photo export path, whose pixels are already P3 and stay P3 (tagged Display P3 when saved).
+   */
+  fun bake(p: Params, look: Look?, n: Int = N, look2: Look? = null, display: Boolean = true): FloatArray {
     val inp = inputOf(p.input)
-    val gamut = inp?.let { GAMUTS[it.second] }
+    val camGamut = inp?.let { GAMUTS[it.second] }
+    val gamut = if (inp != null && p.outP3) mul3(M709_TO_P3, camGamut ?: ID3) else camGamut
+    val srgbInToP3 = p.outP3 && inp == null && display
+    val p3OutToSrgb = p.outP3 && display
     val out = FloatArray(n * n * n * 3)
     val c = FloatArray(3); val t = FloatArray(3); val hsv = FloatArray(3)
     val expGain = 2.0.pow(p.exposure.toDouble()).toFloat()
@@ -311,7 +321,10 @@ object GradeEngine {
           // shifts their hue. Soft gamut mapping pulls them back in smoothly instead.
           if (p.gamutSoft) compressGamut(c)
         }
-      } else for (k in 0..2) c[k] = srgbDecode(c[k])
+      } else {
+        for (k in 0..2) c[k] = srgbDecode(c[k])
+        if (srgbInToP3) apply3(M709_TO_P3, c)
+      }
 
       // 2. exposure + white balance in linear light
       c[0] *= expGain * wbR; c[1] *= expGain * wbG; c[2] *= expGain * wbB
@@ -437,17 +450,32 @@ object GradeEngine {
       // 10. fade (lifted blacks, softened whites)
       if (p.fade > 0f) for (i in 0..2) c[i] = c[i] * (1f - p.fade * 0.18f) + p.fade * 0.09f
 
+      if (p3OutToSrgb) {
+        for (k in 0..2) c[k] = srgbDecode(c[k].coerceIn(0f, 1f))
+        apply3(M_P3_TO_709, c)
+        for (k in 0..2) c[k] = srgbEncode(c[k].coerceIn(0f, 1f))
+      }
       val o = 3 * (ri + n * (gi + n * bi))
       out[o] = c[0].coerceIn(0f, 1f); out[o + 1] = c[1].coerceIn(0f, 1f); out[o + 2] = c[2].coerceIn(0f, 1f)
     }
     return out
   }
 
-  /** Bakes a grade JSON string (as sent from JS). */
-  fun bakeJson(ctx: android.content.Context, json: String, n: Int = N): FloatArray {
+  /** Bakes a grade JSON string (as sent from JS). See [bake] for `display`. */
+  fun bakeJson(ctx: android.content.Context, json: String, n: Int = N, display: Boolean = true): FloatArray {
     val p = Params(runCatching { JSONObject(json) }.getOrElse { JSONObject() })
     val loader = { id: String -> LutLibrary.load(ctx, id) }
-    return bake(p, lookFrom(p, loader), n, look2From(p, loader))
+    return bake(p, lookFrom(p, loader), n, look2From(p, loader), display)
+  }
+
+  // Linear-light primaries conversions (D65), row-major.
+  private val ID3 = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+  private val M709_TO_P3 = floatArrayOf(0.8225f, 0.1774f, 0f, 0.0332f, 0.9669f, 0f, 0.0171f, 0.0724f, 0.9108f)
+  private val M_P3_TO_709 = floatArrayOf(1.2249f, -0.2247f, 0f, -0.0420f, 1.0419f, 0f, -0.0197f, -0.0786f, 1.0979f)
+  private fun mul3(a: FloatArray, b: FloatArray) = FloatArray(9) { i -> val r = i / 3; val c = i % 3; a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c] }
+  private fun apply3(m: FloatArray, c: FloatArray) {
+    val r = m[0] * c[0] + m[1] * c[1] + m[2] * c[2]; val g = m[3] * c[0] + m[4] * c[1] + m[5] * c[2]; val b = m[6] * c[0] + m[7] * c[1] + m[8] * c[2]
+    c[0] = r; c[1] = g; c[2] = b
   }
 
   private fun mixf(a: Float, b: Float, t: Float) = a + (b - a) * t

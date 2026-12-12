@@ -90,10 +90,12 @@ object HdrGl {
  * do not band.
  */
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
-class HdrGradeEffect(private val lut: IntArray, private val n: Int = Grading.LUT_SIZE, private val rgb: FloatArray? = null) : GlEffect {
-  override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram = Program(lut, n, useHdr, rgb)
+class HdrGradeEffect(private val lut: IntArray, private val n: Int = Grading.LUT_SIZE, private val rgb: FloatArray? = null,
+                     private val tools: PostGrade.HdrTools = PostGrade.HdrTools()) : GlEffect {
+  override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram = Program(lut, n, useHdr, rgb, tools)
 
-  private class Program(private val lut: IntArray, private val n: Int, private val hdr: Boolean, private val rgb: FloatArray?) :
+  private class Program(private val lut: IntArray, private val n: Int, private val hdr: Boolean, private val rgb: FloatArray?,
+                        private val tools: PostGrade.HdrTools) :
     BaseGlShaderProgram(hdr || rgb != null, 1) {
     private val program: GlProgram
     private val lutTex = IntArray(2)
@@ -111,6 +113,20 @@ class HdrGradeEffect(private val lut: IntArray, private val n: Int = Grading.LUT
         uniform sampler2D uLutLo;
         uniform float uHdr;
         uniform float uHi;
+        uniform float uHdrHi; uniform float uHdrSat; uniform float uHdrPeak;
+        // HDR-only grading in linear BT.2020 (1.0 = 1000-nit peak, 0.203 = SDR white): brighten / dim the range above
+        // SDR white, change highlight saturation, and roll highlights off below a chosen peak.
+        vec3 hdrTools(vec3 c){
+          const float W = 0.203;
+          float L = dot(c, vec3(0.2627, 0.6780, 0.0593));
+          if (L <= W) return c;
+          float Ln = W + (L - W) * exp2(uHdrHi * 1.5);
+          float P = max(uHdrPeak, W + 0.01); float knee = W + (P - W) * 0.7;
+          if (Ln > knee) Ln = knee + (P - knee) * (1.0 - exp(-(Ln - knee) / (P - knee)));
+          vec3 o = c * (Ln / L);
+          float w = smoothstep(W, 1.0, L);
+          return max(vec3(Ln) + (o - vec3(Ln)) * (1.0 + uHdrSat * w), 0.0);
+        }
         const float N = ${n}.0;
         ${HdrGl.CODEC}
         vec3 lutAt(vec3 c){
@@ -129,7 +145,7 @@ class HdrGradeEffect(private val lut: IntArray, private val n: Int = Grading.LUT
         float dith(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453) + fract(sin(dot(p, vec2(39.346, 11.135))) * 24634.6345) - 1.0; }
         void main(){
           vec3 c = texture2D(uTex, vUv).rgb;
-          vec3 o = uHdr > 0.5 ? hdrDec(lutAt(hdrEnc(c))) : lutAt(c);
+          vec3 o = uHdr > 0.5 ? hdrTools(hdrDec(lutAt(hdrEnc(c)))) : lutAt(c);
           if (uHdr < 0.5 && uHi > 0.5) o += dith(gl_FragCoord.xy) / 255.0;  // triangular dither before the 8-bit encoder
           gl_FragColor = vec4(o, 1.0);
         }
@@ -152,6 +168,9 @@ class HdrGradeEffect(private val lut: IntArray, private val n: Int = Grading.LUT
         program.setSamplerTexIdUniform("uLutLo", lutTex[1], 2)
         program.setFloatUniform("uHdr", if (hdr) 1f else 0f)
         program.setFloatUniform("uHi", if (rgb != null) 1f else 0f)
+        program.setFloatUniform("uHdrHi", tools.highlights)
+        program.setFloatUniform("uHdrSat", tools.sat)
+        program.setFloatUniform("uHdrPeak", tools.peak / 1000f)
         program.bindAttributesAndUniforms()
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
       } catch (e: GlUtil.GlException) { throw VideoFrameProcessingException(e, presentationTimeUs) }

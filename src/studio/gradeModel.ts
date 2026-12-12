@@ -37,6 +37,10 @@ export interface Grade {
   tone: 'filmic' | 'neutral' | 'clip';
   /** How colours outside Rec.709 are brought in. */
   gamutMap: 'soft' | 'clip';
+  /** Photo working / output colour space. Display P3 is wider than sRGB (videos always use Rec.709). */
+  outSpace: 'srgb' | 'p3';
+  /** HDR-only controls, used by HDR video and Ultra HDR photo exports (and the HDR preview). */
+  hdr: {highlights: number; sat: number; peak: number};
   exposure: number; temperature: number; tint: number;
   contrast: number; highlights: number; shadows: number; whites: number; blacks: number;
   saturation: number; vibrance: number; fade: number;
@@ -58,6 +62,8 @@ export const DEFAULT_GRADE: Grade = {
   input: 'standard',
   tone: 'filmic',
   gamutMap: 'soft',
+  outSpace: 'srgb',
+  hdr: {highlights: 0, sat: 0, peak: 1000},
   exposure: 0, temperature: 0, tint: 0,
   contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0,
   saturation: 0, vibrance: 0, fade: 0,
@@ -99,6 +105,7 @@ export const COMP_LABEL: Record<CompKind, string> = {
 export function normalizeGrade(g: any): Grade {
   const out: Grade = {...cloneGrade(DEFAULT_GRADE), ...(g ?? {})};
   out.fx = {...DEFAULT_GRADE.fx, ...(g?.fx ?? {})};
+  out.hdr = {...DEFAULT_GRADE.hdr, ...(g?.hdr ?? {})};
   out.fx.masks = (out.fx.masks ?? []).slice(0, MAX_MASKS).map((m: any, i: number) => {
     if (m && Array.isArray(m.comps)) return {...newMask('brush', i), ...m, comps: m.comps.map((c: any) => ({...newComp(c.kind), ...c}))};
     const old = m ?? {};
@@ -223,7 +230,7 @@ export const FILM_PRESETS: Array<{id: string; name: string; note: string; apply:
 
 /** Tool sections, grouped like a desktop grading app: Colour / Film / Effects. */
 export type ToolId =
-  | 'cst' | 'lut' | 'light' | 'wb' | 'wheels' | 'curves' | 'hsl' | 'qualifier' | 'split' | 'masks'
+  | 'cst' | 'hdr' | 'lut' | 'light' | 'wb' | 'wheels' | 'curves' | 'hsl' | 'qualifier' | 'split' | 'masks'
   | 'filmlooks' | 'film' | 'grain' | 'halation'
   | 'lens' | 'glow' | 'vhs' | 'vignette' | 'presets';
 
@@ -231,7 +238,7 @@ export const TOOL_GROUPS: Array<{id: string; label: string; tools: Array<{id: To
   {id: 'color', label: 'Colour', tools: [
     {id: 'cst', label: 'Colour mgmt'}, {id: 'lut', label: 'LUTs'}, {id: 'light', label: 'Light'}, {id: 'wb', label: 'White bal.'},
     {id: 'wheels', label: 'Wheels'}, {id: 'curves', label: 'Curves'}, {id: 'hsl', label: 'HSL'},
-    {id: 'qualifier', label: 'Qualifier'}, {id: 'split', label: 'Split tone'}, {id: 'masks', label: 'Masks'},
+    {id: 'qualifier', label: 'Qualifier'}, {id: 'split', label: 'Split tone'}, {id: 'masks', label: 'Masks'}, {id: 'hdr', label: 'HDR'},
   ]},
   {id: 'film', label: 'Film', tools: [
     {id: 'filmlooks', label: 'Film looks'}, {id: 'film', label: 'Film colour'}, {id: 'grain', label: 'Grain'}, {id: 'halation', label: 'Halation'},
@@ -256,6 +263,8 @@ export const TOOL_INFO: Record<ToolId, {what: string; tip: string}> = {
     tip: 'Small moves go a long way. A classic look is cool lift with warm gain.'},
   curves: {what: 'Tone curves give precise control of contrast and colour at every brightness level. The white curve changes brightness; red, green and blue curves change each channel.',
     tip: 'A gentle S-shape adds contrast. Raising the left end fades the blacks for a film look.'},
+  hdr: {what: 'Grades the extra brightness of HDR video and Ultra HDR photos (the part above normal white). Highlights makes that range brighter or calmer, Highlight colour changes its saturation (HDR video), and Peak limits how bright highlights may get. Use "View in HDR" to see the result on this screen in real HDR.',
+    tip: 'Only HDR sources have this range. Normal photos and SDR video are not changed by these sliders.'},
   hsl: {what: 'Change one colour family at a time: its hue (shift it), saturation (strength) and luminance (brightness).',
     tip: 'Pull orange towards red and lower blue saturation for natural-looking skin and skies.'},
   qualifier: {what: 'Selects pixels by colour, saturation and brightness, then corrects only those, like a secondary qualifier in pro software.',

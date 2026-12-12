@@ -11,7 +11,7 @@ import {theme} from '../theme';
 import {Btn, CloseButton, Segmented, Sheet, ui} from '../components/ui';
 import {logProfileFor} from '../camera/mediaMeta';
 import {CINEMA_LOG_PROFILES} from '../camera/logProfiles';
-import {Studio, StudioPreview, type LibraryLut, type MediaProbe, type ThumbVariant} from './StudioNative';
+import {HdrImage, Studio, StudioPreview, type LibraryLut, type MediaProbe, type ThumbVariant} from './StudioNative';
 import {sampleImageUri, usePreviews} from './samplePreviews';
 import {
   BUILTIN_LOOKS, COMP_LABEL, DEFAULT_GRADE, FILM_PRESETS, HSL_BANDS, INPUTS, MAX_MASKS, TOOL_GROUPS, cloneGrade, gradeJson, lutPayload,
@@ -405,6 +405,7 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
   const [maskSel, setMaskSel] = useState(0);
   const [showMask, setShowMask] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [hdrOpen, setHdrOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const flash = useCallback((m: string) => { setToast(m); setTimeout(() => setToast(null), 2400); }, []);
 
@@ -593,10 +594,24 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
             <Segmented value={grade.gamutMap} onChange={v => apply(g => ({...g, gamutMap: v}))}
               options={[{value: 'soft', label: 'Soft'}, {value: 'clip', label: 'Clip'}]} />
             <Text style={st.hint}>Colours a LOG camera records outside Rec.709 (neon, stage lights, saturated flowers). Soft keeps their hue; Clip can shift it.</Text>
+            <Text style={[ui.section, {marginTop: 10}]}>PHOTO COLOUR SPACE</Text>
+            <Segmented value={grade.outSpace} onChange={v => apply(g => ({...g, outSpace: v}))}
+              options={[{value: 'srgb', label: 'sRGB'}, {value: 'p3', label: 'Display P3'}]} />
+            <Text style={st.hint}>Display P3 grades and saves photos in the wider colour space of modern phone, tablet and laptop screens: deeper reds, greens and oranges, especially from LOG or P3 photos. The preview shows them as sRGB. Videos always use Rec.709.</Text>
             <View style={st.srcRow}>
               <Text style={st.srcLabel}>WORKING / OUTPUT</Text>
-              <Text style={st.srcValue}>Rec.709 · sRGB for SDR exports · BT.2020 HLG for HDR exports</Text>
+              <Text style={st.srcValue}>{grade.outSpace === 'p3' ? 'Photos: Display P3' : 'Photos: sRGB'} · SDR video: Rec.709 · HDR: BT.2020 HLG</Text>
             </View>
+          </>}
+          {tool === 'hdr' && <>
+            <Slider label="Highlights" value={grade.hdr.highlights} min={-1} max={1} def={0}
+              onChange={v => live(g => ({...g, hdr: {...g.hdr, highlights: v}}))} onEnd={commit} />
+            <Slider label="Highlight colour" value={grade.hdr.sat} min={-1} max={1} def={0}
+              onChange={v => live(g => ({...g, hdr: {...g.hdr, sat: v}}))} onEnd={commit} />
+            <Slider label="Peak" value={grade.hdr.peak} min={300} max={1000} def={1000} format={v => `${Math.round(v)} nits`}
+              onChange={v => live(g => ({...g, hdr: {...g.hdr, peak: v}}))} onEnd={commit} />
+            <Btn variant="primary" label="View in HDR" onPress={() => setHdrOpen(true)} />
+            <Text style={st.hint}>The editor preview is SDR. "View in HDR" renders this {media.isVideo ? 'frame' : 'photo'} with the full grade as Ultra HDR and shows it in real HDR on an HDR screen (Android 14+).</Text>
           </>}
           {tool === 'lut' && <LutPanel media={media} grade={grade} library={library} apply={apply} live={live} commit={commit}
             onImported={onLibraryChanged} flash={flash} />}
@@ -674,7 +689,8 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
         </View>
       </Sheet>
       <ExportSheet visible={exportOpen} onClose={() => setExportOpen(false)} media={media} grade={grade} flash={flash}
-        onLibraryChanged={onLibraryChanged} />
+        onLibraryChanged={onLibraryChanged} frameMs={pos.positionMs} />
+      <HdrPreviewModal visible={hdrOpen} onClose={() => setHdrOpen(false)} media={media} grade={grade} frameMs={pos.positionMs} />
       {toast && <View style={st.toast} pointerEvents="none"><Text style={st.toastText}>{toast}</Text></View>}
     </View>
   );
@@ -689,7 +705,7 @@ const HSL_HUES = [0, 30, 60, 120, 180, 225, 275, 320];
 const toolLabel = (id: ToolId) => TOOL_GROUPS.flatMap(g => g.tools).find(t => t.id === id)?.label ?? '';
 
 const TOOL_ICONS: Record<ToolId, IconName> = {
-  cst: 'aperture', lut: 'layers', light: 'sun', wb: 'thermometer', wheels: 'gauge', curves: 'spline', hsl: 'droplet',
+  cst: 'aperture', hdr: 'zap', lut: 'layers', light: 'sun', wb: 'thermometer', wheels: 'gauge', curves: 'spline', hsl: 'droplet',
   qualifier: 'pipette', split: 'contrast', masks: 'square-dashed', filmlooks: 'film', film: 'swatch-book', grain: 'sparkles',
   halation: 'sun-medium', lens: 'focus', glow: 'wand-sparkles', vhs: 'video', vignette: 'circle-dashed', presets: 'save',
 };
@@ -699,7 +715,8 @@ function toolChanged(g: Grade, t: ToolId): boolean {
   const d = DEFAULT_GRADE;
   const ne = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify(b);
   switch (t) {
-    case 'cst': return g.input !== d.input || g.tone !== d.tone || g.gamutMap !== d.gamutMap;
+    case 'cst': return g.input !== d.input || g.tone !== d.tone || g.gamutMap !== d.gamutMap || g.outSpace !== d.outSpace;
+    case 'hdr': return g.hdr.highlights !== 0 || g.hdr.sat !== 0 || g.hdr.peak !== 1000;
     case 'lut': return !!g.lut || !!g.lut2;
     case 'light': return [g.exposure, g.contrast, g.highlights, g.shadows, g.whites, g.blacks].some(v => v !== 0);
     case 'wb': return [g.temperature, g.tint, g.saturation, g.vibrance].some(v => v !== 0);
@@ -1227,8 +1244,36 @@ const LENS_LOOKS: Array<{name: string; fx: Partial<Grade['fx']>}> = [
 
 /* ─────────────────────────── export ─────────────────────────── */
 
-function ExportSheet({visible, onClose, media, grade, flash, onLibraryChanged}: {
-  visible: boolean; onClose: () => void; media: Media; grade: Grade; flash: (m: string) => void; onLibraryChanged: () => void;
+/** Full-screen true-HDR view of the graded photo / current video frame. */
+function HdrPreviewModal({visible, onClose, media, grade, frameMs}: {visible: boolean; onClose: () => void; media: Media; grade: Grade; frameMs: number}) {
+  const [state, setState] = useState<{uri: string | null; busy: boolean; msg: string | null}>({uri: null, busy: false, msg: null});
+  useEffect(() => {
+    if (!visible) { setState({uri: null, busy: false, msg: null}); return; }
+    let alive = true;
+    setState({uri: null, busy: true, msg: null});
+    Studio.hdrPreview({uri: media.uri, isVideo: media.isVideo, frameMs, grade: gradeJson(grade)})
+      .then(r => alive && setState({uri: r.uri, busy: false, msg: r.note ?? null}))
+      .catch(e => alive && setState({uri: null, busy: false, msg: e?.message ?? 'HDR preview failed.'}));
+    return () => { alive = false; };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible]);
+  return (
+    <Modal visible={visible} onRequestClose={onClose} animationType="fade" statusBarTranslucent>
+      <View style={{flex: 1, backgroundColor: '#000'}}>
+        {state.uri && <HdrImage uri={state.uri} style={StyleSheet.absoluteFill} />}
+        {state.busy && <ActivityIndicator color={theme.primary} style={StyleSheet.absoluteFill} />}
+        <View style={st.hdrBar}>
+          <Text style={st.hdrBadge}>HDR VIEW</Text>
+          <Text style={[st.hint, {flex: 1, marginBottom: 0}]} numberOfLines={2}>{state.msg ?? (state.busy ? 'Rendering…' : 'Bright highlights show in HDR on HDR screens.')}</Text>
+          <CloseButton onPress={onClose} />
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+function ExportSheet({visible, onClose, media, grade, flash, onLibraryChanged, frameMs}: {
+  visible: boolean; onClose: () => void; media: Media; grade: Grade; flash: (m: string) => void; onLibraryChanged: () => void; frameMs: number;
 }) {
   const [quality, setQuality] = useState(1);
   const [codec, setCodec] = useState<'auto' | 'h264' | 'hevc'>('auto');
@@ -1242,9 +1287,10 @@ function ExportSheet({visible, onClose, media, grade, flash, onLibraryChanged}: 
     return () => { alive = false; };
   }, [visible, media.uri, media.isVideo]);
   const hdrOut = !!probe?.hdr && keepHdr && (media.isVideo || format === 'jpeg');
+  const cs = grade.outSpace === 'p3' ? 'Display P3' : 'sRGB';
   const summary = media.isVideo
     ? (hdrOut ? '10-bit HDR · HEVC · BT.2020' : `8-bit SDR · ${codec === 'h264' ? 'H.264' : codec === 'hevc' ? 'HEVC' : probe?.codec === 'HEVC' ? 'HEVC' : 'H.264'} · Rec.709`)
-    : (format === 'png' ? 'PNG · lossless · sRGB' : hdrOut ? 'Ultra HDR JPEG · sRGB base + gain map' : 'JPEG · sRGB');
+    : (format === 'png' ? `PNG · lossless · ${cs}` : hdrOut ? `Ultra HDR JPEG · ${cs} base + gain map` : `JPEG · ${cs}`);
   const [progress, setProgress] = useState<number | null>(null);
   const [name, setName] = useState('My look');
   const bar = useRef(new Animated.Value(0)).current;
@@ -1254,12 +1300,13 @@ function ExportSheet({visible, onClose, media, grade, flash, onLibraryChanged}: 
     });
     return () => sub.remove();
   }, [bar]);
-  const doExport = async () => {
+  const doExport = async (asFrame = false) => {
     setProgress(0); bar.setValue(0);
     try {
       const r = await Studio.exportMedia({uri: media.uri, isVideo: media.isVideo, name: media.name, label: grade.lut?.name ?? 'Studio',
-        grade: gradeJson(grade), bitrateScale: quality, codec, keepHdr, format});
-      setProgress(null); onClose(); flash(`Saved to ${media.isVideo ? 'Movies' : 'Pictures'}/CineCraft · ${r.note ?? summary}`);
+        grade: gradeJson(grade), bitrateScale: quality, codec, keepHdr, format, ...(asFrame ? {frameMs} : {})});
+      setProgress(null); onClose();
+      flash(asFrame ? `Frame saved to Pictures/CineCraft · ${r.note ?? `JPEG · ${cs}`}` : `Saved to ${media.isVideo ? 'Movies' : 'Pictures'}/CineCraft · ${r.note ?? summary}`);
     } catch (e: any) { setProgress(null); if (e?.message !== 'Cancelled.') flash(e?.message ?? 'Export failed'); }
   };
   return (
@@ -1315,7 +1362,11 @@ function ExportSheet({visible, onClose, media, grade, flash, onLibraryChanged}: 
             </View>
           )}
           <Text style={st.hint}>Output: {summary}</Text>
-          <Btn variant="primary" label={`Save ${media.isVideo ? 'video' : 'photo'}`} onPress={doExport} />
+          <Btn variant="primary" label={`Save ${media.isVideo ? 'video' : 'photo'}`} onPress={() => doExport()} />
+          {media.isVideo && <>
+            <Btn label={`Save this frame as a photo${probe?.hdr && keepHdr ? ' (Ultra HDR)' : ''}`} onPress={() => doExport(true)} />
+            <Text style={st.hint}>The frame at the playhead, with the full grade.{probe?.hdr ? ' HDR clips give an Ultra HDR photo (Android 14+) that keeps the HDR highlights.' : ''}</Text>
+          </>}
           <Text style={[ui.section, {marginTop: 4}]}>SHARE THIS GRADE AS A LUT</Text>
           <TextInput value={name} onChangeText={setName} style={st.input} maxLength={40} placeholderTextColor={theme.textFaint} />
           <View style={st.actions}>
@@ -1430,6 +1481,9 @@ const st = StyleSheet.create({
   presetCard: {width: '48%', backgroundColor: theme.surface2, borderRadius: 12, padding: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.lineStrong},
   grainChip: {paddingHorizontal: 12, paddingVertical: 7, borderRadius: 16, backgroundColor: theme.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.lineStrong},
   grainChipText: {color: theme.text, fontSize: 12, fontWeight: '700'},
+  hdrBar: {position: 'absolute', left: 0, right: 0, top: 0, paddingTop: 44, paddingHorizontal: 14, paddingBottom: 10, flexDirection: 'row',
+    alignItems: 'center', gap: 10, backgroundColor: 'rgba(0,0,0,0.55)'},
+  hdrBadge: {color: '#000', backgroundColor: theme.accent, fontWeight: '900', fontSize: 11, paddingHorizontal: 7, paddingVertical: 3, borderRadius: 5, overflow: 'hidden'},
   presetImg: {width: '100%', aspectRatio: 1.25, borderRadius: 8, overflow: 'hidden', backgroundColor: theme.surface3, marginBottom: 6,
     alignItems: 'center', justifyContent: 'center'},
   sampleCard: {width: '31.5%', backgroundColor: theme.surface2, borderRadius: 12, padding: 6, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.lineStrong},
