@@ -453,6 +453,8 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
   const [scopeMode, setScopeMode] = useState<ScopeMode>('hist');
   const [viewMode, setViewMode] = useState(0);
   const [historyOpen, setHistoryOpen] = useState(false);
+  /** Fullscreen editing: hides the tool panel so the picture fills the screen (tools keep their state). */
+  const [full, setFull] = useState(false);
   const [contentAspect, setContentAspect] = useState(16 / 9);
   const [box, setBox] = useState({w: width, h: 300});
   const [maskSel, setMaskSel] = useState(0);
@@ -576,6 +578,7 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
           {groupLabel && <View style={st.groupChip}><Icon name="layers" size={12} color={theme.accent} /><Text style={st.groupChipText} numberOfLines={1}>{groupLabel}</Text></View>}
         </View>
         <IconBtn icon="square-split-horizontal" label="Before / after split" active={split >= 0} onPress={() => setSplit(s => (s < 0 ? 0.5 : -1))} />
+        <IconBtn icon="focus" label={full ? 'Show tools' : 'Fullscreen'} active={full} onPress={() => setFull(f => !f)} />
         <IconBtn icon="rotate-ccw" label="History" disabled={!past.length} onPress={() => setHistoryOpen(true)} />
         <IconBtn icon="chart-column" label="Scopes" active={scopes} onPress={() => { if (scopes) setViewMode(0); setScopes(s => !s); }} />
         <Pressable onPress={() => { setPlaying(false); setExportOpen(true); }} style={st.exportBtn} accessibilityRole="button" accessibilityLabel="Export">
@@ -636,7 +639,7 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
       </View>
 
       {/* tools */}
-      <View style={st.toolsWrap}>
+      <View style={[st.toolsWrap, full && {display: 'none'}]}>
         <View style={{paddingHorizontal: 10, paddingTop: 8, flexDirection: 'row'}}>
           <Segmented grow value={group} onChange={g => { setGroup(g); setTool(TOOL_GROUPS.find(x => x.id === g)!.tools[0].id); }}
             options={TOOL_GROUPS.map(g => ({value: g.id, label: g.label}))} />
