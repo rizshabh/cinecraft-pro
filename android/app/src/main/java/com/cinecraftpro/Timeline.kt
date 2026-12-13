@@ -191,8 +191,8 @@ object Timeline {
 
   private fun volume(v: Float): ChannelMixingAudioProcessor = ChannelMixingAudioProcessor().apply {
     val k = v.coerceIn(0f, 2f)
-    putChannelMixingMatrix(ChannelMixingMatrix.create(1, 1).scaleBy(k))
-    putChannelMixingMatrix(ChannelMixingMatrix.create(2, 2).scaleBy(k))
+    putChannelMixingMatrix(ChannelMixingMatrix.createForConstantGain(1, 1).scaleBy(k))
+    putChannelMixingMatrix(ChannelMixingMatrix.createForConstantGain(2, 2).scaleBy(k))
   }
 
   /** Slow camera move over a clip: zoom in / out, or pan left / right (on a slightly zoomed frame). */

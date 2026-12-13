@@ -8,6 +8,8 @@ import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.*
 import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -842,7 +844,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         runCatching { session?.close() }
         session = null
         analysisInSession = false
-        device.createCaptureSession(outputs, object : CameraCaptureSession.StateCallback() {
+        device.openSession(outputs, object : CameraCaptureSession.StateCallback() {
           override fun onConfigured(configured: CameraCaptureSession) {
             if (camera !== device) { runCatching { configured.close() }; return }
             session = configured
@@ -1649,7 +1651,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       highResRecording = size.width.toLong() * size.height > 3840L * 2160
       val dir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
       val file = File(dir, "CineCraft_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.mp4")
-      val mr = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else MediaRecorder()
+      val mr = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else @Suppress("DEPRECATION") MediaRecorder()
       try {
         if (audioEnabled) mr.setAudioSource(MediaRecorder.AudioSource.MIC)
         mr.setVideoSource(MediaRecorder.VideoSource.SURFACE)
@@ -1707,7 +1709,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         session?.close()
         session = null
         analysisInSession = false
-        device.createCaptureSession(outputs, object : CameraCaptureSession.StateCallback() {
+        device.openSession(outputs, object : CameraCaptureSession.StateCallback() {
           override fun onConfigured(configured: CameraCaptureSession) {
             if (attemptId != recordingAttemptId || recordingStartError != "RECORDING_STARTING") {
               configured.close()
@@ -1880,5 +1882,18 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       @Volatile var activePreview: PreviewContainer? = null
       private const val TELEMETRY_INTERVAL_MS = 250L
     }
+  }
+}
+
+/**
+ * Opens a capture session with the current API (Android 9+), or the older call on Android 7 and 8.
+ * Callbacks run on [handler] either way.
+ */
+internal fun CameraDevice.openSession(outputs: List<Surface>, cb: CameraCaptureSession.StateCallback, handler: android.os.Handler?) {
+  if (Build.VERSION.SDK_INT >= 28) {
+    val exec = java.util.concurrent.Executor { r -> if (handler != null) handler.post(r) else r.run() }
+    createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs.map { OutputConfiguration(it) }, exec, cb))
+  } else {
+    @Suppress("DEPRECATION") createCaptureSession(outputs, cb, handler)
   }
 }
