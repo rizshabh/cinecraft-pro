@@ -113,13 +113,16 @@ export function PrintPanel({grade, live, commit, apply}: P) {
 // ───────────────────────────── retro ─────────────────────────────
 
 export function RetroPanel({grade, live, commit, apply}: P) {
-  const FX = (label: string, k: 'vhs' | 'tape' | 'tv') => (
-    <Slider label={label} value={grade.fx[k]} min={0} max={1} format={pct} onChange={v => live(g => ({...g, fx: {...g.fx, [k]: v}}))} onEnd={commit} />
+  const FX = (label: string, k: 'vhs' | 'tape' | 'tv' | 'crt' | 'crtCurve' | 'crtScan' | 'crtLines', def = 0) => (
+    <Slider label={label} value={grade.fx[k]} min={0} max={1} def={def} format={pct} onChange={v => live(g => ({...g, fx: {...g.fx, [k]: v}}))} onEnd={commit} />
   );
   const vcr = grade.fx.vcr;
   return (
     <>
       {FX('Tape (VHS)', 'vhs')}{FX('Tape damage', 'tape')}{FX('TV signal', 'tv')}
+      <Text style={[ui.section, {marginTop: 10}]}>CRT SCREEN</Text>
+      {FX('Amount', 'crt')}
+      {grade.fx.crt > 0 && <>{FX('Curvature', 'crtCurve', 0.5)}{FX('Scanlines', 'crtScan', 0.5)}{FX('Line count', 'crtLines', 0.5)}</>}
       <View style={[s.rowBetween, {marginTop: 6}]}>
         <Text style={ui.section}>DATE STAMP (VCR TEXT)</Text>
         <Pressable onPress={() => apply(g => ({...g, fx: {...g.fx, vcr: {...g.fx.vcr, on: !g.fx.vcr.on}}}))} style={[s.toggle, vcr.on && s.toggleOn]}
@@ -169,8 +172,9 @@ export function cropFor(srcAspect: number, desq: number, r: number, zoom: number
   return {x, y, w, h};
 }
 
-export function CropPanel({grade, live, commit, apply, srcAspect, media, frameMs, guide, setGuide, flash}: P & {
+export function CropPanel({grade, live, commit, apply, srcAspect, media, frameMs, guide, setGuide, flash, drawLevel, setDrawLevel}: P & {
   srcAspect: number; media: {uri: string; isVideo: boolean}; frameMs: number; guide: Guide; setGuide: (g: Guide) => void; flash: (m: string) => void;
+  drawLevel: boolean; setDrawLevel: (v: boolean) => void;
 }) {
   const geo = grade.fx.geo;
   // the UI keeps aspect / zoom / position; the crop rect is derived from them
@@ -212,6 +216,10 @@ export function CropPanel({grade, live, commit, apply, srcAspect, media, frameMs
       <Slider label="Position Y" value={ui2.py} format={pct} gradient={[]} onChange={v => reCrop({...ui2, py: v})} onEnd={commit} />
       <View style={s.rowBetween}>
         <Text style={ui.section}>STRAIGHTEN</Text>
+        <Pressable onPress={() => setDrawLevel(!drawLevel)} style={[s.smallBtn, drawLevel && s.chipOn]} accessibilityRole="button" accessibilityLabel="Draw a level line">
+          <Icon name="ruler" size={14} color={drawLevel ? '#000' : theme.accent} />
+          <Text style={[s.smallBtnText, drawLevel && {color: '#000'}]}>{drawLevel ? 'Drawing…' : 'Draw level'}</Text>
+        </Pressable>
         <Pressable onPress={auto} disabled={busy} style={s.smallBtn} accessibilityRole="button" accessibilityLabel="Auto upright">
           {busy ? <ActivityIndicator size="small" color={theme.accent} /> : <Icon name="wand-sparkles" size={14} color={theme.accent} />}
           <Text style={s.smallBtnText}>Auto upright</Text>
@@ -241,6 +249,38 @@ export function CropPanel({grade, live, commit, apply, srcAspect, media, frameMs
 }
 
 /** Composition guides drawn over the picture. */
+/**
+ * Draw along the horizon or an edge on the picture: on release, reports how far (degrees, clockwise on screen)
+ * the line is from level (or from upright, for steep lines).
+ */
+export function LevelDrawer({rect, onLine}: {rect: {x: number; y: number; w: number; h: number}; onLine: (deg: number) => void}) {
+  const [line, setLine] = useState<{x0: number; y0: number; x1: number; y1: number} | null>(null);
+  const ref = useRef(line); ref.current = line;
+  const pan = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponder: () => true,
+    onPanResponderGrant: e => { const {locationX: x, locationY: y} = e.nativeEvent; setLine({x0: x, y0: y, x1: x, y1: y}); },
+    onPanResponderMove: e => { const {locationX: x, locationY: y} = e.nativeEvent; setLine(l => (l ? {...l, x1: x, y1: y} : l)); },
+    onPanResponderRelease: () => {
+      const l = ref.current; setLine(null);
+      if (!l || Math.hypot(l.x1 - l.x0, l.y1 - l.y0) < 30) return;
+      let a = (Math.atan2(l.y1 - l.y0, l.x1 - l.x0) * 180) / Math.PI;
+      if (a > 90) a -= 180; if (a < -90) a += 180;
+      if (a > 45) a -= 90; else if (a < -45) a += 90;
+      onLine(a);
+    },
+  }), [onLine]);
+  const len = line ? Math.hypot(line.x1 - line.x0, line.y1 - line.y0) : 0;
+  const ang = line ? Math.atan2(line.y1 - line.y0, line.x1 - line.x0) : 0;
+  return (
+    <View {...pan.panHandlers} style={{position: 'absolute', left: rect.x, top: rect.y, width: rect.w, height: rect.h}}>
+      {!line && <View pointerEvents="none" style={s.levelHint}><Text style={s.levelHintText}>Draw along the horizon or a straight edge</Text></View>}
+      {line && <View pointerEvents="none" style={{position: 'absolute', left: (line.x0 + line.x1) / 2 - len / 2, top: (line.y0 + line.y1) / 2 - 1.5, width: len, height: 3,
+        backgroundColor: theme.accent, borderRadius: 2, transform: [{rotate: `${ang}rad`}]}} />}
+    </View>
+  );
+}
+
 export function Guides({rect, guide}: {rect: {x: number; y: number; w: number; h: number}; guide: Guide}) {
   if (guide === 'none') return null;
   const lines: Array<{x?: number; y?: number}> = [];
@@ -447,6 +487,8 @@ export function HistorySheet({visible, onClose, media, past, current, onJump}: {
 }
 
 const s = StyleSheet.create({
+  levelHint: {position: 'absolute', left: 0, right: 0, top: 10, alignItems: 'center'},
+  levelHintText: {color: '#000', backgroundColor: theme.accent, fontSize: 12, fontWeight: '700', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 10, overflow: 'hidden'},
   fcLegend: {flexDirection: 'row', flexWrap: 'wrap', gap: 4, paddingHorizontal: 2, paddingBottom: 2},
   fcItem: {flexDirection: 'row', alignItems: 'center', gap: 3, width: '47%'},
   fcSwatch: {width: 9, height: 9, borderRadius: 2},

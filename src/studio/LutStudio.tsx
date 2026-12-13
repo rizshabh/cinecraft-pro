@@ -20,8 +20,9 @@ import {
 } from './gradeModel';
 import {BrushPainter, ColorWheel, CompHandles, CurveEditor, Histogram, Slider} from './controls';
 import {Icon, type IconName} from '../components/Icon';
+import {FilmBuilderPanel, RangesPanel, WheelNumbers} from './MorePanels';
 import {
-  addCurvePoint, compArea, CropPanel, CurveHandles, Guides, HistorySheet, LogWheelsPanel, PrintPanel, RemapPanel, RetroPanel, ScopeBox, SkinPanel,
+  addCurvePoint, compArea, CropPanel, CurveHandles, Guides, LevelDrawer, HistorySheet, LogWheelsPanel, PrintPanel, RemapPanel, RetroPanel, ScopeBox, SkinPanel,
   StabPanel, TonePanel, VcrOverlay, ZonesPanel, type Guide, type ScopeMode,
 } from './ExtraPanels';
 
@@ -523,7 +524,10 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
 
   // While masks are edited the preview shows the whole (uncropped) picture, so the handles line up with what they mask.
   const noGeo = tool === 'masks';
-  const json = useMemo(() => gradeJson(grade, {showMask: tool === 'masks' && showMask ? maskSel : -1, noGeo}), [grade, tool, showMask, maskSel, noGeo]);
+  const [rangeSel, setRangeSel] = useState(1);
+  const [rangeShow, setRangeShow] = useState(false);
+  const json = useMemo(() => gradeJson(grade, {showMask: tool === 'masks' && showMask ? maskSel : -1, noGeo,
+    rangeShow: tool === 'ranges' && rangeShow && rangeSel > 0 ? rangeSel : -1}), [grade, tool, showMask, maskSel, noGeo, rangeShow, rangeSel]);
   const eff = useMemo(() => effectiveGrade(grade, {noGeo}), [grade, noGeo]);
   const geo = eff.fx.geo;
   const viewAspect = contentAspect * geo.desqueeze * geo.crop.w / Math.max(0.05, geo.crop.h);
@@ -535,6 +539,8 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
     return {x: (box.w - w) / 2, y: (box.h - h) / 2, w, h};
   }, [box, viewAspect]);
   const [guide, setGuide] = useState<Guide>('thirds');
+  const [drawLevel, setDrawLevel] = useState(false);
+  useEffect(() => { if (tool !== 'crop') setDrawLevel(false); }, [tool]);
   /** History panel: jump back to step i (later steps stay available for redo). */
   const jumpTo = (i: number) => {
     if (i >= past.length) return;
@@ -636,6 +642,11 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
         {tool === 'masks' && activeComp && activeComp.kind === 'curve' && <CurveHandles comp={activeComp} rect={trackedRect} onEnd={commit}
           onChange={c => updateComp(() => c)} />}
         {tool === 'crop' && <Guides rect={rect} guide={guide} />}
+        {tool === 'crop' && drawLevel && <LevelDrawer rect={rect} onLine={a => {
+          // a > 0: the line slopes down to the right on screen; a larger angle turns the picture counter-clockwise to level it
+          apply(g => ({...g, fx: {...g.fx, geo: {...g.fx.geo, angle: Math.max(-45, Math.min(45, Math.round((g.fx.geo.angle + a) * 10) / 10))}}}));
+          setDrawLevel(false); flash(Math.abs(a) < 0.15 ? 'Already level' : `Straightened by ${a.toFixed(1)}°`);
+        }} />}
         {eff.fx.vcr.on && !holdOriginal && <VcrOverlay rect={rect} text={eff.fx.vcr.text} />}
         {scopes && <ScopeBox data={scope} mode={scopeMode} setMode={setScopeMode} view={viewMode} setView={setViewMode} bounds={box} />}
       </View>
@@ -771,6 +782,8 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
             {S('Fade', 'fade', {min: 0, max: 1})}
           </>}
           {tool === 'details' && <>{FX('Sharpen', 'sharpen')}{FX('Structure', 'structure', {min: -1, max: 1})}{FX('Clarity', 'clarity', {min: -1, max: 1})}{S('Dehaze', 'dehaze')}</>}
+          {tool === 'ranges' && <RangesPanel grade={grade} live={live} commit={commit} apply={apply} sel={rangeSel} setSel={setRangeSel} show={rangeShow} setShow={setRangeShow} />}
+          {tool === 'filmbuild' && <FilmBuilderPanel grade={grade} live={live} commit={commit} apply={apply} />}
           {tool === 'separation' && <SeparationPanel grade={grade} live={live} commit={commit} apply={apply} />}
           {tool === 'mixer' && <MixerPanel grade={grade} live={live} commit={commit} apply={apply} />}
           {tool === 'colormix' && <ColourMixPanel grade={grade} live={live} commit={commit} />}
@@ -805,7 +818,11 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
             </ScrollView>
             {FX('Amount', 'grain')}{FX('Size', 'grainSize', {min: 0.5, max: 3, def: 1, format: v => v.toFixed(1)})}
             {FX('Emulsion', 'grainRough', {def: 0.6})}{FX('Colour grain', 'grainColor', {def: 0.2})}
-            {media.isVideo && FX('Gate weave', 'weave')}
+            {media.isVideo && <>
+              {FX('Gate weave', 'weave')}
+              {grade.fx.weave > 0 && FX('Weave speed', 'weaveSpeed', {def: 0.5})}
+              {FX('Frame jitter', 'jitter')}
+            </>}
           </>}
           {tool === 'halation' && <>
             {FX('Halation', 'halation')}{FX('Halo size', 'halSize', {min: 0.3, max: 3, def: 1, format: v => `${v.toFixed(1)}×`})}
@@ -844,7 +861,7 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
           {tool === 'skin' && <SkinPanel grade={grade} live={live} commit={commit} apply={apply} />}
           {tool === 'print' && <PrintPanel grade={grade} live={live} commit={commit} apply={apply} />}
           {tool === 'crop' && <CropPanel grade={grade} live={live} commit={commit} apply={apply} srcAspect={contentAspect} media={media}
-            frameMs={pos.positionMs} guide={guide} setGuide={setGuide} flash={flash} />}
+            frameMs={pos.positionMs} guide={guide} setGuide={setGuide} flash={flash} drawLevel={drawLevel} setDrawLevel={setDrawLevel} />}
           {tool === 'stab' && <StabPanel grade={grade} live={live} commit={commit} apply={apply} media={media} flash={flash} />}
           {tool === 'vhs' && <RetroPanel grade={grade} live={live} commit={commit} apply={apply} />}
           {tool === 'vignette' && <>
@@ -897,7 +914,7 @@ const DIFFUSION: Array<{name: string; fx: Partial<Grade['fx']>}> = [
 ];
 
 const TOOL_ICONS: Record<ToolId, IconName> = {
-  details: 'triangle', separation: 'circles', mixer: 'blend', colormix: 'hexagon', foliage: 'leaf', frame: 'rectangle-horizontal',
+  details: 'triangle', separation: 'circles', ranges: 'rainbow', filmbuild: 'clapperboard', mixer: 'blend', colormix: 'hexagon', foliage: 'leaf', frame: 'rectangle-horizontal',
   cst: 'aperture', hdr: 'zap', lut: 'layers', light: 'sun', wb: 'thermometer', wheels: 'gauge', curves: 'spline', hsl: 'droplet',
   qualifier: 'pipette', split: 'contrast', masks: 'square-dashed', filmlooks: 'film', film: 'swatch-book', grain: 'sparkles',
   halation: 'sun-medium', lens: 'focus', glow: 'wand-sparkles', vhs: 'video', vignette: 'circle-dashed', presets: 'save',
@@ -923,6 +940,8 @@ function toolChanged(g: Grade, t: ToolId): boolean {
     case 'film': return g.technicolor !== 0 || g.filmSat !== 0 || g.fade !== 0 || g.dir !== 0 || g.density !== 0 || g.bleach !== 0;
     case 'details': return g.fx.sharpen > 0 || g.fx.clarity !== 0 || g.fx.structure !== 0 || g.dehaze !== 0;
     case 'separation': return g.sep.amount !== 0;
+    case 'ranges': return g.ranges.some(r => r.some(v => v !== 0));
+    case 'filmbuild': return g.filmb.on;
     case 'filmlooks': return !!g.look;
     case 'mixer': return ne(g.mixer, d.mixer);
     case 'colormix': return ne(g.tetra, d.tetra);
@@ -1160,11 +1179,12 @@ function WheelsPanel({grade, live, commit}: {grade: Grade; live: (fn: (g: Grade)
             <View style={{width: '100%'}}>
               <Slider label="" value={grade[k][3]} onEnd={commit}
                 onChange={v => live(g => ({...g, [k]: [g[k][0], g[k][1], g[k][2], v]}))} />
+              <WheelNumbers value={grade[k]} onSet={v => { live(g => ({...g, [k]: v})); commit(); }} />
             </View>
           </View>
         ))}
       </View>
-      <Text style={st.hint}>Drag a wheel to push colour into that tonal range; the slider under it sets brightness. Double-tap a wheel to reset it.</Text>
+      <Text style={st.hint}>Drag a wheel to push colour into that tonal range; the slider under it sets brightness. Tap a number to type an exact value. Double-tap a wheel to reset it.</Text>
     </View>
   );
 }

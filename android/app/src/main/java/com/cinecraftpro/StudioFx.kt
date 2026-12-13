@@ -48,6 +48,11 @@ class FxParams(j: JSONObject?) {
   /** Halation / bloom spread (× default radius) and source threshold (0..1, 0.5 = default). */
   val halSize = f(j, "halSize", 1f).coerceIn(0.3f, 3f); val halThresh = f(j, "halThresh", 0.5f).coerceIn(0f, 1f)
   val bloomSize = f(j, "bloomSize", 1f).coerceIn(0.3f, 3f); val bloomThresh = f(j, "bloomThresh", 0.5f).coerceIn(0f, 1f)
+  /** Gate weave speed (0..1, 0.5 = default) and frame jitter (vertical hop between frames). */
+  val weaveSpeed = f(j, "weaveSpeed", 0.5f).coerceIn(0f, 1f); val jitter = f(j, "jitter").coerceIn(0f, 1f)
+  /** CRT screen: amount, screen curvature, scanline strength and scanline count (0..1 → 180..720 lines). */
+  val crt = f(j, "crt").coerceIn(0f, 1f); val crtCurve = f(j, "crtCurve", 0.5f).coerceIn(0f, 1f)
+  val crtScan = f(j, "crtScan", 0.5f).coerceIn(0f, 1f); val crtLines = f(j, "crtLines", 0.5f).coerceIn(0f, 1f)
   val sharpen = f(j, "sharpen").coerceIn(0f, 1f); val clarity = f(j, "clarity").coerceIn(-1f, 1f); val weave = f(j, "weave").coerceIn(0f, 1f)
   /** Cinematic frame: black bars to this width:height (0 = off). */
   val frame = f(j, "frame").coerceIn(0f, 4f)
@@ -58,7 +63,7 @@ class FxParams(j: JSONObject?) {
   }
   val showMask = j?.optInt("showMask", -1) ?: -1
   val any get() = vignette != 0f || grain > 0f || halation > 0f || bloom > 0f || ca > 0f || distort != 0f ||
-    sharpen > 0f || clarity != 0f || structure != 0f || weave > 0f || frame > 0f ||
+    sharpen > 0f || clarity != 0f || structure != 0f || crt > 0f || jitter > 0f || weave > 0f || frame > 0f ||
     glow > 0f || soft > 0f || vhs > 0f || mist > 0f || skin > 0f || tape > 0f || tv > 0f || stab != null || geo != null || masks.any { it.active }
 
   /** A desktop-style mask: shape/brush/subject components (rasterised), refined by a luma or colour range. */
@@ -113,6 +118,8 @@ class FxParams(j: JSONObject?) {
     u["uDistort"] = floatArrayOf(distort); u["uAspect"] = floatArrayOf(aspect)
     u["uGlow"] = floatArrayOf(glow); u["uSoft"] = floatArrayOf(soft); u["uVhs"] = floatArrayOf(vhs)
     u["uStructure"] = floatArrayOf(structure)
+    u["uWeaveB"] = floatArrayOf(0.3f + weaveSpeed * 1.4f, jitter)
+    u["uCrt"] = floatArrayOf(crt, crtCurve, crtScan, 180f + crtLines * 540f)
     u["uVigB"] = floatArrayOf(vigMid, vigFeather, vigRound, 0f)
     u["uHalB"] = floatArrayOf(halSize, 0.45f + halThresh * 0.5f, bloomSize, 0.35f + bloomThresh * 0.5f)
     u["uSharpen"] = floatArrayOf(sharpen); u["uClarity"] = floatArrayOf(clarity); u["uWeave"] = floatArrayOf(weave); u["uFrame"] = floatArrayOf(frame)
@@ -141,7 +148,7 @@ object StudioFxShader {
     uniform float uCA; uniform float uHalation; uniform float uBloom; uniform float uVignette; uniform float uGrain;
     uniform float uGrainSize; uniform float uGrainRough; uniform float uGrainColor; uniform float uDistort; uniform float uAspect; uniform float uSeed; uniform float uShowMask;
     uniform float uGlow; uniform float uSoft; uniform float uVhs;
-    uniform float uStructure; uniform vec4 uVigB; uniform vec4 uHalB;
+    uniform float uStructure; uniform vec4 uVigB; uniform vec4 uHalB; uniform vec2 uWeaveB; uniform vec4 uCrt;
     uniform float uSharpen; uniform float uClarity; uniform float uWeave; uniform float uFrame;
     uniform float uMist; uniform float uSkin; uniform float uTape; uniform float uTv; uniform vec4 uStab;
     uniform float uGeoOn; uniform vec4 uGeoA; uniform vec4 uGeoB;
@@ -217,10 +224,27 @@ object StudioFxShader {
         p = vec2(cs * p.x - sn * p.y, sn * p.x + cs * p.y) / uStab.w;
         uv0 = p / vec2(uAspect, 1.0) + 0.5 + uStab.xy;
       }
-      if (uWeave > 0.0) {
-        // gate weave: the film frame drifts slightly in the gate (mostly sideways); zoom a touch to hide the edges
-        vec2 wv = vec2(fxNoise(vec2(uSeed * 0.37, 3.0)) - 0.5, (fxNoise(vec2(uSeed * 0.23, 7.0)) - 0.5) * 0.6);
-        uv0 = (uv0 - 0.5) * (1.0 - 0.008 * uWeave) + 0.5 + wv * 0.006 * uWeave;
+      if (uWeave > 0.0 || uWeaveB.y > 0.0) {
+        // gate weave: the film frame drifts slightly in the gate (mostly sideways); jitter: the frame hops a little
+        // between frames, like a worn projector pull-down. Zoom a touch to hide the edges.
+        vec2 wv = vec2(fxNoise(vec2(uSeed * 0.37 * uWeaveB.x, 3.0)) - 0.5, (fxNoise(vec2(uSeed * 0.23 * uWeaveB.x, 7.0)) - 0.5) * 0.6);
+        float hop = (fxHash(vec2(uSeed, 11.0)) - 0.5) * step(0.55, fxHash(vec2(uSeed, 5.0)));
+        float z = 0.008 * uWeave + 0.01 * uWeaveB.y;
+        uv0 = (uv0 - 0.5) * (1.0 - z) + 0.5 + wv * 0.006 * uWeave + vec2(0.0, hop * 0.012 * uWeaveB.y);
+      }
+      float crtEdge = 1.0;
+      if (uCrt.x > 0.0) {
+        // CRT: bulging glass. Push the picture outwards from the centre; outside the tube is black, with rounded corners
+        vec2 q = uv0 - 0.5;
+        float k = uCrt.y * 0.32 * uCrt.x;
+        q *= 1.0 + k * dot(q, q) * 4.0;
+        q /= 1.0 + k * 0.5;
+        uv0 = q + 0.5;
+        vec2 e = abs(q) * 2.0;
+        float r = 0.06 * uCrt.y;
+        vec2 cq = max(e - (1.0 - r), 0.0);
+        crtEdge = 1.0 - smoothstep(r - 0.01, r + 0.004, length(cq));
+        crtEdge *= step(e.x, 1.0) * step(e.y, 1.0);
       }
       vec2 uv = fxWarp(uv0);
       if (uVhs > 0.0) uv.x += (fxHash(vec2(floor(uv0.y * 240.0), uSeed)) - 0.5) * 0.0025 * uVhs;
@@ -315,6 +339,18 @@ object StudioFxShader {
         float drop = step(0.9975, fxHash(vec2(row, uSeed))) * step(fxHash(vec2(floor(uv0.x * 24.0), row + uSeed)), 0.55);
         c = mix(c, vec3(0.95), drop * uTape);
         c = mix(c, vec3(nz * 0.8), (1.0 - smoothstep(0.0, 0.035, uv0.y)) * uTape * 0.8);
+      }
+      if (uCrt.x > 0.0) {
+        // scanlines (darker gaps between lines, brightness-dependent like a real beam), aperture mask, glow
+        float line = 0.5 + 0.5 * cos(uv0.y * uCrt.w * 6.28318);
+        float beam = mix(1.0, mix(0.55, 1.0, fxLuma(c)), uCrt.z);
+        c *= mix(1.0, mix(1.0 - uCrt.z * 0.7, 1.0, line * beam), uCrt.x);
+        float px = mod(floor(gl_FragCoord.x), 3.0);
+        vec3 pm = px < 0.5 ? vec3(1.12, 0.92, 0.92) : px < 1.5 ? vec3(0.92, 1.12, 0.92) : vec3(0.92, 0.92, 1.12);
+        c *= mix(vec3(1.0), pm, uCrt.x * 0.45);
+        c *= 1.0 + uCrt.x * 0.12;
+        c *= mix(1.0, 1.0 - 0.35 * dot(uv0 - 0.5, uv0 - 0.5) * 4.0, uCrt.x);
+        c *= mix(1.0, crtEdge, uCrt.x > 0.0 ? 1.0 : 0.0);
       }
       if (uTv > 0.0) {
         // TV signal: ghost image, RGB phosphor stripes, scanlines, a rolling bar and snow
@@ -429,6 +465,16 @@ object StudioFxShader {
           val px0 = (u0 - 0.5f) * aspect; val py0 = (v0 - 0.5f)
           val cs = cos(stabC[2]); val sn = sin(stabC[2])
           u0 = (cs * px0 - sn * py0) / stabZ / aspect + 0.5f + stabC[0]; v0 = (sn * px0 + cs * py0) / stabZ + 0.5f + stabC[1]
+        }
+        var crtEdge = 1f
+        if (fx.crt > 0f) {
+          var qx = u0 - 0.5f; var qy = v0 - 0.5f
+          val k = fx.crtCurve * 0.32f * fx.crt
+          val s = (1f + k * (qx * qx + qy * qy) * 4f) / (1f + k * 0.5f)
+          qx *= s; qy *= s; u0 = qx + 0.5f; v0 = qy + 0.5f
+          val ex = abs(qx) * 2f; val ey = abs(qy) * 2f; val rr = 0.06f * fx.crtCurve
+          val cx = maxOf(ex - (1f - rr), 0f); val cy = maxOf(ey - (1f - rr), 0f)
+          crtEdge = if (ex > 1f || ey > 1f) 0f else 1f - smooth(rr - 0.01f, rr + 0.004f, sqrt(cx * cx + cy * cy))
         }
         var u = u0; var v = v0
         var tear = 0f
@@ -563,6 +609,17 @@ object StudioFxShader {
           val rb = 1f - fx.tv * 0.15f * smooth(0f, 0.08f, roll) * (1f - smooth(0.08f, 0.2f, roll))
           val sn = (hash2(u0 * 640f + seed * 1.7f, gy * 480f + seed * 1.7f) - 0.5f) * 0.1f * fx.tv
           r = r * sl * rb + sn; g = g * sl * rb + sn; b = b * sl * rb + sn
+        }
+        if (fx.crt > 0f) {
+          val lines = 180f + fx.crtLines * 540f
+          val line = 0.5f + 0.5f * cos(v0 * lines * 6.28318f)
+          val beam = 1f + (0.55f + 0.45f * luma(r, g, b).coerceIn(0f, 1f) - 1f) * fx.crtScan
+          val scan = 1f + ((1f - fx.crtScan * 0.7f) + (1f - (1f - fx.crtScan * 0.7f)) * line * beam - 1f) * fx.crt
+          val pm = when (xx % 3) { 0 -> floatArrayOf(1.12f, 0.92f, 0.92f); 1 -> floatArrayOf(0.92f, 1.12f, 0.92f); else -> floatArrayOf(0.92f, 0.92f, 1.12f) }
+          val m = fx.crt * 0.45f
+          val dx = u0 - 0.5f; val dy = v0 - 0.5f
+          val k = scan * (1f + fx.crt * 0.12f) * (1f - fx.crt * 0.35f * (dx * dx + dy * dy) * 4f) * crtEdge
+          r *= k * (1f + (pm[0] - 1f) * m); g *= k * (1f + (pm[1] - 1f) * m); b *= k * (1f + (pm[2] - 1f) * m)
         }
         if (fx.vignette != 0f) {
           val cxv = (uo - 0.5f) * aspect / norm; val cyv = (vo - 0.5f) / norm

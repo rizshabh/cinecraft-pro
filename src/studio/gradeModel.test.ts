@@ -1,4 +1,4 @@
-import {cloneGrade, DEFAULT_GRADE, effectiveGrade, FILM_PRESETS, normalizeGrade, withLook} from './gradeModel';
+import {cloneGrade, DEFAULT_GRADE, effectiveGrade, FILM_PRESETS, normalizeGrade, withFilmBuild, withLook} from './gradeModel';
 
 describe('film look layer', () => {
   const base = {...cloneGrade(DEFAULT_GRADE), exposure: 0.4, temperature: 0.2};
@@ -35,5 +35,47 @@ describe('film look layer', () => {
     expect(g.sep).toEqual({amount: 0, hue: 25});
     expect(g.look).toBeNull();
     expect(g.fx.vigMid).toBe(0.5);
+  });
+});
+
+describe('film builder', () => {
+  const base = cloneGrade(DEFAULT_GRADE);
+  const on = (p: Partial<typeof base.filmb>) => ({...base, filmb: {...base.filmb, on: true, ...p}});
+
+  it('does nothing while off', () => {
+    expect(withFilmBuild(base)).toBe(base);
+  });
+
+  it('smaller formats add more grain and weave', () => {
+    const f8 = withFilmBuild(on({format: '8mm'})); const f65 = withFilmBuild(on({format: '65mm'}));
+    expect(f8.fx.grain).toBeGreaterThan(f65.fx.grain);
+    expect(f8.fx.weave).toBeGreaterThan(f65.fx.weave);
+  });
+
+  it('a tungsten film in daylight goes cooler; texture only keeps the colour', () => {
+    const t = withFilmBuild(on({stock: 'n500t', light: 'daylight'}));
+    expect(t.temperature).toBeLessThan(-0.2);
+    const tex = withFilmBuild(on({stock: 'n500t', light: 'daylight', texture: true}));
+    expect(tex.temperature).toBe(0);
+    expect(tex.fx.grain).toBeGreaterThan(0);
+  });
+
+  it('blends by amount and stays inside effectiveGrade', () => {
+    const full = withFilmBuild(on({stock: 'r100'})); const half = withFilmBuild(on({stock: 'r100', amount: 0.5}));
+    expect(half.contrast).toBeCloseTo(full.contrast / 2);
+    expect(effectiveGrade(on({stock: 'r100'})).contrast).toBeCloseTo(full.contrast);
+    expect(effectiveGrade({...on({stock: 'r100'}), off: ['filmbuild']}).contrast).toBe(0);
+  });
+
+  it('every film look has its own id', () => {
+    const ids = FILM_PRESETS.map(p => p.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it('old grades get empty colour ranges', () => {
+    const g = normalizeGrade({exposure: 0});
+    expect(g.ranges).toHaveLength(8);
+    expect(g.ranges.every(r => r.length === 5 && r.every(v => v === 0))).toBe(true);
+    expect(g.filmb.on).toBe(false);
   });
 });

@@ -92,6 +92,15 @@ object GradeEngine {
     val hslLum = arr8(hsl?.optJSONArray("lum"))
     /** Per-colour density: + makes that colour deeper and darker like film dye, − lighter and thinner. */
     val hslDen = arr8(hsl?.optJSONArray("den"))
+    /**
+     * Colour ranges: 8 rows (0 = all colours, then red, skin, yellow, green, cyan, blue, magenta), each
+     * [centre shift −1..1 (×30°), hue, saturation, density, brightness]. Null when nothing is moved.
+     */
+    val ranges: Array<FloatArray>? = j.optJSONArray("ranges")?.let { a ->
+      Array(8) { k -> FloatArray(5) { i -> a.optJSONArray(k)?.optDouble(i, 0.0)?.toFloat() ?: 0f } }
+    }?.takeIf { r -> r.any { row -> row.any { it != 0f } } }
+    /** Preview only: show which pixels range k (1..7) selects; everything else turns grey. */
+    val rangeShow = j.optInt("rangeShow", -1)
     val split = j.optJSONObject("split")
     val shHue = split?.optDouble("shHue", 200.0)?.toFloat() ?: 200f
     val shSat = split?.optDouble("shSat", 0.0)?.toFloat() ?: 0f
@@ -315,6 +324,9 @@ object GradeEngine {
     val (r, g, b) = when (hp.toInt()) { 0 -> Triple(c, x, 0f); 1 -> Triple(x, c, 0f); 2 -> Triple(0f, c, x); 3 -> Triple(0f, x, c); 4 -> Triple(x, 0f, c); else -> Triple(c, 0f, x) }
     val m = v - c; out[0] = r + m; out[1] = g + m; out[2] = b + m
   }
+  // colour range centres and half-widths: all, red, skin, yellow, green, cyan, blue, magenta
+  private val RANGE_C = floatArrayOf(0f, 0f, 25f, 58f, 120f, 185f, 228f, 300f)
+  private val RANGE_W = floatArrayOf(1f, 32f, 24f, 34f, 55f, 40f, 42f, 48f)
   private val HSL_CENTERS = floatArrayOf(0f, 30f, 60f, 120f, 180f, 225f, 275f, 320f)
   private fun hueWeight(h: Float, center: Float): Float {
     val d = abs(((h - center + 540f) % 360f) - 180f)
@@ -537,6 +549,33 @@ object GradeEngine {
         // density: darker + a little richer (film dye), scaled by how saturated the colour is
         val den = 1f - dd * 0.3f * hsv[1].coerceAtMost(1f)
         hsvToRgb(hsv[0] + dh * 30f, (hsv[1] * (1f + ds) * (1f + dd.coerceAtLeast(0f) * 0.15f)).coerceIn(0f, 1f), hsv[2] * (1f + dl * 0.35f) * den, c)
+      }
+
+      // 7e. colour ranges: per colour family centre / hue / saturation / density / brightness, fading into neighbours
+      if (p.ranges != null || p.rangeShow in 1..7) {
+        rgbToHsv(c[0].coerceIn(0f, 1.5f), c[1].coerceIn(0f, 1.5f), c[2].coerceIn(0f, 1.5f), hsv)
+        val sw = smooth(0.03f, 0.18f, hsv[1])
+        var dh = 0f; var ds = 0f; var dd = 0f; var dl = 0f; var show = 1f
+        for (k in 0 until 8) {
+          val r = p.ranges?.get(k)
+          val w = if (k == 0) 1f else {
+            val centre = RANGE_C[k] + (r?.get(0) ?: 0f) * 30f
+            val d = abs(((hsv[0] - centre + 540f) % 360f) - 180f)
+            (1f - d / RANGE_W[k]).coerceIn(0f, 1f).let { it * it * (3 - 2 * it) } * sw
+          }
+          if (k == p.rangeShow) show = w
+          if (r != null) { dh += w * r[1]; ds += w * r[2]; dd += w * r[3]; dl += w * r[4] }
+        }
+        if (p.ranges != null) {
+          val s = hsv[1].coerceAtMost(1f)
+          val sat = hsv[1] * (1f + ds) * (1f + dd.coerceAtLeast(0f) * 0.2f)
+          // brightness scales value only, so hue and saturation stay put
+          hsvToRgb(hsv[0] + dh * 30f, sat.coerceIn(0f, 1f), hsv[2] * (1f + dl * 0.4f) * (1f - dd * 0.32f * s), c)
+        }
+        if (p.rangeShow in 1..7) {
+          val y = luma(c[0], c[1], c[2]) * 0.55f + 0.08f
+          for (i in 0..2) c[i] = y + (c[i] - y) * show
+        }
       }
 
       // 7a. colour separation: hues spread away from the target (which stays put), or wash towards it
