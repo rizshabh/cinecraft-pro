@@ -41,6 +41,13 @@ class FxParams(j: JSONObject?) {
   /** Crop / straighten / perspective / desqueeze. Photos apply it up front ([Geometry.applyBitmap]); GPU paths in [FX]. */
   val geo: Geometry? = Geometry.from(j?.optJSONObject("geo"))
   /** Details: sharpening (fine edges) and clarity (local contrast, negative softens). Gate weave: film wobble (video). */
+  /** Structure: fine local contrast (texture), between sharpen and clarity. */
+  val structure = f(j, "structure").coerceIn(-1f, 1f)
+  /** Vignette shape: midpoint (size), feather (softness), roundness (0 = circle, 1 = follows the frame). */
+  val vigMid = f(j, "vigMid", 0.5f).coerceIn(0f, 1f); val vigFeather = f(j, "vigFeather", 0.5f).coerceIn(0.02f, 1f); val vigRound = f(j, "vigRound").coerceIn(0f, 1f)
+  /** Halation / bloom spread (× default radius) and source threshold (0..1, 0.5 = default). */
+  val halSize = f(j, "halSize", 1f).coerceIn(0.3f, 3f); val halThresh = f(j, "halThresh", 0.5f).coerceIn(0f, 1f)
+  val bloomSize = f(j, "bloomSize", 1f).coerceIn(0.3f, 3f); val bloomThresh = f(j, "bloomThresh", 0.5f).coerceIn(0f, 1f)
   val sharpen = f(j, "sharpen").coerceIn(0f, 1f); val clarity = f(j, "clarity").coerceIn(-1f, 1f); val weave = f(j, "weave").coerceIn(0f, 1f)
   /** Cinematic frame: black bars to this width:height (0 = off). */
   val frame = f(j, "frame").coerceIn(0f, 4f)
@@ -51,7 +58,7 @@ class FxParams(j: JSONObject?) {
   }
   val showMask = j?.optInt("showMask", -1) ?: -1
   val any get() = vignette != 0f || grain > 0f || halation > 0f || bloom > 0f || ca > 0f || distort != 0f ||
-    sharpen > 0f || clarity != 0f || weave > 0f || frame > 0f ||
+    sharpen > 0f || clarity != 0f || structure != 0f || weave > 0f || frame > 0f ||
     glow > 0f || soft > 0f || vhs > 0f || mist > 0f || skin > 0f || tape > 0f || tv > 0f || stab != null || geo != null || masks.any { it.active }
 
   /** A desktop-style mask: shape/brush/subject components (rasterised), refined by a luma or colour range. */
@@ -105,6 +112,9 @@ class FxParams(j: JSONObject?) {
     u["uGrainRough"] = floatArrayOf(grainRough); u["uGrainColor"] = floatArrayOf(grainColor)
     u["uDistort"] = floatArrayOf(distort); u["uAspect"] = floatArrayOf(aspect)
     u["uGlow"] = floatArrayOf(glow); u["uSoft"] = floatArrayOf(soft); u["uVhs"] = floatArrayOf(vhs)
+    u["uStructure"] = floatArrayOf(structure)
+    u["uVigB"] = floatArrayOf(vigMid, vigFeather, vigRound, 0f)
+    u["uHalB"] = floatArrayOf(halSize, 0.45f + halThresh * 0.5f, bloomSize, 0.35f + bloomThresh * 0.5f)
     u["uSharpen"] = floatArrayOf(sharpen); u["uClarity"] = floatArrayOf(clarity); u["uWeave"] = floatArrayOf(weave); u["uFrame"] = floatArrayOf(frame)
     for (i in 0 until MAX_MASKS) {
       val m = masks.getOrNull(i)
@@ -131,6 +141,7 @@ object StudioFxShader {
     uniform float uCA; uniform float uHalation; uniform float uBloom; uniform float uVignette; uniform float uGrain;
     uniform float uGrainSize; uniform float uGrainRough; uniform float uGrainColor; uniform float uDistort; uniform float uAspect; uniform float uSeed; uniform float uShowMask;
     uniform float uGlow; uniform float uSoft; uniform float uVhs;
+    uniform float uStructure; uniform vec4 uVigB; uniform vec4 uHalB;
     uniform float uSharpen; uniform float uClarity; uniform float uWeave; uniform float uFrame;
     uniform float uMist; uniform float uSkin; uniform float uTape; uniform float uTv; uniform vec4 uStab;
     uniform float uGeoOn; uniform vec4 uGeoA; uniform vec4 uGeoB;
@@ -223,13 +234,19 @@ object StudioFxShader {
         vec2 d = (uv - 0.5) * uCA * 0.012;
         c = vec3(grade(srcAt(uv + d)).r, c.g, grade(srcAt(uv - d)).b);
       }
-      if (uSharpen > 0.0 || uClarity != 0.0) {
+      if (uSharpen > 0.0 || uClarity != 0.0 || uStructure != 0.0) {
         // details: sharpen = fine unsharp mask (about one pixel), clarity = wider local contrast in the mid-tones
         if (uSharpen > 0.0) {
           vec2 px = vec2(0.0009 / uAspect, 0.0009);
           vec3 n = (grade(srcAt(uv + vec2(px.x, 0.0))) + grade(srcAt(uv - vec2(px.x, 0.0))) +
                     grade(srcAt(uv + vec2(0.0, px.y))) + grade(srcAt(uv - vec2(0.0, px.y)))) * 0.25;
           c += (c - n) * uSharpen * 1.2;
+        }
+        if (uStructure != 0.0) {
+          vec2 r = vec2(0.0035 / uAspect, 0.0035);
+          vec3 w = (grade(srcAt(uv + r)) + grade(srcAt(uv - r)) + grade(srcAt(uv + vec2(r.x, -r.y))) + grade(srcAt(uv + vec2(-r.x, r.y)))) * 0.25;
+          float y = fxLuma(c);
+          c += (c - w) * uStructure * 0.8 * clamp(1.0 - abs(y - 0.5) * 1.4, 0.2, 1.0);
         }
         if (uClarity != 0.0) {
           vec2 r = vec2(0.012 / uAspect, 0.012);
@@ -252,10 +269,10 @@ object StudioFxShader {
         for (int i = 0; i < 8; i++) {
           float a = float(i) * 0.785398;
           vec2 dir = vec2(cos(a), sin(a) * uAspect);
-          vec3 s1 = grade(srcAt(uv + dir * 0.012));
-          hal += max(fxLuma(s1) - 0.7, 0.0) * vec3(1.0, 0.32, 0.12);
-          vec3 s2 = grade(srcAt(uv + dir * 0.03));
-          blo += max(s2 - 0.6, 0.0);
+          vec3 s1 = grade(srcAt(uv + dir * 0.012 * uHalB.x));
+          hal += max(fxLuma(s1) - uHalB.y, 0.0) * vec3(1.0, 0.32, 0.12);
+          vec3 s2 = grade(srcAt(uv + dir * 0.03 * uHalB.z));
+          blo += max(s2 - uHalB.w, 0.0);
         }
         c += hal / 8.0 * uHalation * 2.5 + blo / 8.0 * uBloom * 1.6;
       }
@@ -312,8 +329,10 @@ object StudioFxShader {
         c += (fxHash(uv0 * vec2(640.0, 480.0) + uSeed * 1.7) - 0.5) * 0.1 * uTv;
       }
       if (uVignette != 0.0) {
-        vec2 p = (uvO - 0.5) * vec2(uAspect, 1.0) / max(uAspect, 1.0);
-        float v = smoothstep(0.25, 0.85, length(p) * 1.25);
+        vec2 pc = (uvO - 0.5) * vec2(uAspect, 1.0) / max(uAspect, 1.0);
+        vec2 p = mix(pc, (uvO - 0.5) * 0.9, uVigB.z);
+        float m = 0.2 + uVigB.x * 0.48; float fw = uVigB.y * 0.48;
+        float v = smoothstep(m - fw, m + fw, length(p));
         c *= 1.0 - uVignette * v * 0.85;
       }
       if (uGrain > 0.0) {
@@ -441,6 +460,15 @@ object StudioFxShader {
           g += (g - (ch(n1, 8) + ch(n2, 8) + ch(n3, 8) + ch(n4, 8)) * 0.25f) * k
           b += (b - (ch(n1, 0) + ch(n2, 0) + ch(n3, 0) + ch(n4, 0)) * 0.25f) * k
         }
+        if (fx.structure != 0f) {
+          val ru = 0.0035f / aspect; val rv = 0.0035f
+          val n1 = at(u + ru, v + rv); val n2 = at(u - ru, v - rv); val n3 = at(u + ru, v - rv); val n4 = at(u - ru, v + rv)
+          val y = luma(r, g, b)
+          val k = fx.structure * 0.8f * (1f - abs(y - 0.5f) * 1.4f).coerceIn(0.2f, 1f)
+          r += (r - (ch(n1, 16) + ch(n2, 16) + ch(n3, 16) + ch(n4, 16)) * 0.25f) * k
+          g += (g - (ch(n1, 8) + ch(n2, 8) + ch(n3, 8) + ch(n4, 8)) * 0.25f) * k
+          b += (b - (ch(n1, 0) + ch(n2, 0) + ch(n3, 0) + ch(n4, 0)) * 0.25f) * k
+        }
         if (fx.clarity != 0f) {
           val ru = 0.012f / aspect; val rv = 0.012f
           val n1 = at(u + ru, v + rv); val n2 = at(u - ru, v - rv); val n3 = at(u + ru, v - rv); val n4 = at(u - ru, v + rv)
@@ -462,11 +490,13 @@ object StudioFxShader {
           var hr = 0f; var hg = 0f; var hb = 0f; var br2 = 0f; var bg2 = 0f; var bb2 = 0f
           for (i in 0 until 8) {
             // GPU uses y-up; sin(a) flips sign but the 8 taps are symmetric, so the sum is identical.
-            val s1 = at(u + cosA[i] * 0.012f, v + sinA[i] * aspect * 0.012f)
-            val l = luma(ch(s1, 16), ch(s1, 8), ch(s1, 0)); val m1 = maxOf(l - 0.7f, 0f)
+            val hs = 0.012f * fx.halSize; val bs = 0.03f * fx.bloomSize
+            val ht = 0.45f + fx.halThresh * 0.5f; val bt = 0.35f + fx.bloomThresh * 0.5f
+            val s1 = at(u + cosA[i] * hs, v + sinA[i] * aspect * hs)
+            val l = luma(ch(s1, 16), ch(s1, 8), ch(s1, 0)); val m1 = maxOf(l - ht, 0f)
             hr += m1; hg += m1 * 0.32f; hb += m1 * 0.12f
-            val s2 = at(u + cosA[i] * 0.03f, v + sinA[i] * aspect * 0.03f)
-            br2 += maxOf(ch(s2, 16) - 0.6f, 0f); bg2 += maxOf(ch(s2, 8) - 0.6f, 0f); bb2 += maxOf(ch(s2, 0) - 0.6f, 0f)
+            val s2 = at(u + cosA[i] * bs, v + sinA[i] * aspect * bs)
+            br2 += maxOf(ch(s2, 16) - bt, 0f); bg2 += maxOf(ch(s2, 8) - bt, 0f); bb2 += maxOf(ch(s2, 0) - bt, 0f)
           }
           val kh = fx.halation * 2.5f / 8f; val kb = fx.bloom * 1.6f / 8f
           r += hr * kh + br2 * kb; g += hg * kh + bg2 * kb; b += hb * kh + bb2 * kb
@@ -535,9 +565,11 @@ object StudioFxShader {
           r = r * sl * rb + sn; g = g * sl * rb + sn; b = b * sl * rb + sn
         }
         if (fx.vignette != 0f) {
-          val pxx = (uo - 0.5f) * aspect / norm; val pyy = (vo - 0.5f) / norm
-          val len = sqrt(pxx * pxx + pyy * pyy) * 1.25f
-          val k = 1f - fx.vignette * smooth(0.25f, 0.85f, len) * 0.85f; r *= k; g *= k; b *= k
+          val cxv = (uo - 0.5f) * aspect / norm; val cyv = (vo - 0.5f) / norm
+          val pxx = cxv + ((uo - 0.5f) * 0.9f - cxv) * fx.vigRound; val pyy = cyv + ((vo - 0.5f) * 0.9f - cyv) * fx.vigRound
+          val len = sqrt(pxx * pxx + pyy * pyy)
+          val m = 0.2f + fx.vigMid * 0.48f; val fw = fx.vigFeather * 0.48f
+          val k = 1f - fx.vignette * smooth(m - fw, m + fw, len) * 0.85f; r *= k; g *= k; b *= k
         }
         if (fx.grain > 0f) {
           val gpx = uo * cells; val gpy = (1f - vo) * cells / aspect

@@ -170,6 +170,9 @@ class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJ
         j.optJSONObject("fx")?.remove("showMask")
         val fx = FxParams(j.optJSONObject("fx"))
         val hdrTools = PostGrade.HdrTools.from(j.optJSONObject("hdr"))
+        val keepDate = payload.hasKey("keepDate") && payload.getBoolean("keepDate")
+        // a saved frame is a new photo, so it keeps today's date; a full export keeps the original's
+        val dateMs = if (keepDate && frameMs < 0) MediaLibrary.sourceDate(ctx, Uri.parse(uri)) else null
         var frameNote: String? = null
         val asPhoto = !isVideo || frameMs >= 0
         val src = if (frameMs >= 0) {
@@ -192,7 +195,7 @@ class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJ
             osd?.let { o -> o.configure(androidx.media3.common.util.Size(b.width, b.height)); android.graphics.Canvas(b).drawBitmap(o.getBitmap(0), 0f, 0f, null) }
           }) else null
           val item = PostGrade.gradePhoto(ctx, src, lut, name, { emitProgress(it) }, post,
-            PostGrade.PhotoOpts(format, keepHdr, rgb = rgb, p3 = p3, hdr = hdrTools, geo = fx.geo))
+            PostGrade.PhotoOpts(format, keepHdr, rgb = rgb, p3 = p3, hdr = hdrTools, geo = fx.geo, dateMs = dateMs))
           promise.resolve(itemMap(item).apply { frameNote?.let { putString("note", it) } })
         } else {
           var note: String? = null
@@ -200,7 +203,7 @@ class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJ
             PostGrade.gradeVideo(ctx, src, lut, name, { emitProgress(it) }, { item, err ->
               if (item != null) promise.resolve(itemMap(item).apply { note?.let { putString("note", it) } })
               else promise.reject("EXPORT", err ?: "Export failed.")
-            }, (if (fx.any) listOf(StudioFxEffect(fx, rasters)) else emptyList()) + listOfNotNull(osd?.let { androidx.media3.effect.OverlayEffect(listOf(it)) }), scale, PostGrade.VideoOpts(codec, keepHdr, rgb, hdrTools, if (payload.hasKey("bitrateMbps")) payload.getDouble("bitrateMbps").toFloat() else 0f)) { note = it }
+            }, (if (fx.any) listOf(StudioFxEffect(fx, rasters)) else emptyList()) + listOfNotNull(osd?.let { androidx.media3.effect.OverlayEffect(listOf(it)) }), scale, PostGrade.VideoOpts(codec, keepHdr, rgb, hdrTools, if (payload.hasKey("bitrateMbps")) payload.getDouble("bitrateMbps").toFloat() else 0f, dateMs)) { note = it }
           }
         }
       } catch (e: Exception) { promise.reject("EXPORT", e.message ?: "Export failed.", e) }

@@ -15,7 +15,7 @@ import {TimelineEditor} from './TimelineEditor';
 import {HdrImage, Studio, StudioPreview, type LibraryLut, type MediaProbe, type ThumbVariant} from './StudioNative';
 import {sampleImageUri, usePreviews} from './samplePreviews';
 import {
-  BUILTIN_LOOKS, canSwitchOff, COMP_LABEL, DEFAULT_GRADE, effectiveGrade, FILM_PRESETS, HSL_BANDS, INPUTS, MAX_MASKS, TOOL_GROUPS, cloneGrade, gradeJson, lutPayload,
+  BUILTIN_LOOKS, canSwitchOff, COMP_LABEL, DEFAULT_GRADE, effectiveGrade, FILM_PRESETS, withLook, HSL_BANDS, INPUTS, MAX_MASKS, TOOL_GROUPS, cloneGrade, gradeJson, lutPayload,
   newComp, newImageComp, newMask, normalizeGrade, TOOL_INFO, type CompKind, type CompMode, type Grade, type LutRef, type Mask, type MaskComp, type ToolId,
 } from './gradeModel';
 import {BrushPainter, ColorWheel, CompHandles, CurveEditor, Histogram, Slider} from './controls';
@@ -727,6 +727,9 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
           {tool === 'light' && <>
             {S('Exposure', 'exposure', {min: -3, max: 3, format: ev})}
             {S('Contrast', 'contrast')}{S('Highlights', 'highlights')}{S('Shadows', 'shadows')}{S('Whites', 'whites')}{S('Blacks', 'blacks')}
+            <Text style={[ui.section, {marginTop: 10}]}>FINE TONE</Text>
+            {S('Brightness', 'brightness')}{S('Midtones', 'midtones')}{S('Film contrast', 'filmContrast')}
+            {S('Shadow toe', 'toe')}{S('Hi. shoulder', 'shoulder')}
           </>}
           {tool === 'wb' && <>{S('Temperature', 'temperature')}{S('Tint', 'tint')}{S('Saturation', 'saturation')}{S('Vibrance', 'vibrance')}</>}
           {tool === 'wheels' && <WheelsPanel grade={grade} live={live} commit={commit} />}
@@ -745,16 +748,30 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
           {tool === 'masks' && <MasksPanel masks={masks} sel={maskSel} setSel={i => { setMaskSel(i); setCompSel(0); }} compSel={compSel} setCompSel={setCompSel}
             showMask={showMask} setShowMask={setShowMask} apply={apply} update={updateMask} commit={commit} painting={painting} setPainting={setPainting}
             brush={brush} setBrush={setBrush} isVideo={media.isVideo} uri={media.uri} frameMs={pos.positionMs} live={live} flash={flash} />}
-          {tool === 'filmlooks' && <FilmLooksGrid media={media} grade={grade} onPick={p => { apply(g => p.apply({...g, fx: {...g.fx}})); flash(p.name); }} />}
+          {tool === 'filmlooks' && <>
+            {grade.look && <>
+              <View style={{flexDirection: 'row', alignItems: 'center', gap: 8}}>
+                <Text style={[ui.section, {flex: 1}]}>{(FILM_PRESETS.find(p => p.id === grade.look!.id)?.name ?? 'Look').toUpperCase()}</Text>
+                <Btn label="Remove" onPress={() => apply(g => ({...g, look: null}))} />
+                <Btn label="Bake in" onPress={() => apply(g => ({...withLook(g), look: null}))} />
+              </View>
+              <Slider label="Amount" value={grade.look.amount} min={0} max={1} def={1} format={v => `${Math.round(v * 100)}%`}
+                onChange={v => live(g => ({...g, look: g.look ? {...g.look, amount: v} : null}))} onEnd={commit} />
+              <Text style={st.hint}>The look sits on top of your own grade. Bake in turns it into ordinary settings you can fine-tune tool by tool.</Text>
+            </>}
+            <FilmLooksGrid media={media} grade={grade} onPick={p => { apply(g => ({...g, look: {id: p.id, amount: g.look?.id === p.id ? g.look.amount : 1}})); flash(p.name); }} />
+          </>}
           {tool === 'film' && <>
             {S('3-Strip', 'technicolor', {min: 0, max: 1})}
             {S('Film satur.', 'filmSat')}
             {S('DIR couplers', 'dir', {min: 0, max: 1})}
             {S('Density', 'density')}
             {S('Bleach bypass', 'bleach', {min: 0, max: 1})}
+            {grade.bleach > 0 && <>{S('  Desaturation', 'bleachSat', {min: 0, max: 1})}{S('  Silver contrast', 'bleachCon', {min: 0, max: 1})}</>}
             {S('Fade', 'fade', {min: 0, max: 1})}
           </>}
-          {tool === 'details' && <>{FX('Sharpen', 'sharpen')}{FX('Clarity', 'clarity', {min: -1, max: 1})}</>}
+          {tool === 'details' && <>{FX('Sharpen', 'sharpen')}{FX('Structure', 'structure', {min: -1, max: 1})}{FX('Clarity', 'clarity', {min: -1, max: 1})}{S('Dehaze', 'dehaze')}</>}
+          {tool === 'separation' && <SeparationPanel grade={grade} live={live} commit={commit} apply={apply} />}
           {tool === 'mixer' && <MixerPanel grade={grade} live={live} commit={commit} apply={apply} />}
           {tool === 'colormix' && <ColourMixPanel grade={grade} live={live} commit={commit} />}
           {tool === 'foliage' && <>
@@ -766,9 +783,15 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
             <Text style={st.hint}>Hue: right moves greens towards olive and yellow, left towards teal.</Text>
           </>}
           {tool === 'frame' && <>
-            <Segmented grow value={String(grade.fx.frame)} onChange={v => apply(g => ({...g, fx: {...g.fx, frame: Number(v)}}))}
-              options={[{value: '0', label: 'Off'}, {value: String(2.39), label: '2.39'}, {value: String(2), label: '2:1'}, {value: String(1.85), label: '1.85'},
-                {value: String(4 / 3), label: '4:3'}, {value: String(1), label: '1:1'}]} />
+            <View style={{flexDirection: 'row', flexWrap: 'wrap', gap: 6}}>
+              {FRAME_SHAPES.map(f => (
+                <Pressable key={f.label} onPress={() => apply(g => ({...g, fx: {...g.fx, frame: f.v}}))} accessibilityRole="button" accessibilityLabel={`${f.label} ${f.note}`}
+                  style={[st.frameChip, Math.abs(grade.fx.frame - f.v) < 0.005 && st.frameChipOn]}>
+                  <Text style={[st.frameChipText, Math.abs(grade.fx.frame - f.v) < 0.005 && {color: '#000'}]}>{f.label}</Text>
+                  <Text style={[st.frameChipNote, Math.abs(grade.fx.frame - f.v) < 0.005 && {color: '#000'}]}>{f.note}</Text>
+                </Pressable>
+              ))}
+            </View>
             <Text style={st.hint}>Black bars to a cinema shape. The picture itself is not cropped or moved.</Text>
           </>}
           {tool === 'grain' && <>
@@ -784,7 +807,13 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
             {FX('Emulsion', 'grainRough', {def: 0.6})}{FX('Colour grain', 'grainColor', {def: 0.2})}
             {media.isVideo && FX('Gate weave', 'weave')}
           </>}
-          {tool === 'halation' && <>{FX('Halation', 'halation')}{FX('Bloom', 'bloom')}</>}
+          {tool === 'halation' && <>
+            {FX('Halation', 'halation')}{FX('Halo size', 'halSize', {min: 0.3, max: 3, def: 1, format: v => `${v.toFixed(1)}×`})}
+            {FX('Halo source', 'halThresh', {min: 0, max: 1, def: 0.5})}
+            <Text style={st.hint}>Halo source: higher = only the brightest lights glow.</Text>
+            {FX('Bloom', 'bloom')}{FX('Bloom radius', 'bloomSize', {min: 0.3, max: 3, def: 1, format: v => `${v.toFixed(1)}×`})}
+            {FX('Bloom threshold', 'bloomThresh', {min: 0, max: 1, def: 0.5})}
+          </>}
           {tool === 'lens' && <>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{gap: 6, paddingBottom: 4}}>
               {LENS_LOOKS.map(s => (
@@ -818,7 +847,11 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
             frameMs={pos.positionMs} guide={guide} setGuide={setGuide} flash={flash} />}
           {tool === 'stab' && <StabPanel grade={grade} live={live} commit={commit} apply={apply} media={media} flash={flash} />}
           {tool === 'vhs' && <RetroPanel grade={grade} live={live} commit={commit} apply={apply} />}
-          {tool === 'vignette' && FX('Vignette', 'vignette', {min: -1, max: 1})}
+          {tool === 'vignette' && <>
+            {FX('Amount', 'vignette', {min: -1, max: 1})}{FX('Midpoint', 'vigMid', {min: 0, max: 1, def: 0.5})}
+            {FX('Feather', 'vigFeather', {min: 0.02, max: 1, def: 0.5})}{FX('Roundness', 'vigRound', {min: 0, max: 1, def: 0})}
+            <Text style={st.hint}>Midpoint sets how far in the darkening starts; roundness 0 is a circle, 1 follows the frame.</Text>
+          </>}
           {tool === 'presets' && <LooksPanel media={media} grade={grade} looks={looks} onLooksChanged={onLooksChanged} apply={apply} flash={flash}
             onLibraryChanged={onLibraryChanged} />}
           <Pressable onPress={() => apply(() => ({...cloneGrade(DEFAULT_GRADE), input: grade.input}))} style={st.resetAll}>
@@ -864,7 +897,7 @@ const DIFFUSION: Array<{name: string; fx: Partial<Grade['fx']>}> = [
 ];
 
 const TOOL_ICONS: Record<ToolId, IconName> = {
-  details: 'triangle', mixer: 'blend', colormix: 'hexagon', foliage: 'leaf', frame: 'rectangle-horizontal',
+  details: 'triangle', separation: 'circles', mixer: 'blend', colormix: 'hexagon', foliage: 'leaf', frame: 'rectangle-horizontal',
   cst: 'aperture', hdr: 'zap', lut: 'layers', light: 'sun', wb: 'thermometer', wheels: 'gauge', curves: 'spline', hsl: 'droplet',
   qualifier: 'pipette', split: 'contrast', masks: 'square-dashed', filmlooks: 'film', film: 'swatch-book', grain: 'sparkles',
   halation: 'sun-medium', lens: 'focus', glow: 'wand-sparkles', vhs: 'video', vignette: 'circle-dashed', presets: 'save',
@@ -879,7 +912,7 @@ function toolChanged(g: Grade, t: ToolId): boolean {
     case 'cst': return g.input !== d.input || g.tone !== d.tone || g.gamutMap !== d.gamutMap || g.outSpace !== d.outSpace;
     case 'hdr': return g.hdr.highlights !== 0 || g.hdr.sat !== 0 || g.hdr.peak !== 1000;
     case 'lut': return !!g.lut || !!g.lut2;
-    case 'light': return [g.exposure, g.contrast, g.highlights, g.shadows, g.whites, g.blacks].some(v => v !== 0);
+    case 'light': return [g.exposure, g.contrast, g.highlights, g.shadows, g.whites, g.blacks, g.brightness, g.midtones, g.filmContrast, g.toe, g.shoulder].some(v => v !== 0);
     case 'wb': return [g.temperature, g.tint, g.saturation, g.vibrance].some(v => v !== 0);
     case 'wheels': return ne([g.lift, g.gamma, g.gain, g.offset], [d.lift, d.gamma, d.gain, d.offset]);
     case 'curves': return ne(g.curves, d.curves);
@@ -888,7 +921,9 @@ function toolChanged(g: Grade, t: ToolId): boolean {
     case 'split': return g.split.shSat > 0 || g.split.hiSat > 0;
     case 'masks': return g.fx.masks.length > 0;
     case 'film': return g.technicolor !== 0 || g.filmSat !== 0 || g.fade !== 0 || g.dir !== 0 || g.density !== 0 || g.bleach !== 0;
-    case 'details': return g.fx.sharpen > 0 || g.fx.clarity !== 0;
+    case 'details': return g.fx.sharpen > 0 || g.fx.clarity !== 0 || g.fx.structure !== 0 || g.dehaze !== 0;
+    case 'separation': return g.sep.amount !== 0;
+    case 'filmlooks': return !!g.look;
     case 'mixer': return ne(g.mixer, d.mixer);
     case 'colormix': return ne(g.tetra, d.tetra);
     case 'foliage': return ne(g.foliage, d.foliage);
@@ -926,6 +961,13 @@ function MixerPanel({grade, live, commit, apply}: {grade: Grade; live: (fn: (g: 
         <View style={{marginTop: 8}}>
           <Segmented value={row} onChange={r => setRow(r as 'r' | 'g' | 'b')} options={rows.map(r => ({value: r.k, label: r.label}))} />
         </View>
+      )}
+      {!grade.mixer.mono && (
+        <Pressable onPress={() => apply(g => ({...g, mixer: {...g.mixer, keepLuma: !g.mixer.keepLuma}}))} style={st.keepDateRow}
+          accessibilityRole="switch" accessibilityState={{checked: grade.mixer.keepLuma}}>
+          <Text style={[st.keepDateTitle, {flex: 1}]}>Preserve brightness</Text>
+          <View style={[st.switchTrack, grade.mixer.keepLuma && st.switchTrackOn]}><View style={[st.switchKnob, grade.mixer.keepLuma && st.switchKnobOn]} /></View>
+        </Pressable>
       )}
       {(['Red', 'Green', 'Blue'] as const).map((n, i) => (
         <Slider key={n} label={`${n} in`} value={v[i]} min={-1} max={2} def={({r: 0, g: 1, b: 2}[cur] === i ? 1 : 0)}
@@ -968,6 +1010,34 @@ function ColourMixPanel({grade, live, commit}: {grade: Grade; live: (fn: (g: Gra
           onChange={v => live(g => ({...g, tetra: g.tetra.map((p, k) => (k === i ? p.map((y, j) => (j === s ? v : y)) : p))}))} onEnd={commit} />
       ))}
       <Text style={st.hint}>Moves {m.label.toLowerCase()} towards its neighbours; colours in between follow smoothly. Negative moves it away.</Text>
+    </>
+  );
+}
+
+const FRAME_SHAPES = [
+  {v: 0, label: 'Off', note: 'no bars'}, {v: 2.76, label: '2.76', note: '70mm epic'}, {v: 2.39, label: '2.39', note: 'scope'},
+  {v: 2, label: '2:1', note: 'modern'}, {v: 1.85, label: '1.85', note: 'flat'}, {v: 1.66, label: '1.66', note: '16mm'},
+  {v: 16 / 9, label: '16:9', note: 'TV'}, {v: 4 / 3, label: '4:3', note: '8mm / TV'}, {v: 1, label: '1:1', note: 'square'},
+  {v: 4 / 5, label: '4:5', note: 'portrait'}, {v: 9 / 16, label: '9:16', note: 'stories'},
+];
+
+const SEP_TARGETS = [{n: 'Skin', h: 25}, {n: 'Sunset', h: 35}, {n: 'Foliage', h: 100}, {n: 'Sky', h: 210}];
+
+function SeparationPanel({grade, live, commit, apply}: {grade: Grade; live: (fn: (g: Grade) => Grade) => void; commit: () => void; apply: (fn: (g: Grade) => Grade) => void}) {
+  return (
+    <>
+      <Slider label="Amount" value={grade.sep.amount} min={-1} max={1} def={0} onChange={v => live(g => ({...g, sep: {...g.sep, amount: v}}))} onEnd={commit} />
+      <Slider label="Target" value={grade.sep.hue} min={0} max={360} def={25} format={v => `${Math.round(v)}°`} accent={hueColor(grade.sep.hue)}
+        gradient={['hsl(0,85%,55%)', 'hsl(60,85%,55%)', 'hsl(120,85%,55%)', 'hsl(180,85%,55%)', 'hsl(240,85%,55%)', 'hsl(300,85%,55%)', 'hsl(360,85%,55%)']}
+        onChange={v => live(g => ({...g, sep: {...g.sep, hue: v}}))} onEnd={commit} />
+      <View style={{flexDirection: 'row', gap: 6, marginTop: 4}}>
+        {SEP_TARGETS.map(t => (
+          <Pressable key={t.n} onPress={() => apply(g => ({...g, sep: {...g.sep, hue: t.h}}))} style={st.grainChip} accessibilityRole="button" accessibilityLabel={`Target ${t.n}`}>
+            <Text style={st.grainChipText}>{t.n}</Text>
+          </Pressable>
+        ))}
+      </View>
+      <Text style={st.hint}>The target colour stays put. Positive: every other colour moves further from it (clean, graded contrast). Negative: colours wash towards it.</Text>
     </>
   );
 }
@@ -1118,18 +1188,19 @@ function CurvesPanel({grade, live, commit, apply, scope}: {grade: Grade; live: (
 }
 
 function HslPanel({grade, live, commit, apply}: {grade: Grade; live: (fn: (g: Grade) => Grade) => void; commit: () => void; apply: (fn: (g: Grade) => Grade) => void}) {
-  const [mode, setMode] = useState<'hue' | 'sat' | 'lum'>('hue');
+  const [mode, setMode] = useState<'hue' | 'sat' | 'lum' | 'den'>('hue');
   return (
     <View>
       <View style={{flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 4}}>
-        <Segmented value={mode} onChange={setMode} options={[{value: 'hue', label: 'Hue vs Hue'}, {value: 'sat', label: 'Hue vs Sat'}, {value: 'lum', label: 'Hue vs Lum'}]} />
+        <Segmented value={mode} onChange={setMode} options={[{value: 'hue', label: 'Hue'}, {value: 'sat', label: 'Sat.'}, {value: 'lum', label: 'Light'}, {value: 'den', label: 'Density'}]} />
         <View style={{flex: 1}} />
         <Btn label="Reset" onPress={() => apply(g => ({...g, hsl: {...g.hsl, [mode]: Array(8).fill(0)}}))} />
       </View>
       {HSL_BANDS.map((b, i) => {
         const h = HSL_HUES[i];
         const grad = mode === 'hue' ? [`hsl(${h - 40}, 85%, 55%)`, `hsl(${h}, 85%, 55%)`, `hsl(${h + 40}, 85%, 55%)`]
-          : mode === 'sat' ? ['hsl(0, 0%, 50%)', `hsl(${h}, 100%, 50%)`] : ['#050505', `hsl(${h}, 85%, 50%)`, '#FAFAFA'];
+          : mode === 'sat' ? ['hsl(0, 0%, 50%)', `hsl(${h}, 100%, 50%)`] : mode === 'den' ? [`hsl(${h}, 60%, 72%)`, `hsl(${h}, 85%, 50%)`, `hsl(${h}, 90%, 22%)`]
+          : ['#050505', `hsl(${h}, 85%, 50%)`, '#FAFAFA'];
         return (
           <Slider key={b.label} label={b.label} value={grade.hsl[mode][i]} gradient={grad} accent={b.color} onEnd={commit}
             onChange={v => live(g => { const a = [...g.hsl[mode]]; a[i] = v; return {...g, hsl: {...g.hsl, [mode]: a}}; })} />
@@ -1477,7 +1548,7 @@ function MasksPanel({masks, sel, setSel, compSel, setCompSel, showMask, setShowM
 /** Film presets, each previewed on the clip being graded (your current grade + the preset, film effects included). */
 function FilmLooksGrid({media, grade, onPick}: {media: Media; grade: Grade; onPick: (p: typeof FILM_PRESETS[number]) => void}) {
   const variants = useMemo<ThumbVariant[]>(() => FILM_PRESETS.map(p => ({
-    key: p.id, grade: gradeJson(p.apply({...cloneGrade(grade), fx: {...grade.fx, masks: []}})),
+    key: p.id, grade: gradeJson({...cloneGrade(grade), look: {id: p.id, amount: 1}, fx: {...grade.fx, masks: []}}),
   })), [grade]);
   const thumbs = usePreviews(variants, `film:${media.uri}:${gradeJson(grade)}`, {uri: media.uri, isVideo: media.isVideo});
   return (
@@ -1582,6 +1653,7 @@ function ExportSheet({visible, onClose, media, grade, flash, onLibraryChanged, f
   const [format, setFormat] = useState<'jpeg' | 'png'>('jpeg');
   /** Custom bitrate (Mbit/s), used when quality is 0 ("Custom"). */
   const [mbps, setMbps] = useState(50);
+  const [keepDate, setKeepDate] = useState(true);
   const [probe, setProbe] = useState<MediaProbe | null>(null);
   // remembered export settings: restored when the sheet opens, saved when they change
   const loaded = useRef(false);
@@ -1594,12 +1666,13 @@ function ExportSheet({visible, onClose, media, grade, flash, onLibraryChanged, f
         if (typeof v.keepHdr === 'boolean') setKeepHdr(v.keepHdr);
         if (v.format === 'jpeg' || v.format === 'png') setFormat(v.format);
         if (typeof v.mbps === 'number') setMbps(Math.min(200, Math.max(2, v.mbps)));
+        if (typeof v.keepDate === 'boolean') setKeepDate(v.keepDate);
       }
     }).catch(() => {}).finally(() => { loaded.current = true; });
   }, []);
   useEffect(() => {
-    if (loaded.current) AsyncStorage.setItem(EXPORT_KEY, JSON.stringify({quality, codec, keepHdr, format, mbps})).catch(() => {});
-  }, [quality, codec, keepHdr, format, mbps]);
+    if (loaded.current) AsyncStorage.setItem(EXPORT_KEY, JSON.stringify({quality, codec, keepHdr, format, mbps, keepDate})).catch(() => {});
+  }, [quality, codec, keepHdr, format, mbps, keepDate]);
   useEffect(() => {
     if (!visible) return;
     let alive = true;
@@ -1625,7 +1698,7 @@ function ExportSheet({visible, onClose, media, grade, flash, onLibraryChanged, f
     setProgress(0); bar.setValue(0);
     try {
       const r = await Studio.exportMedia({uri: media.uri, isVideo: media.isVideo, name: media.name, label: grade.lut?.name ?? 'Studio',
-        grade: gradeJson(grade), bitrateScale: quality || 1, codec, keepHdr, format, ...(asFrame ? {frameMs} : {}),
+        grade: gradeJson(grade), bitrateScale: quality || 1, codec, keepHdr, format, keepDate, ...(asFrame ? {frameMs} : {}),
         ...(media.isVideo && quality === 0 ? {bitrateMbps: Math.round(mbps)} : {})});
       setProgress(null); onClose();
       flash(asFrame ? `Frame saved to Pictures/CineCraft · ${r.note ?? `JPEG · ${cs}`}` : `Saved to ${media.isVideo ? 'Movies' : 'Pictures'}/CineCraft · ${r.note ?? summary}`);
@@ -1689,6 +1762,13 @@ function ExportSheet({visible, onClose, media, grade, flash, onLibraryChanged, f
             </View>
           )}
           <Text style={st.hint}>Output: {summary}{media.isVideo && quality === 0 ? ` · ${Math.round(mbps)} Mb/s` : ''}{media.isVideo && grade.fx.stabId && grade.fx.stab > 0 && !grade.off.includes('stab') ? ' · stabilised' : ''}</Text>
+          <Pressable onPress={() => setKeepDate(k => !k)} style={st.keepDateRow} accessibilityRole="switch" accessibilityState={{checked: keepDate}}>
+            <View style={{flex: 1}}>
+              <Text style={st.keepDateTitle}>Keep original date</Text>
+              <Text style={st.hint}>The copy gets the original's capture date, so it sits next to it in your gallery.</Text>
+            </View>
+            <View style={[st.switchTrack, keepDate && st.switchTrackOn]}><View style={[st.switchKnob, keepDate && st.switchKnobOn]} /></View>
+          </Pressable>
           <Text style={st.hint}>Export settings are remembered for next time.</Text>
           <Btn variant="primary" label={`Save ${media.isVideo ? 'video' : 'photo'}`} onPress={() => doExport()} />
           {media.isVideo && <>
@@ -1814,6 +1894,16 @@ const st = StyleSheet.create({
   lutCardName: {color: theme.textDim, fontSize: 10.5, fontWeight: '700', textAlign: 'center', marginTop: 4},
   presetGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
   presetCard: {width: '48%', backgroundColor: theme.surface2, borderRadius: 12, padding: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.lineStrong},
+  frameChip: {paddingHorizontal: 12, paddingVertical: 7, borderRadius: 12, backgroundColor: theme.surface2, alignItems: 'center', minWidth: 64},
+  frameChipOn: {backgroundColor: theme.accent},
+  frameChipText: {color: theme.text, fontSize: 14, fontWeight: '700'},
+  frameChipNote: {color: theme.textDim, fontSize: 10, marginTop: 1},
+  keepDateRow: {flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 8},
+  keepDateTitle: {color: theme.text, fontSize: 15, fontWeight: '600'},
+  switchTrack: {width: 44, height: 26, borderRadius: 13, backgroundColor: theme.surface2, padding: 3, justifyContent: 'center'},
+  switchTrackOn: {backgroundColor: theme.accent},
+  switchKnob: {width: 20, height: 20, borderRadius: 10, backgroundColor: theme.textDim},
+  switchKnobOn: {backgroundColor: '#000', alignSelf: 'flex-end'},
   mixChip: {flex: 1, alignItems: 'center', gap: 4, paddingVertical: 8, borderRadius: 12, backgroundColor: theme.surface2, borderWidth: 1, borderColor: 'transparent'},
   mixChipOn: {borderColor: theme.accent},
   mixDot: {width: 18, height: 18, borderRadius: 9},

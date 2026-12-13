@@ -56,7 +56,7 @@ export interface Grade {
   saturation: number; vibrance: number; fade: number;
   lift: number[]; gamma: number[]; gain: number[]; offset: number[];
   curves: {m: number[]; r: number[]; g: number[]; b: number[]};
-  hsl: {hue: number[]; sat: number[]; lum: number[]};
+  hsl: {hue: number[]; sat: number[]; lum: number[]; den: number[]};
   split: {shHue: number; shSat: number; hiHue: number; hiSat: number; balance: number};
   qualifier: {enabled: boolean; hue: number; width: number; satMin: number; lumMin: number; lumMax: number; soft: number;
     hueShift: number; sat: number; exposure: number};
@@ -74,11 +74,17 @@ export interface Grade {
   /** Skin tones: even out, hue, saturation, brightness (skin only). */
   skin: {uniform: number; hue: number; sat: number; lum: number};
   /** Channel mixer: each output channel as a mix of the input R, G, B (identity rows = no change); mono = black & white. */
-  mixer: {r: number[]; g: number[]; b: number[]; mono: boolean};
+  mixer: {r: number[]; g: number[]; b: number[]; mono: boolean; keepLuma: boolean};
+  /** Colour separation: amount (+ spreads hues away from the target, − washes them towards it) and the target hue (°). */
+  sep: {amount: number; hue: number};
+  /** Shadow toe and highlight shoulder (film-style ends of the tone curve). */
+  toe: number; shoulder: number;
+  /** A film look laid over the grade, blended by amount (0..1). */
+  look: {id: string; amount: number} | null;
   /** Colour mix: the six corners of the colour cube (R, G, B, C, M, Y), each moved towards its two neighbours (-1..1). */
   tetra: number[][];
   /** Film density (saturated colours deeper), bleach bypass amount, foliage (greens) hue / saturation / brightness. */
-  density: number; bleach: number;
+  density: number; bleach: number; bleachSat: number; bleachCon: number;
   foliage: {hue: number; sat: number; lum: number};
   /** Print film simulation. */
   print: {on: boolean; paper: 'matte' | 'neutral' | 'glossy'; tint: number; rolloff: number};
@@ -91,7 +97,10 @@ export interface Grade {
     /** Black mist filter, skin smoothing, tape damage, TV signal. */
     mist: number; skinSmooth: number; tape: number; tv: number;
     /** Details (sharpen, clarity), gate weave, cinematic frame (bars to this width:height, 0 = off). */
-    sharpen: number; clarity: number; weave: number; frame: number;
+    sharpen: number; clarity: number; weave: number; frame: number; structure: number;
+    /** Vignette shape and halation / bloom spread and threshold. */
+    vigMid: number; vigFeather: number; vigRound: number;
+    halSize: number; halThresh: number; bloomSize: number; bloomThresh: number;
     /** Camcorder date / time stamp. */
     vcr: {on: boolean; text: string};
     /** Stabilisation strength and the analysed path id (videos). */
@@ -112,7 +121,7 @@ export const DEFAULT_GRADE: Grade = {
   saturation: 0, vibrance: 0, fade: 0,
   lift: [0, 0, 0, 0], gamma: [0, 0, 0, 0], gain: [0, 0, 0, 0], offset: [0, 0, 0, 0],
   curves: {m: [...LIN], r: [...LIN], g: [...LIN], b: [...LIN]},
-  hsl: {hue: Array(8).fill(0), sat: Array(8).fill(0), lum: Array(8).fill(0)},
+  hsl: {hue: Array(8).fill(0), sat: Array(8).fill(0), lum: Array(8).fill(0), den: Array(8).fill(0)},
   split: {shHue: 200, shSat: 0, hiHue: 35, hiSat: 0, balance: 0},
   qualifier: {enabled: false, hue: 25, width: 25, satMin: 0.15, lumMin: 0.1, lumMax: 0.95, soft: 0.5, hueShift: 0, sat: 0, exposure: 0},
   technicolor: 0, filmSat: 0,
@@ -125,15 +134,19 @@ export const DEFAULT_GRADE: Grade = {
     {on: false, from: 30, range: 25, to: 22, sat: 0, lum: 0},
   ],
   skin: {uniform: 0, hue: 0, sat: 0, lum: 0},
-  mixer: {r: [1, 0, 0], g: [0, 1, 0], b: [0, 0, 1], mono: false},
+  mixer: {r: [1, 0, 0], g: [0, 1, 0], b: [0, 0, 1], mono: false, keepLuma: false},
+  sep: {amount: 0, hue: 25},
+  toe: 0, shoulder: 0,
+  look: null,
   tetra: [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]],
-  density: 0, bleach: 0,
+  density: 0, bleach: 0, bleachSat: 0.5, bleachCon: 1,
   foliage: {hue: 0, sat: 0, lum: 0},
   print: {on: false, paper: 'neutral', tint: 0, rolloff: 0.5},
   off: [],
   lut: null, lut2: null,
   fx: {vignette: 0, grain: 0, grainSize: 1, grainRough: 0.6, grainColor: 0.2, halation: 0, bloom: 0, ca: 0, distort: 0, glow: 0, soft: 0, vhs: 0, masks: [],
-    mist: 0, skinSmooth: 0, tape: 0, tv: 0, sharpen: 0, clarity: 0, weave: 0, frame: 0, vcr: {on: false, text: 'PLAY ▶'}, stab: 0, stabId: '',
+    mist: 0, skinSmooth: 0, tape: 0, tv: 0, sharpen: 0, clarity: 0, weave: 0, frame: 0, structure: 0,
+    vigMid: 0.5, vigFeather: 0.5, vigRound: 0, halSize: 1, halThresh: 0.5, bloomSize: 1, bloomThresh: 0.5, vcr: {on: false, text: 'PLAY ▶'}, stab: 0, stabId: '',
     geo: {crop: {x: 0, y: 0, w: 1, h: 1}, angle: 0, persH: 0, persV: 0, desqueeze: 1, flipH: false, flipV: false}},
 };
 
@@ -172,6 +185,9 @@ export function normalizeGrade(g: any): Grade {
   out.skin = {...DEFAULT_GRADE.skin, ...(g?.skin ?? {})};
   out.print = {...DEFAULT_GRADE.print, ...(g?.print ?? {})};
   out.mixer = {...cloneGrade(DEFAULT_GRADE).mixer, ...(g?.mixer ?? {})};
+  out.sep = {...DEFAULT_GRADE.sep, ...(g?.sep ?? {})};
+  out.hsl = {...cloneGrade(DEFAULT_GRADE).hsl, ...(g?.hsl ?? {})};
+  out.look = g?.look && typeof g.look.id === 'string' ? {id: g.look.id, amount: Number(g.look.amount ?? 1)} : null;
   out.foliage = {...DEFAULT_GRADE.foliage, ...(g?.foliage ?? {})};
   out.tetra = DEFAULT_GRADE.tetra.map((d, i) => (Array.isArray(g?.tetra?.[i]) ? [Number(g.tetra[i][0]) || 0, Number(g.tetra[i][1]) || 0] : [...d]));
   out.remap = DEFAULT_GRADE.remap.map((d, i) => ({...d, ...(g?.remap?.[i] ?? {})}));
@@ -232,7 +248,8 @@ export function lutPayload(l: LutRef | null): object | null {
 /** What each switchable tool owns: switching a tool off resets these to their defaults in what the engine sees. */
 const TOOL_RESET: Partial<Record<ToolId, (g: Grade, d: Grade) => Grade>> = {
   lut: g => ({...g, lut: null, lut2: null}),
-  light: (g, d) => ({...g, exposure: d.exposure, contrast: d.contrast, highlights: d.highlights, shadows: d.shadows, whites: d.whites, blacks: d.blacks}),
+  light: (g, d) => ({...g, exposure: d.exposure, contrast: d.contrast, highlights: d.highlights, shadows: d.shadows, whites: d.whites, blacks: d.blacks,
+    brightness: d.brightness, midtones: d.midtones, filmContrast: d.filmContrast, toe: d.toe, shoulder: d.shoulder}),
   tone: (g, d) => ({...g, brightness: d.brightness, midtones: d.midtones, dehaze: d.dehaze, filmContrast: d.filmContrast}),
   wb: (g, d) => ({...g, temperature: d.temperature, tint: d.tint, saturation: d.saturation, vibrance: d.vibrance}),
   wheels: (g, d) => ({...g, lift: d.lift, gamma: d.gamma, gain: d.gain, offset: d.offset}),
@@ -247,7 +264,9 @@ const TOOL_RESET: Partial<Record<ToolId, (g: Grade, d: Grade) => Grade>> = {
   masks: g => ({...g, fx: {...g.fx, masks: []}}),
   hdr: (g, d) => ({...g, hdr: d.hdr}),
   film: g => ({...g, technicolor: 0, filmSat: 0, fade: 0, dir: 0, density: 0, bleach: 0}),
-  details: g => ({...g, fx: {...g.fx, sharpen: 0, clarity: 0}}),
+  details: (g, d) => ({...g, dehaze: d.dehaze, fx: {...g.fx, sharpen: 0, clarity: 0, structure: 0}}),
+  separation: (g, d) => ({...g, sep: d.sep}),
+  filmlooks: g => ({...g, look: null}),
   mixer: (g, d) => ({...g, mixer: d.mixer}),
   colormix: (g, d) => ({...g, tetra: d.tetra}),
   foliage: (g, d) => ({...g, foliage: d.foliage}),
@@ -264,9 +283,31 @@ const TOOL_RESET: Partial<Record<ToolId, (g: Grade, d: Grade) => Grade>> = {
 };
 export const canSwitchOff = (t: ToolId) => !!TOOL_RESET[t];
 /** The grade as the engine should see it: tools that are switched off are reset. */
+/** Blends every number of `a` towards `b` (strings / booleans switch at the half-way point). */
+function blendDeep(a: any, b: any, t: number): any {
+  if (typeof a === 'number' && typeof b === 'number') return a + (b - a) * t;
+  if (Array.isArray(a) && Array.isArray(b) && a.length === b.length) return a.map((x, i) => blendDeep(x, b[i], t));
+  if (a && b && typeof a === 'object' && typeof b === 'object' && !Array.isArray(a)) {
+    const o: any = {...a};
+    for (const k of Object.keys(b)) o[k] = k in a ? blendDeep(a[k], b[k], t) : b[k];
+    return o;
+  }
+  return t >= 0.5 ? b : a;
+}
+
+/** The grade with its film look layer applied at the look's amount. */
+export function withLook(g: Grade): Grade {
+  const p = g.look && FILM_PRESETS.find(x => x.id === g.look!.id);
+  if (!p || !g.look || g.look.amount <= 0) return g;
+  const base: Grade = {...g, look: null};
+  const full = p.apply(cloneGrade(base));
+  return blendDeep(base, {...full, look: null, fx: {...full.fx, masks: base.fx.masks}}, Math.min(1, g.look.amount));
+}
+
 export function effectiveGrade(g: Grade, opts?: {noGeo?: boolean}): Grade {
   let out = g;
   for (const t of g.off ?? []) { const f = TOOL_RESET[t]; if (f) out = f(out, DEFAULT_GRADE); }
+  out = withLook(out);
   // mask editing works on the plain source frame: no crop or stabilisation, so the handles line up with the picture
   if (opts?.noGeo) out = {...out, fx: {...out.fx, geo: DEFAULT_GRADE.fx.geo, stab: 0}};
   return out;
@@ -378,7 +419,7 @@ export const FILM_PRESETS: Array<{id: string; name: string; note: string; apply:
 /** Tool sections, grouped like a desktop grading app: Colour / Film / Effects. */
 export type ToolId =
   | 'cst' | 'hdr' | 'lut' | 'light' | 'tone' | 'wb' | 'wheels' | 'logwheels' | 'zones' | 'curves' | 'hsl' | 'remap' | 'skin'
-  | 'qualifier' | 'split' | 'masks' | 'details' | 'mixer'
+  | 'qualifier' | 'split' | 'masks' | 'details' | 'mixer' | 'separation'
   | 'filmlooks' | 'film' | 'colormix' | 'foliage' | 'print' | 'grain' | 'halation'
   | 'lens' | 'glow' | 'vhs' | 'vignette' | 'presets'
   | 'crop' | 'frame' | 'stab';
@@ -387,8 +428,8 @@ export const TOOL_GROUPS: Array<{id: string; label: string; tools: Array<{id: To
   {id: 'color', label: 'Colour', tools: [
     {id: 'light', label: 'Light'}, {id: 'wb', label: 'White bal.'}, {id: 'lut', label: 'LUTs'}, {id: 'curves', label: 'Curves'},
     {id: 'hsl', label: 'HSL'}, {id: 'wheels', label: 'Wheels'}, {id: 'details', label: 'Details'}, {id: 'masks', label: 'Masks'},
-    {id: 'tone', label: 'Tone'}, {id: 'split', label: 'Split tone'}, {id: 'logwheels', label: 'Log wheels'}, {id: 'zones', label: 'HDR zones'},
-    {id: 'mixer', label: 'Channel mix'}, {id: 'remap', label: 'Colour remap'}, {id: 'skin', label: 'Skin'}, {id: 'qualifier', label: 'Qualifier'},
+    {id: 'split', label: 'Split tone'}, {id: 'logwheels', label: 'Tone wheels'}, {id: 'zones', label: 'HDR zones'},
+    {id: 'mixer', label: 'Channel mix'}, {id: 'separation', label: 'Separation'}, {id: 'remap', label: 'Colour remap'}, {id: 'skin', label: 'Skin'}, {id: 'qualifier', label: 'Qualifier'},
     {id: 'cst', label: 'Colour mgmt'}, {id: 'hdr', label: 'HDR'},
   ]},
   {id: 'film', label: 'Film', tools: [
@@ -410,7 +451,7 @@ export const TOOL_INFO: Record<ToolId, {what: string; tip: string}> = {
     tip: 'Set this first. If footage is already normal (not LOG), leave it on Rec.709.'},
   lut: {what: 'A LUT (look-up table) is a saved colour look. Import .cube or HaldCLUT files, or use the built-in looks. A second LUT slot lets you stack a creative look on top of a technical one.',
     tip: 'Lower the intensity to blend a strong LUT with your own grade.'},
-  light: {what: 'Overall brightness and contrast. Highlights and shadows recover detail at either end; whites and blacks set the brightest and darkest points.',
+  light: {what: 'Everything about brightness in one place. Exposure and contrast first; highlights and shadows recover detail at either end; whites and blacks set the end points. Fine tone: brightness lifts the mids without clipping, midtones moves only the middle greys, film contrast is a soft film S-curve, shadow toe deepens (or lifts) the darkest tones and highlight shoulder rolls the brightest ones off gently.',
     tip: 'Fix exposure here before you touch colour.'},
   wb: {what: 'White balance and saturation. Temperature moves blue ↔ amber, tint moves green ↔ magenta. Vibrance boosts muted colours more than already-strong ones.',
     tip: 'Make something white in the shot look neutral, then add warmth or coolness for mood.'},
@@ -428,8 +469,10 @@ export const TOOL_INFO: Record<ToolId, {what: string; tip: string}> = {
     tip: 'Teal shadows with warm highlights is the blockbuster look; keep the amounts low.'},
   masks: {what: 'Correct only part of the frame. Build a mask from a brush, linear, radial, rectangle or curve (pen) shapes, the AI subject or background, the sky, or a picture (image mask). Combine pieces with Add, Subtract, Intersect, Multiply or Difference, refine by brightness or colour, then apply its own correction. On video, Track makes a mask follow the subject.',
     tip: 'Use Show to see exactly what is selected. Track works best on a clear, textured area.'},
-  details: {what: 'Sharpen brings out fine edges and texture. Clarity adds contrast to mid-sized detail (faces, clouds, fabric) without changing overall brightness; negative clarity softens it for a dreamy look.',
+  details: {what: 'Sharpen brings out fine edges. Structure adds punch to fine texture (skin pores, bark, fabric). Clarity adds contrast to mid-sized detail (faces, clouds) without changing overall brightness; negative values soften. Dehaze cuts haze and fog (or adds it when negative).',
     tip: 'Sharpen a little for phone screens; heavy sharpening shows halos around edges.'},
+  separation: {what: 'Colour separation builds contrast between colours. Pick a target colour (often skin): it stays where it is while every other hue moves further away from it, so the picture gets the clean complementary colour of a graded film. Negative values do the opposite and wash all colours towards the target, for a unified tint.',
+    tip: 'Target skin (about 25°) and add a little: faces stay natural while backgrounds turn cooler and cleaner.'},
   mixer: {what: 'Builds each output channel from a mix of the red, green and blue input channels. Mono turns the picture black and white using the red row, so you choose how each colour turns grey, like a coloured filter on black-and-white film.',
     tip: 'For dramatic skies in black and white, raise red and lower blue in Mono.'},
   colormix: {what: 'Moves each of the six main colours (red, green, blue, cyan, magenta, yellow) towards its neighbours. Everything in between follows smoothly, so the colour palette shifts without hard edges.',

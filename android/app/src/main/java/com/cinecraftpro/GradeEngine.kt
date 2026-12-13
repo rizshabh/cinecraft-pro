@@ -2,6 +2,7 @@ package com.cinecraftpro
 
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
@@ -37,6 +38,12 @@ object GradeEngine {
     val dehaze = j.optDouble("dehaze", 0.0).toFloat()
     val filmContrast = j.optDouble("filmContrast", 0.0).toFloat()
     val dir = j.optDouble("dir", 0.0).toFloat()
+    /** Film-style tone ends: shadow toe (+ = deeper, softer entry into black) and highlight shoulder (+ = gentler roll-off). */
+    val toe = j.optDouble("toe", 0.0).toFloat()
+    val shoulder = j.optDouble("shoulder", 0.0).toFloat()
+    /** Colour separation: expand hues away from (or, negative, wash them towards) a target hue that stays anchored. */
+    val sepAmount = j.optJSONObject("sep")?.optDouble("amount", 0.0)?.toFloat() ?: 0f
+    val sepHue = j.optJSONObject("sep")?.optDouble("hue", 25.0)?.toFloat() ?: 25f
     /** HDR zones: exposure (stops) for black, shadow, dark, light, highlight, specular, by scene brightness. */
     val zones = FloatArray(6) { i -> j.optJSONArray("zones")?.optDouble(i, 0.0)?.toFloat() ?: 0f }
     val lw = j.optJSONObject("logWheels")
@@ -83,6 +90,8 @@ object GradeEngine {
     val hslHue = arr8(hsl?.optJSONArray("hue"))
     val hslSat = arr8(hsl?.optJSONArray("sat"))
     val hslLum = arr8(hsl?.optJSONArray("lum"))
+    /** Per-colour density: + makes that colour deeper and darker like film dye, − lighter and thinner. */
+    val hslDen = arr8(hsl?.optJSONArray("den"))
     val split = j.optJSONObject("split")
     val shHue = split?.optDouble("shHue", 200.0)?.toFloat() ?: 200f
     val shSat = split?.optDouble("shSat", 0.0)?.toFloat() ?: 0f
@@ -106,6 +115,7 @@ object GradeEngine {
       if (a.indices.all { abs(a[it] - id[it]) < 1e-4f } && !m.optBoolean("mono", false)) null else a
     }
     val mixerMono = j.optJSONObject("mixer")?.optBoolean("mono", false) ?: false
+    val mixerKeepLuma = j.optJSONObject("mixer")?.optBoolean("keepLuma", false) ?: false
     /** Six-vertex colour mix: each primary / secondary corner of the colour cube moved towards its neighbours. */
     val tetra: Array<FloatArray>? = j.optJSONArray("tetra")?.let { t ->
       val v = Array(6) { i -> floatArrayOf(t.optJSONArray(i)?.optDouble(0, 0.0)?.toFloat() ?: 0f, t.optJSONArray(i)?.optDouble(1, 0.0)?.toFloat() ?: 0f) }
@@ -124,6 +134,8 @@ object GradeEngine {
     /** Film density (darker, richer saturated colours), bleach bypass, foliage hue / saturation / brightness. */
     val density = j.optDouble("density", 0.0).toFloat()
     val bleach = j.optDouble("bleach", 0.0).toFloat()
+    val bleachSat = j.optDouble("bleachSat", 0.5).toFloat().coerceIn(0f, 1f)
+    val bleachCon = j.optDouble("bleachCon", 1.0).toFloat().coerceIn(0f, 1f)
     val foliage = j.optJSONObject("foliage")
     val folHue = foliage?.optDouble("hue", 0.0)?.toFloat() ?: 0f
     val folSat = foliage?.optDouble("sat", 0.0)?.toFloat() ?: 0f
@@ -381,7 +393,7 @@ object GradeEngine {
     val wbG = 1f - 0.14f * p.tint
     val wbB = 1f - 0.22f * p.temperature + 0.06f * p.tint
     val satK = 1f + p.saturation
-    val hasHsl = p.hslHue.any { it != 0f } || p.hslSat.any { it != 0f } || p.hslLum.any { it != 0f }
+    val hasHsl = p.hslHue.any { it != 0f } || p.hslSat.any { it != 0f } || p.hslLum.any { it != 0f } || p.hslDen.any { it != 0f }
     val shTint = FloatArray(3).also { hsvToRgb(p.shHue, 1f, 1f, it) }
     val hiTint = FloatArray(3).also { hsvToRgb(p.hiHue, 1f, 1f, it) }
 
@@ -476,6 +488,13 @@ object GradeEngine {
           for (i in 0..2) c[i] = mixf(c[i], 0.72f + (y - 0.5f) * 0.3f, k * 0.45f)
         }
       }
+      if (p.toe != 0f || p.shoulder != 0f) for (i in 0..2) {
+        val x = c[i]
+        if (x in 0f..1f) {
+          val bt = (1f - min(x / 0.4f, 1f)); val bs = (1f - min((1f - x) / 0.4f, 1f))
+          c[i] = x - p.toe * 0.9f * x * bt * bt - p.shoulder * 0.9f * (1f - x) * bs * bs
+        }
+      }
       if (p.filmContrast != 0f) for (i in 0..2) {
         val x = c[i].coerceIn(0f, 1f)
         c[i] += p.filmContrast * 1.6f * x * (1f - x) * (x - 0.5f) * (if (x < 0.5f) 1.2f else 0.8f)
@@ -513,9 +532,25 @@ object GradeEngine {
       // 7. HSL colour mixer (8 hue bands)
       if (hasHsl) {
         rgbToHsv(c[0].coerceIn(0f, 1.5f), c[1].coerceIn(0f, 1.5f), c[2].coerceIn(0f, 1.5f), hsv)
-        var dh = 0f; var ds = 0f; var dl = 0f
-        for (k in 0 until 8) { val w = hueWeight(hsv[0], HSL_CENTERS[k]) * hsv[1].coerceAtMost(1f); dh += w * p.hslHue[k]; ds += w * p.hslSat[k]; dl += w * p.hslLum[k] }
-        hsvToRgb(hsv[0] + dh * 30f, (hsv[1] * (1f + ds)).coerceIn(0f, 1f), hsv[2] * (1f + dl * 0.35f), c)
+        var dh = 0f; var ds = 0f; var dl = 0f; var dd = 0f
+        for (k in 0 until 8) { val w = hueWeight(hsv[0], HSL_CENTERS[k]) * hsv[1].coerceAtMost(1f); dh += w * p.hslHue[k]; ds += w * p.hslSat[k]; dl += w * p.hslLum[k]; dd += w * p.hslDen[k] }
+        // density: darker + a little richer (film dye), scaled by how saturated the colour is
+        val den = 1f - dd * 0.3f * hsv[1].coerceAtMost(1f)
+        hsvToRgb(hsv[0] + dh * 30f, (hsv[1] * (1f + ds) * (1f + dd.coerceAtLeast(0f) * 0.15f)).coerceIn(0f, 1f), hsv[2] * (1f + dl * 0.35f) * den, c)
+      }
+
+      // 7a. colour separation: hues spread away from the target (which stays put), or wash towards it
+      if (p.sepAmount != 0f) {
+        rgbToHsv(c[0].coerceIn(0f, 1.5f), c[1].coerceIn(0f, 1.5f), c[2].coerceIn(0f, 1.5f), hsv)
+        val w = smooth(0.04f, 0.2f, hsv[1])
+        if (w > 0f) {
+          var d = (hsv[0] - p.sepHue) % 360f; if (d > 180f) d -= 360f; if (d < -180f) d += 360f
+          // push is zero at the target and its complement, largest about 90° away; near-target hues (skin's neighbours) barely move
+          val x = abs(d) / 180f
+          var shift = p.sepAmount * 32f * sin(PI.toFloat() * x) * smooth(0.06f, 0.3f, x)
+          if (shift < 0f) shift = max(shift, -abs(d) * 0.8f)  // washing towards the target never crosses it
+          hsvToRgb(hsv[0] + Math.signum(d) * shift * w, hsv[1], hsv[2], c)
+        }
       }
 
       // 7b. HSL qualifier: secondary correction on one colour range only (e.g. skin, sky)
@@ -599,6 +634,10 @@ object GradeEngine {
         val r = c[0]; val g = c[1]; val b = c[2]
         c[0] = m[0] * r + m[1] * g + m[2] * b; c[1] = m[3] * r + m[4] * g + m[5] * b; c[2] = m[6] * r + m[7] * g + m[8] * b
         if (p.mixerMono) { val y = c[0]; c[1] = y; c[2] = y }
+        else if (p.mixerKeepLuma) {
+          val y0 = luma(r, g, b); val y1 = luma(c[0], c[1], c[2])
+          if (y1 > 1e-4f) { val k = (y0 / y1).coerceIn(0f, 4f); for (i in 0..2) c[i] *= k }
+        }
       }
 
       // 9f. six-vertex colour mix: tetrahedral interpolation through the moved cube corners (identity when unmoved)
@@ -630,8 +669,13 @@ object GradeEngine {
         for (i in 0..2) {
           val x = c[i].coerceIn(0f, 1f)
           val o = if (y < 0.5f) 2f * x * y else 1f - 2f * (1f - x) * (1f - y)
-          c[i] += (o - c[i]) * p.bleach
+          // contrast: how much of the hard silver layer; desaturation: how much colour the silver takes away
+          val oc = x + (o - x) * p.bleachCon
+          c[i] += (oc - c[i]) * p.bleach
         }
+        val y2 = luma(c[0], c[1], c[2])
+        val ks = 1f - p.bleach * p.bleachSat * 0.8f
+        for (i in 0..2) c[i] = y2 + (c[i] - y2) * ks
       }
 
       // 9i. foliage: greens and yellow-greens only (hue about 60–170°)

@@ -4,7 +4,8 @@ import type {CapturedMedia} from '../native/CameraNative';
 
 /** Extra export choices. codec: video only. format / keepHdr (Ultra HDR): photos. keepHdr: 10-bit HDR video. */
 export interface ExportOptions {codec?: 'auto' | 'h264' | 'hevc'; keepHdr?: boolean; format?: 'jpeg' | 'png'; /** video only: save this frame as a photo */ frameMs?: number;
-  /** video only: custom bitrate in Mbit/s (0 / absent = match the source) */ bitrateMbps?: number}
+  /** video only: custom bitrate in Mbit/s (0 / absent = match the source) */ bitrateMbps?: number;
+  /** give the saved file the source's capture date, so it sits next to the original in the gallery */ keepDate?: boolean}
 export interface MediaProbe {hdr: boolean; transfer: string; codec: string; bitDepth: number}
 /** A preview to render: a LUT (merged into the base grade) or a complete grade. */
 export type ThumbVariant = {key: string; lut?: string | null; lut2?: string; grade?: string};

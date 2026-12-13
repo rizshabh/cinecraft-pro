@@ -44,7 +44,9 @@ object PostGrade {
                   /** Crop / straighten / perspective, applied to the upright picture before grading. */
                   val geo: Geometry? = null,
                   /** Write here instead of the gallery (HDR preview), and cap the size. */
-                  val outFile: File? = null, val maxPixels: Long = MAX_PHOTO_PIXELS.toLong())
+                  val outFile: File? = null, val maxPixels: Long = MAX_PHOTO_PIXELS.toLong(),
+                  /** Capture date to give the saved copy (ms since 1970), or null for "now". */
+                  val dateMs: Long? = null)
 
   /** HDR-only grade controls. highlights −1..1 (dimmer / brighter HDR highlights), sat −1..1 (highlight colour), peak in nits. */
   class HdrTools(val highlights: Float = 0f, val sat: Float = 0f, val peak: Float = 1000f) {
@@ -151,7 +153,7 @@ object PostGrade {
           tmp.copyTo(out, overwrite = true); progress(1f)
           return MediaLibrary.Item(android.net.Uri.fromFile(out).toString(), name, false, System.currentTimeMillis(), out.length(), 0, bmp.width, bmp.height)
         }
-        val uri = MediaLibrary.insertInto(ctx, tmp, name, video = false)
+        val uri = MediaLibrary.insertInto(ctx, tmp, name, video = false, dateMs = opts.dateMs)
         progress(1f)
         return MediaLibrary.Item(uri.toString(), name, false, System.currentTimeMillis(), tmp.length(), 0, bmp.width, bmp.height)
       } finally { tmp.delete() }
@@ -198,7 +200,9 @@ object PostGrade {
   /** codec: auto (same as source) / h264 / hevc. keepHdr: 10-bit HDR HEVC out for HDR sources, else tone-mapped SDR. */
   class VideoOpts(val codec: String = "auto", val keepHdr: Boolean = true, val rgb: FloatArray? = null, val hdr: HdrTools = HdrTools(),
                   /** Custom bitrate in Mbit/s (0 = match the source). Capped at what the encoder supports. */
-                  val bitrateMbps: Float = 0f)
+                  val bitrateMbps: Float = 0f,
+                  /** Capture date to give the saved copy (ms since 1970), or null for "now". */
+                  val dateMs: Long? = null)
 
   /**
    * Must be called on the main thread. fxFor builds the position-based effects (masks, grain…); it runs on the
@@ -257,7 +261,7 @@ object PostGrade {
           Thread {
             try {
               val name = "$displayName.mp4"
-              val uri = MediaLibrary.insertInto(ctx, tmp, name, video = true)
+              val uri = MediaLibrary.insertInto(ctx, tmp, name, video = true, dateMs = opts.dateMs)
               val bytes = tmp.length()
               note(if (keepHdr) "10-bit HDR · HEVC" else if (info.hdr) "HDR tone-mapped to SDR · ${if (mime == MimeTypes.VIDEO_H265) "HEVC" else "H.264"}"
                 else "SDR Rec.709 · ${if (mime == MimeTypes.VIDEO_H265) "HEVC" else "H.264"}")

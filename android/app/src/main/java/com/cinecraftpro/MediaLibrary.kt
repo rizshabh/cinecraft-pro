@@ -116,8 +116,9 @@ object MediaLibrary {
 
   /** Inserts a finished file into Movies/CineCraft or Pictures/CineCraft. */
   @androidx.annotation.RequiresApi(29)
-  fun insertInto(ctx: Context, src: File, displayName: String, video: Boolean): Uri {
+  fun insertInto(ctx: Context, src: File, displayName: String, video: Boolean, dateMs: Long? = null): Uri {
     val resolver = ctx.contentResolver
+    dateMs?.let { stampDate(src, video, it) }
     val collection = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
     val values = ContentValues().apply {
       put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
@@ -128,11 +129,72 @@ object MediaLibrary {
     val item = resolver.insert(collection, values) ?: error("The gallery refused the new item.")
     try {
       resolver.openOutputStream(item)?.use { out -> src.inputStream().use { it.copyTo(out) } } ?: error("Could not write to the gallery.")
-      resolver.update(item, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+      resolver.update(item, ContentValues().apply {
+        put(MediaStore.MediaColumns.IS_PENDING, 0)
+        dateMs?.let { put(MediaStore.MediaColumns.DATE_TAKEN, it) }
+      }, null, null)
       return item
     } catch (e: Exception) {
       runCatching { resolver.delete(item, null, null) }
       throw e
+    }
+  }
+
+  /** Capture date of a gallery item or file (ms since 1970), or null when unknown. */
+  fun sourceDate(ctx: Context, src: Uri): Long? = runCatching {
+    if (src.scheme == "file") return@runCatching src.path?.let { File(it).lastModified() }?.takeIf { it > 0 }
+    ctx.contentResolver.query(src, arrayOf(MediaStore.MediaColumns.DATE_TAKEN, MediaStore.MediaColumns.DATE_MODIFIED), null, null, null)?.use { c ->
+      if (!c.moveToFirst()) null else {
+        val taken = c.getLong(0); val mod = c.getLong(1) * 1000L
+        if (taken > 0) taken else if (mod > 0) mod else null
+      }
+    }
+  }.getOrNull()
+
+  /**
+   * Writes a capture date into the file itself, because the gallery re-reads it from the file when the item is
+   * published: the MP4 movie header (mvhd) for videos, EXIF for JPEGs. Best effort.
+   */
+  fun stampDate(f: File, video: Boolean, ms: Long) {
+    runCatching {
+      if (video) stampMp4(f, ms)
+      else if (f.name.endsWith(".jpg", true) || f.name.endsWith(".jpeg", true)) {
+        val t = java.text.SimpleDateFormat("yyyy:MM:dd HH:mm:ss", java.util.Locale.US).format(java.util.Date(ms))
+        androidx.exifinterface.media.ExifInterface(f.absolutePath).apply {
+          setAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL, t)
+          setAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_DIGITIZED, t)
+          setAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME, t)
+          saveAttributes()
+        }
+      }
+    }
+    f.setLastModified(ms)
+  }
+
+  /** Sets creation / modification time in moov/mvhd (seconds since 1904, UTC). */
+  private fun stampMp4(f: File, ms: Long) {
+    val secs = ms / 1000L + 2082844800L
+    java.io.RandomAccessFile(f, "rw").use { raf ->
+      fun findBox(start: Long, end: Long, type: String): Pair<Long, Long>? {
+        var p = start
+        while (p + 8 <= end) {
+          raf.seek(p)
+          var size = raf.readInt().toLong() and 0xffffffffL
+          val t = ByteArray(4).also { raf.readFully(it) }.toString(Charsets.US_ASCII)
+          var header = 8L
+          if (size == 1L) { size = raf.readLong(); header = 16L } else if (size == 0L) size = end - p
+          if (size < header) return null
+          if (t == type) return p + header to p + size
+          p += size
+        }
+        return null
+      }
+      val moov = findBox(0, raf.length(), "moov") ?: return
+      val mvhd = findBox(moov.first, moov.second, "mvhd") ?: return
+      raf.seek(mvhd.first)
+      val version = raf.readUnsignedByte()
+      raf.seek(mvhd.first + 4)
+      if (version == 1) { raf.writeLong(secs); raf.writeLong(secs) } else { raf.writeInt(secs.toInt()); raf.writeInt(secs.toInt()) }
     }
   }
 
