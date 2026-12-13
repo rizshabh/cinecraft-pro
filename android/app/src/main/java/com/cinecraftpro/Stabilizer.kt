@@ -21,15 +21,37 @@ import kotlin.math.min
  * shaky path) is applied while rendering by the FX shader, which also zooms in a little so the frame edges stay hidden.
  */
 object Stabilizer {
-  /** Per frame: time (ms), shake to remove dx, dy (fractions of the picture, y down) and roll (radians). */
-  class Path(val t: FloatArray, val dx: FloatArray, val dy: FloatArray, val da: FloatArray) {
-    private val maxShift = run { var m = 0f; for (i in t.indices) m = max(m, max(abs(dx[i]), abs(dy[i]))); m }
-    private val maxRoll = da.maxOfOrNull { abs(it) } ?: 0f
-    fun zoom(strength: Float) = 1f + min(0.25f, (maxShift * 2f + maxRoll * 0.6f) * strength)
+  /**
+   * Per frame: time (ms) and the measured motion since the previous frame (dx, dy as fractions of the picture,
+   * y down; roll in radians). The correction for a strength is built from it on demand: stronger = smoother path.
+   */
+  class Path(val t: FloatArray, val mx: FloatArray, val my: FloatArray, val ma: FloatArray) {
+    private class C(val dx: FloatArray, val dy: FloatArray, val da: FloatArray, val zoom: Float)
+    private val built = HashMap<Int, C>()
+    @Synchronized private fun at(strength: Float): C {
+      val key = (strength.coerceIn(0f, 1f) * 50).toInt()
+      return built.getOrPut(key) {
+        val st = key / 50f
+        // stronger = smoother path and a little more zoom to hide the moving edges (1.06× … 1.20×)
+        val sigma = 2f + 28f * st
+        val zoom = 1.06f + 0.14f * st
+        val margin = (1f - 1f / zoom) / 2f
+        // a roll of θ moves the frame corners by about 0.9·θ (fraction of the frame), so share the margin
+        val limRoll = minOf(0.02f, margin / 0.9f / 3f)
+        val limXY = margin - 0.9f * limRoll
+        val c = Motion.corrections(mx, my, ma, sigma, limXY, limRoll)
+        C(c[0], c[1], c[2], zoom)
+      }
+    }
+    fun zoom(strength: Float) = at(strength).zoom
+    /** Correction for the frame shown at `ms` (nearest analysed frame), clamped so the edges stay hidden. */
     fun correctionAt(ms: Float, strength: Float): FloatArray {
       if (t.isEmpty()) return FloatArray(3)
-      var i = t.binarySearch(ms); if (i < 0) i = (-i - 1).coerceIn(0, t.size - 1)
-      return floatArrayOf(dx[i] * strength, dy[i] * strength, da[i] * strength)
+      val c = at(strength)
+      var i = t.binarySearch(ms)
+      if (i < 0) { val ins = -i - 1; i = if (ins <= 0) 0 else if (ins >= t.size) t.size - 1 else if (ms - t[ins - 1] <= t[ins] - ms) ins - 1 else ins }
+      // corrections are already kept inside the zoom margin by the constrained smoothing
+      return floatArrayOf(c.dx[i], c.dy[i], c.da[i])
     }
   }
 
@@ -42,7 +64,9 @@ object Stabilizer {
     cache[id]?.let { return it }
     val f = File(dir ?: return null, "$id.stab"); if (!f.exists()) return null
     val bb = ByteBuffer.wrap(f.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
-    val n = bb.int
+    // format 2 stores −n (raw motion); older files held fixed corrections from the first analyser: re-analyse those
+    val n = -bb.int
+    if (n <= 0) return null
     val t = FloatArray(n); val dx = FloatArray(n); val dy = FloatArray(n); val da = FloatArray(n)
     for (i in 0 until n) { t[i] = bb.float; dx[i] = bb.float; dy[i] = bb.float; da[i] = bb.float }
     return Path(t, dx, dy, da).also { cache[id] = it }
@@ -51,7 +75,7 @@ object Stabilizer {
   private fun save(id: String, p: Path) {
     val n = p.t.size
     val bb = ByteBuffer.allocate(4 + n * 16).order(ByteOrder.LITTLE_ENDIAN)
-    bb.putInt(n); for (i in 0 until n) { bb.putFloat(p.t[i]); bb.putFloat(p.dx[i]); bb.putFloat(p.dy[i]); bb.putFloat(p.da[i]) }
+    bb.putInt(-n); for (i in 0 until n) { bb.putFloat(p.t[i]); bb.putFloat(p.mx[i]); bb.putFloat(p.my[i]); bb.putFloat(p.ma[i]) }
     File(dir!!.apply { mkdirs() }, "$id.stab").writeBytes(bb.array())
     synchronized(this) { cache[id] = p }
   }
@@ -70,12 +94,11 @@ object Stabilizer {
     fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
     val codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
     val times = ArrayList<Float>(); val mx = ArrayList<Float>(); val my = ArrayList<Float>(); val ma = ArrayList<Float>()
-    val sw = 192
-    var prev: FloatArray? = null; var sh = 0
+    val sw = 256
+    var prev: List<Motion.Frame>? = null; var sh = 0
     try {
       codec.configure(fmt, null, null, 0); codec.start()
       val bi = MediaCodec.BufferInfo(); var inDone = false; var outDone = false
-      var cx = 0f; var cy = 0f; var ca = 0f
       while (!outDone) {
         if (cancelled()) error("Cancelled.")
         if (!inDone) {
@@ -94,17 +117,24 @@ object Stabilizer {
           val p = img.planes[0]; val buf = p.buffer
           sh = max(8, sw * img.height / max(1, img.width))
           val g = FloatArray(sw * sh)
+          // 2×2 samples per output pixel (less aliasing than one sample)
+          val fx = img.width.toFloat() / sw; val fy = img.height.toFloat() / sh
           for (y in 0 until sh) for (x in 0 until sw) {
-            val sx = x * img.width / sw; val sy = y * img.height / sh
-            g[y * sw + x] = (buf.get(sy * p.rowStride + sx * p.pixelStride).toInt() and 0xff).toFloat()
+            var acc = 0
+            for (k in 0 until 4) {
+              val sx = ((x + 0.25f + 0.5f * (k and 1)) * fx).toInt().coerceIn(0, img.width - 1)
+              val sy = ((y + 0.25f + 0.5f * (k shr 1)) * fy).toInt().coerceIn(0, img.height - 1)
+              acc += buf.get(sy * p.rowStride + sx * p.pixelStride).toInt() and 0xff
+            }
+            g[y * sw + x] = acc / 4f
           }
           img.close()
+          val pyr = Motion.pyramid(Motion.Frame(sw, sh, g))
           val pv = prev
-          if (pv != null) {
-            val m = motion(pv, g, sw, sh)
-            cx += m[0] / sw; cy += m[1] / sh; ca += m[2]
-          }
-          prev = g
+          // this frame's motion since the previous one (fractions of the coded frame)
+          var cx = 0f; var cy = 0f; var ca = 0f
+          if (pv != null) { val m = Motion.estimate(pv, pyr); cx = m[0] / sw; cy = m[1] / sh; ca = m[2] }
+          prev = pyr
           // coded → displayed orientation
           val (dxv, dyv) = when ((rotation % 360 + 360) % 360) { 90 -> -cy to cx; 180 -> -cx to -cy; 270 -> cy to -cx; else -> cx to cy }
           times.add(bi.presentationTimeUs / 1000f); mx.add(dxv); my.add(dyv); ma.add(ca)
@@ -114,50 +144,10 @@ object Stabilizer {
       }
     } finally { runCatching { codec.stop() }; codec.release(); ex.release() }
     if (times.size < 3) error("This clip is too short to stabilise.")
-    // order by time (decoders can output B-frames slightly out of order), then smooth the path
-    val idx = times.indices.sortedBy { times[it] }
-    val t = FloatArray(idx.size) { times[idx[it]] }
-    val px = FloatArray(idx.size) { mx[idx[it]] }; val py = FloatArray(idx.size) { my[idx[it]] }; val pa = FloatArray(idx.size) { ma[idx[it]] }
-    val rad = 18
-    fun smoothArr(a: FloatArray) = FloatArray(a.size) { i -> var s = 0f; var n = 0; for (k in max(0, i - rad)..min(a.size - 1, i + rad)) { s += a[k]; n++ }; s / n }
-    val sx = smoothArr(px); val sy = smoothArr(py); val sa = smoothArr(pa)
-    // correction = where the picture should be − where it is; sample shifts by +d, so d = shaky − smooth
-    val path = Path(t, FloatArray(t.size) { px[it] - sx[it] }, FloatArray(t.size) { py[it] - sy[it] }, FloatArray(t.size) { pa[it] - sa[it] })
+    // decoders output frames in presentation order, so each motion pairs with its neighbour
+    val path = Path(times.toFloatArray(), mx.toFloatArray(), my.toFloatArray(), ma.toFloatArray())
     val id = "s" + System.currentTimeMillis().toString(36)
     save(id, path); progress(1f)
     return id
-  }
-
-  /** Frame-to-frame motion (pixels dx, dy and roll radians) by block matching a 4×3 grid of 16 px blocks. */
-  private fun motion(a: FloatArray, b: FloatArray, w: Int, h: Int): FloatArray {
-    val bs = 16; val rng = 8
-    val res = ArrayList<FloatArray>()
-    for (gy in 0 until 3) for (gx in 0 until 4) {
-      val x0 = (w * (gx + 1) / 5) - bs / 2; val y0 = (h * (gy + 1) / 4) - bs / 2
-      if (x0 - rng < 0 || y0 - rng < 0 || x0 + bs + rng >= w || y0 + bs + rng >= h) continue
-      var best = Float.MAX_VALUE; var bx = 0; var by = 0
-      var mean = 0f; for (y in 0 until bs) for (x in 0 until bs) mean += a[(y0 + y) * w + x0 + x]
-      mean /= bs * bs
-      var tex = 0f; for (y in 0 until bs) for (x in 0 until bs) tex += abs(a[(y0 + y) * w + x0 + x] - mean)
-      if (tex < bs * bs * 3f) continue  // flat block (sky, wall): no reliable motion
-      for (dy in -rng..rng) for (dx in -rng..rng) {
-        var s = 0f
-        for (y in 0 until bs step 2) for (x in 0 until bs step 2) s += abs(a[(y0 + y) * w + x0 + x] - b[(y0 + y + dy) * w + x0 + x + dx])
-        if (s < best) { best = s; bx = dx; by = dy }
-      }
-      res.add(floatArrayOf((x0 + bs / 2).toFloat(), (y0 + bs / 2).toFloat(), bx.toFloat(), by.toFloat()))
-    }
-    if (res.isEmpty()) return FloatArray(3)
-    val mdx = res.map { it[2] }.sorted()[res.size / 2]; val mdy = res.map { it[3] }.sorted()[res.size / 2]
-    // roll: blocks right of centre moving down while blocks left move up (and vice versa)
-    val cxm = w / 2f; val cym = h / 2f
-    var num = 0f; var den = 0f
-    for (r in res) {
-      val rx = r[0] - cxm; val ry = r[1] - cym
-      val ex = r[2] - mdx; val ey = r[3] - mdy
-      num += rx * ey - ry * ex; den += rx * rx + ry * ry
-    }
-    val roll = if (den > 0f) atan2(num, den) else 0f
-    return floatArrayOf(mdx, mdy, roll.coerceIn(-0.05f, 0.05f))
   }
 }

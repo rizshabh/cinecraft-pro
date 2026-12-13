@@ -40,6 +40,10 @@ class FxParams(j: JSONObject?) {
   val stabStrength = f(j, "stab").coerceIn(0f, 1f)
   /** Crop / straighten / perspective / desqueeze. Photos apply it up front ([Geometry.applyBitmap]); GPU paths in [FX]. */
   val geo: Geometry? = Geometry.from(j?.optJSONObject("geo"))
+  /** Details: sharpening (fine edges) and clarity (local contrast, negative softens). Gate weave: film wobble (video). */
+  val sharpen = f(j, "sharpen").coerceIn(0f, 1f); val clarity = f(j, "clarity").coerceIn(-1f, 1f); val weave = f(j, "weave").coerceIn(0f, 1f)
+  /** Cinematic frame: black bars to this width:height (0 = off). */
+  val frame = f(j, "frame").coerceIn(0f, 4f)
   val glow = f(j, "glow").coerceIn(0f, 1f); val soft = f(j, "soft").coerceIn(0f, 1f); val vhs = f(j, "vhs").coerceIn(0f, 1f)
   val masks: List<MaskDef> = run {
     val a = j?.optJSONArray("masks")
@@ -47,6 +51,7 @@ class FxParams(j: JSONObject?) {
   }
   val showMask = j?.optInt("showMask", -1) ?: -1
   val any get() = vignette != 0f || grain > 0f || halation > 0f || bloom > 0f || ca > 0f || distort != 0f ||
+    sharpen > 0f || clarity != 0f || weave > 0f || frame > 0f ||
     glow > 0f || soft > 0f || vhs > 0f || mist > 0f || skin > 0f || tape > 0f || tv > 0f || stab != null || geo != null || masks.any { it.active }
 
   /** A desktop-style mask: shape/brush/subject components (rasterised), refined by a luma or colour range. */
@@ -100,6 +105,7 @@ class FxParams(j: JSONObject?) {
     u["uGrainRough"] = floatArrayOf(grainRough); u["uGrainColor"] = floatArrayOf(grainColor)
     u["uDistort"] = floatArrayOf(distort); u["uAspect"] = floatArrayOf(aspect)
     u["uGlow"] = floatArrayOf(glow); u["uSoft"] = floatArrayOf(soft); u["uVhs"] = floatArrayOf(vhs)
+    u["uSharpen"] = floatArrayOf(sharpen); u["uClarity"] = floatArrayOf(clarity); u["uWeave"] = floatArrayOf(weave); u["uFrame"] = floatArrayOf(frame)
     for (i in 0 until MAX_MASKS) {
       val m = masks.getOrNull(i)
       val on = m != null && m.enabled && m.comps.length() > 0 && (m.active || showMask == i)
@@ -125,6 +131,7 @@ object StudioFxShader {
     uniform float uCA; uniform float uHalation; uniform float uBloom; uniform float uVignette; uniform float uGrain;
     uniform float uGrainSize; uniform float uGrainRough; uniform float uGrainColor; uniform float uDistort; uniform float uAspect; uniform float uSeed; uniform float uShowMask;
     uniform float uGlow; uniform float uSoft; uniform float uVhs;
+    uniform float uSharpen; uniform float uClarity; uniform float uWeave; uniform float uFrame;
     uniform float uMist; uniform float uSkin; uniform float uTape; uniform float uTv; uniform vec4 uStab;
     uniform float uGeoOn; uniform vec4 uGeoA; uniform vec4 uGeoB;
     uniform vec2 uMk0Off; uniform vec2 uMk1Off; uniform vec2 uMk2Off; uniform vec2 uMk3Off;
@@ -199,6 +206,11 @@ object StudioFxShader {
         p = vec2(cs * p.x - sn * p.y, sn * p.x + cs * p.y) / uStab.w;
         uv0 = p / vec2(uAspect, 1.0) + 0.5 + uStab.xy;
       }
+      if (uWeave > 0.0) {
+        // gate weave: the film frame drifts slightly in the gate (mostly sideways); zoom a touch to hide the edges
+        vec2 wv = vec2(fxNoise(vec2(uSeed * 0.37, 3.0)) - 0.5, (fxNoise(vec2(uSeed * 0.23, 7.0)) - 0.5) * 0.6);
+        uv0 = (uv0 - 0.5) * (1.0 - 0.008 * uWeave) + 0.5 + wv * 0.006 * uWeave;
+      }
       vec2 uv = fxWarp(uv0);
       if (uVhs > 0.0) uv.x += (fxHash(vec2(floor(uv0.y * 240.0), uSeed)) - 0.5) * 0.0025 * uVhs;
       float tear = 0.0;
@@ -210,6 +222,21 @@ object StudioFxShader {
       if (uCA > 0.0) {
         vec2 d = (uv - 0.5) * uCA * 0.012;
         c = vec3(grade(srcAt(uv + d)).r, c.g, grade(srcAt(uv - d)).b);
+      }
+      if (uSharpen > 0.0 || uClarity != 0.0) {
+        // details: sharpen = fine unsharp mask (about one pixel), clarity = wider local contrast in the mid-tones
+        if (uSharpen > 0.0) {
+          vec2 px = vec2(0.0009 / uAspect, 0.0009);
+          vec3 n = (grade(srcAt(uv + vec2(px.x, 0.0))) + grade(srcAt(uv - vec2(px.x, 0.0))) +
+                    grade(srcAt(uv + vec2(0.0, px.y))) + grade(srcAt(uv - vec2(0.0, px.y)))) * 0.25;
+          c += (c - n) * uSharpen * 1.2;
+        }
+        if (uClarity != 0.0) {
+          vec2 r = vec2(0.012 / uAspect, 0.012);
+          vec3 w = (grade(srcAt(uv + r)) + grade(srcAt(uv - r)) + grade(srcAt(uv + vec2(r.x, -r.y))) + grade(srcAt(uv + vec2(-r.x, r.y)))) * 0.25;
+          float y = fxLuma(c);
+          c += (c - w) * uClarity * 0.6 * clamp(1.0 - abs(y - 0.5) * 1.6, 0.15, 1.0);
+        }
       }
       vec3 base = c;
       float m0 = mkW(uMk0, uMk0On, uMk0Range, uMk0Inv, uv0 - uMk0Off, base);
@@ -306,6 +333,12 @@ object StudioFxShader {
         float resp = mix(1.0 - abs(l - 0.5) * 1.2, smoothstep(0.0, 0.18, l) * (1.0 - smoothstep(0.55, 1.0, l)) * 1.15 + 0.1, uGrainRough);
         c += cn * uGrain * 0.18 * resp;
       }
+      if (uFrame > 0.0) {
+        // cinematic frame: black bars (letterbox, or pillarbox for narrow shapes)
+        float a = uFrame / uAspect;
+        if (a > 1.0) { if (abs(uvO.y - 0.5) > 0.5 / a) c = vec3(0.0); }
+        else if (abs(uvO.x - 0.5) > 0.5 * a) c = vec3(0.0);
+      }
       c = clamp(c, 0.0, 1.0);
       if (uShowMask > -0.5) {
         float m = uShowMask < 0.5 ? m0 : uShowMask < 1.5 ? m1 : uShowMask < 2.5 ? m2 : m3;
@@ -399,6 +432,23 @@ object StudioFxShader {
         if (fx.ca > 0f) {
           val dx = (u - 0.5f) * fx.ca * 0.012f; val dy = (v - 0.5f) * fx.ca * 0.012f
           r = ch(at(u + dx, v + dy), 16); b = ch(at(u - dx, v - dy), 0)
+        }
+        if (fx.sharpen > 0f) {
+          val du = 1f / w; val dv = 1f / h
+          val n1 = at(u + du, v); val n2 = at(u - du, v); val n3 = at(u, v + dv); val n4 = at(u, v - dv)
+          val k = fx.sharpen * 1.2f
+          r += (r - (ch(n1, 16) + ch(n2, 16) + ch(n3, 16) + ch(n4, 16)) * 0.25f) * k
+          g += (g - (ch(n1, 8) + ch(n2, 8) + ch(n3, 8) + ch(n4, 8)) * 0.25f) * k
+          b += (b - (ch(n1, 0) + ch(n2, 0) + ch(n3, 0) + ch(n4, 0)) * 0.25f) * k
+        }
+        if (fx.clarity != 0f) {
+          val ru = 0.012f / aspect; val rv = 0.012f
+          val n1 = at(u + ru, v + rv); val n2 = at(u - ru, v - rv); val n3 = at(u + ru, v - rv); val n4 = at(u - ru, v + rv)
+          val y = luma(r, g, b)
+          val k = fx.clarity * 0.6f * (1f - abs(y - 0.5f) * 1.6f).coerceIn(0.15f, 1f)
+          r += (r - (ch(n1, 16) + ch(n2, 16) + ch(n3, 16) + ch(n4, 16)) * 0.25f) * k
+          g += (g - (ch(n1, 8) + ch(n2, 8) + ch(n3, 8) + ch(n4, 8)) * 0.25f) * k
+          b += (b - (ch(n1, 0) + ch(n2, 0) + ch(n3, 0) + ch(n4, 0)) * 0.25f) * k
         }
         val br = r; val bg = g; val bb = b
         for ((mi, m) in fx.masks.withIndex()) {
@@ -505,6 +555,10 @@ object StudioFxShader {
           val film = smooth(0f, 0.18f, l) * (1f - smooth(0.55f, 1f, l)) * 1.15f + 0.1f
           val k = fx.grain * 0.18f * (digital + (film - digital) * fx.grainRough)
           r += nr * k; g += ng * k; b += nb * k
+        }
+        if (fx.frame > 0f) {
+          val a = fx.frame / aspect
+          if ((a > 1f && abs(vo - 0.5f) > 0.5f / a) || (a <= 1f && abs(uo - 0.5f) > 0.5f * a)) { r = 0f; g = 0f; b = 0f }
         }
         tmp[0] = r; tmp[1] = g; tmp[2] = b
         out[yy * w + xx] = (0xff shl 24) or ((tmp[0].coerceIn(0f, 1f) * 255f + 0.5f).toInt() shl 16) or

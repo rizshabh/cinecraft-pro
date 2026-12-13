@@ -122,8 +122,8 @@ export const CINEMA_LUT_PRESETS: CinemaLutPreset[] = [
   },
   {
     id: 'kodak_2383',
-    name: 'Kodak 2383 Print',
-    tagline: 'Vintage Kodak Vision3 2383 motion picture print: rich blacks & organic warmth',
+    name: 'Cine Print',
+    tagline: 'Classic motion-picture print look: rich blacks & organic warmth',
     category: 'Film Print',
     swatchColors: ['#3A1F04', '#D48828'],
     previewTone: {
@@ -151,7 +151,7 @@ export const CINEMA_LUT_PRESETS: CinemaLutPreset[] = [
   },
   {
     id: 'fuji_eterna',
-    name: 'Fuji Eterna 500T',
+    name: 'Cine 500T',
     tagline: 'Subtle low-contrast film stock with creamy highlight rolloff & pastel tones',
     category: 'Film Print',
     swatchColors: ['#3C4A3E', '#9EAD86'],

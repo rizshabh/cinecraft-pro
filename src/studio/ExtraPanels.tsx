@@ -100,16 +100,10 @@ export function PrintPanel({grade, live, commit, apply}: P) {
   const p = grade.print;
   return (
     <>
-      <View style={s.rowBetween}>
-        <Text style={ui.section}>PRINT SIMULATION</Text>
-        <Pressable onPress={() => apply(g => ({...g, print: {...g.print, on: !g.print.on}}))} style={[s.toggle, p.on && s.toggleOn]}
-          accessibilityRole="switch" accessibilityState={{checked: p.on}} accessibilityLabel="Print simulation">
-          <Text style={[s.toggleText, p.on && {color: '#000'}]}>{p.on ? 'ON' : 'OFF'}</Text>
-        </Pressable>
-      </View>
-      <Text style={[ui.section, {marginTop: 8}]}>PAPER</Text>
-      <Segmented value={p.paper} onChange={v => apply(g => ({...g, print: {...g.print, paper: v, on: true}}))}
-        options={[{value: 'matte', label: 'Matte'}, {value: 'neutral', label: 'Neutral'}, {value: 'glossy', label: 'Glossy'}]} />
+      <Text style={ui.section}>PRINT PAPER</Text>
+      <Segmented value={p.on ? p.paper : 'off'}
+        onChange={v => apply(g => ({...g, print: v === 'off' ? {...g.print, on: false} : {...g.print, paper: v, on: true}}))}
+        options={[{value: 'off', label: 'Off'}, {value: 'matte', label: 'Matte'}, {value: 'neutral', label: 'Neutral'}, {value: 'glossy', label: 'Glossy'}]} />
       <Slider label="Tint" value={p.tint} gradient={['#6fa8ff', '#ddd', '#ffb35c']} onChange={v => live(g => ({...g, print: {...g.print, tint: v, on: true}}))} onEnd={commit} />
       <Slider label="Roll-off" value={p.rolloff} min={0} max={1} def={0.5} format={pct} onChange={v => live(g => ({...g, print: {...g.print, rolloff: v, on: true}}))} onEnd={commit} />
     </>
@@ -369,6 +363,13 @@ export function compArea(c: MaskComp): {x: number; y: number; rx: number; ry: nu
 
 export type ScopeMode = 'hist' | 'wave' | 'parade' | 'vector';
 /** Draggable scopes panel: histogram (live curves), waveform, RGB parade or vectorscope (rendered natively). */
+/** False-colour key (matches the preview shader's luma bands, in % of signal). */
+const FC_KEY: Array<[string, string]> = [
+  ['#5a0080', 'Crushed <2'], ['#0033d9', 'Deep 2–10'], ['#1a80f2', 'Shadow 10–20'], ['#33bf40', 'Mid grey 38–48'],
+  ['#f299b3', 'Skin 48–55'], ['#ffd900', 'Bright 80–93'], ['#ff7300', 'Near clip 93–98'], ['#ff0000', 'Clipped'],
+];
+const zebraLevel = 0.95;
+
 export function ScopeBox({data, mode, setMode, view, setView, bounds}: {
   data: {r: number[]; g: number[]; b: number[]; l: number[]; image?: string} | null;
   mode: ScopeMode; setMode: (m: ScopeMode) => void; view: number; setView: (v: number) => void; bounds: {w: number; h: number};
@@ -409,6 +410,14 @@ export function ScopeBox({data, mode, setMode, view, setView, bounds}: {
           </Pressable>
         ))}
       </View>
+      {view === 1 && (
+        <View style={s.fcLegend} accessibilityLabel="False colour key">
+          {FC_KEY.map(([c, l]) => (
+            <View key={l} style={s.fcItem}><View style={[s.fcSwatch, {backgroundColor: c}]} /><Text style={s.fcText}>{l}</Text></View>
+          ))}
+        </View>
+      )}
+      {view === 2 && <Text style={s.fcText}>Stripes: above {Math.round(zebraLevel * 100)}% (near clipping)</Text>}
     </View>
   );
 }
@@ -438,6 +447,10 @@ export function HistorySheet({visible, onClose, media, past, current, onJump}: {
 }
 
 const s = StyleSheet.create({
+  fcLegend: {flexDirection: 'row', flexWrap: 'wrap', gap: 4, paddingHorizontal: 2, paddingBottom: 2},
+  fcItem: {flexDirection: 'row', alignItems: 'center', gap: 3, width: '47%'},
+  fcSwatch: {width: 9, height: 9, borderRadius: 2},
+  fcText: {color: theme.textDim, fontSize: 9.5, fontWeight: '600'},
   hint: {color: theme.textDim, fontSize: 12, lineHeight: 17, marginTop: 6},
   card: {backgroundColor: theme.surface2, borderRadius: 12, padding: 10, marginBottom: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.line},
   cardHead: {flexDirection: 'row', alignItems: 'center', gap: 6},

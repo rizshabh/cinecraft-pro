@@ -257,7 +257,7 @@ export function TimelineEditor({onClose, looks, projects}: {onClose: () => void;
       )}
 
       {/* clip strip */}
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.strip}>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{flexGrow: 0}} contentContainerStyle={s.strip}>
         {p.clips.map((c, i) => (
           <Pressable key={c.id} onPress={() => { setSel(i); setTab('clip'); }} style={[s.clipCard, {width: Math.max(64, Math.min(180, clipLen(c) / 60))}, i === sel && s.clipCardOn]}
             accessibilityRole="button" accessibilityLabel={`Clip ${i + 1}, ${c.name}`}>

@@ -56,9 +56,10 @@ class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJ
     }
   }
 
-  @ReactMethod fun exportCube(grade: String, name: String, promise: Promise) {
+  @ReactMethod fun exportCube(grade: String, name: String, size: Int, promise: Promise) {
     exec.execute {
-      try { promise.resolve(LutLibrary.exportCube(ctx, GradeEngine.bakeJson(ctx, grade), GradeEngine.N, name)) }
+      val n = if (size >= 64) 65 else GradeEngine.N
+      try { promise.resolve(LutLibrary.exportCube(ctx, GradeEngine.bakeJson(ctx, grade, n), n, name)) }
       catch (e: Exception) { promise.reject("CUBE_EXPORT", e.message ?: "Could not export.", e) }
     }
   }
@@ -356,7 +357,8 @@ class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJ
     analysisExec.execute {
       try {
         val f = subjectFrame(Uri.parse(uri), isVideo, frameMs.toLong()) ?: error("Could not read the picture.")
-        promise.resolve(Geometry.autoAngle(f).toDouble())
+        val a = Geometry.autoAngle(f)
+        if (a.isNaN()) promise.reject("UPRIGHT", "No clear straight lines found. Set the angle by hand.") else promise.resolve(a.toDouble())
       } catch (e: Exception) { promise.reject("UPRIGHT", e.message ?: "Could not straighten automatically.", e) }
     }
   }

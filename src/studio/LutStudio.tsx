@@ -35,6 +35,19 @@ type GradeGroup = {id: string; name: string; uris: string[]; grade: Grade};
 type Media = {uri: string; isVideo: boolean; name: string};
 
 const fmtTime = (ms: number) => { const t = Math.max(0, Math.round(ms / 1000)); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`; };
+/** Tracked mask offset at `ms` ([ms, dx, dy, …], fractions of the frame), linearly interpolated like the renderer. */
+function trackOffset(t: number[] | undefined, ms: number): [number, number] | null {
+  if (!t || t.length < 3) return null;
+  const n = Math.floor(t.length / 3);
+  if (ms <= t[0]) return [t[1], t[2]];
+  for (let i = 1; i < n; i++) {
+    if (ms <= t[i * 3]) {
+      const t0 = t[i * 3 - 3], t1 = t[i * 3], k = t1 > t0 ? (ms - t0) / (t1 - t0) : 0;
+      return [t[i * 3 - 2] + (t[i * 3 + 1] - t[i * 3 - 2]) * k, t[i * 3 - 1] + (t[i * 3 + 2] - t[i * 3 - 1]) * k];
+    }
+  }
+  return [t[n * 3 - 2], t[n * 3 - 1]];
+}
 const ev = (v: number) => `${v > 0 ? '+' : ''}${v.toFixed(2)}`;
 
 /* ─────────────────────────── Studio root ─────────────────────────── */
@@ -222,7 +235,7 @@ function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLo
         <CloseButton onPress={onClose} />
         <View style={{flex: 1}}>
           <Text style={st.title}>LUT Studio</Text>
-          <Text style={st.subtitle}>Grade photos and videos · offline</Text>
+          <Text style={st.subtitle} numberOfLines={1}>Grade photos & videos</Text>
         </View>
         <Btn label="Edit video" onPress={onTimeline} />
         <Btn label="Open file" onPress={openFromPhone} />
@@ -441,7 +454,7 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
   const [past, setPast] = useState<Grade[]>([]);
   const [future, setFuture] = useState<Grade[]>([]);
   const [group, setGroup] = useState('color');
-  const [tool, setTool] = useState<ToolId>('cst');
+  const [tool, setTool] = useState<ToolId>('light');
   const [infoOpen, setInfoOpen] = useState(false);
   const [split, setSplit] = useState(-1);
   const [holdOriginal, setHoldOriginal] = useState(false);
@@ -561,6 +574,11 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
   const [brush, setBrush] = useState({size: 0.05, soft: 0.6, flow: 1, erase: false});
   const strokeOpen = useRef(false);
   const activeComp: MaskComp | undefined = activeMask?.comps[Math.min(compSel, (activeMask?.comps.length ?? 1) - 1)];
+  // a tracked mask moves with its subject: draw its handles where the mask is at this moment
+  const trackedRect = useMemo(() => {
+    const o = trackOffset(activeMask?.track, pos.positionMs);
+    return o ? {...rect, x: rect.x + o[0] * rect.w, y: rect.y + o[1] * rect.h} : rect;
+  }, [rect, activeMask?.track, pos.positionMs]);
   const updateMask = (m: Mask) => live(g => ({...g, fx: {...g.fx, masks: g.fx.masks.map((x, i) => (i === maskSel ? m : x))}}));
   const updateComp = (fn: (c: MaskComp) => MaskComp) => live(g => ({...g, fx: {...g.fx, masks: g.fx.masks.map((m, i) => (i !== maskSel ? m : {
     ...m, comps: m.comps.map((c, k) => (k === Math.min(compSel, m.comps.length - 1) ? fn(c) : c)),
@@ -574,12 +592,11 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
         <CloseButton onPress={onBack} />
         <IconBtn icon="undo-2" label="Undo" disabled={!past.length} onPress={undo} />
         <IconBtn icon="redo-2" label="Redo" disabled={!future.length} onPress={redo} />
+        <IconBtn icon="rotate-ccw" label="History" disabled={!past.length} onPress={() => setHistoryOpen(true)} />
         <View style={{flex: 1, alignItems: 'center'}}>
           {groupLabel && <View style={st.groupChip}><Icon name="layers" size={12} color={theme.accent} /><Text style={st.groupChipText} numberOfLines={1}>{groupLabel}</Text></View>}
         </View>
         <IconBtn icon="square-split-horizontal" label="Before / after split" active={split >= 0} onPress={() => setSplit(s => (s < 0 ? 0.5 : -1))} />
-        <IconBtn icon="focus" label={full ? 'Show tools' : 'Fullscreen'} active={full} onPress={() => setFull(f => !f)} />
-        <IconBtn icon="rotate-ccw" label="History" disabled={!past.length} onPress={() => setHistoryOpen(true)} />
         <IconBtn icon="chart-column" label="Scopes" active={scopes} onPress={() => { if (scopes) setViewMode(0); setScopes(s => !s); }} />
         <Pressable onPress={() => { setPlaying(false); setExportOpen(true); }} style={st.exportBtn} accessibilityRole="button" accessibilityLabel="Export">
           <Icon name="download" size={16} color="#000" stroke={2.4} />
@@ -592,6 +609,10 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
         <StudioPreview style={StyleSheet.absoluteFill} source={{uri: media.uri, isVideo: media.isVideo}} grade={json}
           split={split} showOriginal={holdOriginal} playing={media.isVideo && playing && !exportOpen} seek={seek} scopes={scopes || tool === 'curves'}
           scopeMode={scopes ? scopeMode : 'hist'} viewMode={viewMode} />
+        <Pressable onPress={() => setFull(f => !f)} hitSlop={8} style={[st.fullBtn, {top: Math.max(8, rect.y + rect.h - 44), right: Math.max(8, box.w - rect.x - rect.w + 8)}]}
+          accessibilityRole="button" accessibilityLabel={full ? 'Show tools' : 'Fullscreen'}>
+          <Icon name={full ? 'minimize-2' : 'maximize-2'} size={16} color="#fff" stroke={2.2} />
+        </Pressable>
         {split >= 0 && (
           <View {...splitPan.panHandlers} style={[st.splitHandle, {left: rect.x + split * rect.w - 22, top: rect.y, height: rect.h}]}>
             <View style={st.splitKnob}><Icon name="move-horizontal" size={18} color="#000" stroke={2.4} /></View>
@@ -610,9 +631,9 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
             });
           }} />
         )}
-        {tool === 'masks' && activeComp && !painting && activeComp.kind !== 'curve' && <CompHandles comp={activeComp} rect={rect} onEnd={commit}
+        {tool === 'masks' && activeComp && !painting && activeComp.kind !== 'curve' && <CompHandles comp={activeComp} rect={trackedRect} onEnd={commit}
           onChange={c => updateComp(() => c)} />}
-        {tool === 'masks' && activeComp && activeComp.kind === 'curve' && <CurveHandles comp={activeComp} rect={rect} onEnd={commit}
+        {tool === 'masks' && activeComp && activeComp.kind === 'curve' && <CurveHandles comp={activeComp} rect={trackedRect} onEnd={commit}
           onChange={c => updateComp(() => c)} />}
         {tool === 'crop' && <Guides rect={rect} guide={guide} />}
         {eff.fx.vcr.on && !holdOriginal && <VcrOverlay rect={rect} text={eff.fx.vcr.text} />}
@@ -644,7 +665,7 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
           <Segmented grow value={group} onChange={g => { setGroup(g); setTool(TOOL_GROUPS.find(x => x.id === g)!.tools[0].id); }}
             options={TOOL_GROUPS.map(g => ({value: g.id, label: g.label}))} />
         </View>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={st.toolChips}>
+        <ScrollView key={group} horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={st.toolChips}>
           {TOOL_GROUPS.find(g => g.id === group)!.tools.map(t => (
             <Pressable key={t.id} onPress={() => { setTool(t.id); setPainting(false); }} style={st.toolTile} accessibilityRole="button" accessibilityLabel={t.label}>
               <View style={[st.toolIcon, tool === t.id && st.toolIconOn]}>
@@ -729,7 +750,26 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
             {S('3-Strip', 'technicolor', {min: 0, max: 1})}
             {S('Film satur.', 'filmSat')}
             {S('DIR couplers', 'dir', {min: 0, max: 1})}
+            {S('Density', 'density')}
+            {S('Bleach bypass', 'bleach', {min: 0, max: 1})}
             {S('Fade', 'fade', {min: 0, max: 1})}
+          </>}
+          {tool === 'details' && <>{FX('Sharpen', 'sharpen')}{FX('Clarity', 'clarity', {min: -1, max: 1})}</>}
+          {tool === 'mixer' && <MixerPanel grade={grade} live={live} commit={commit} apply={apply} />}
+          {tool === 'colormix' && <ColourMixPanel grade={grade} live={live} commit={commit} />}
+          {tool === 'foliage' && <>
+            {(['hue', 'sat', 'lum'] as const).map(k => (
+              <Slider key={k} label={{hue: 'Hue', sat: 'Saturation', lum: 'Brightness'}[k]} value={grade.foliage[k]} min={-1} max={1} def={0}
+                gradient={k === 'hue' ? ['#2fb5a0', '#4caf50', '#a5b13a'] : k === 'sat' ? ['#7d8a78', '#3fbf4a'] : ['#1d3a1f', '#9fe09a']}
+                onChange={v => live(g => ({...g, foliage: {...g.foliage, [k]: v}}))} onEnd={commit} />
+            ))}
+            <Text style={st.hint}>Hue: right moves greens towards olive and yellow, left towards teal.</Text>
+          </>}
+          {tool === 'frame' && <>
+            <Segmented grow value={String(grade.fx.frame)} onChange={v => apply(g => ({...g, fx: {...g.fx, frame: Number(v)}}))}
+              options={[{value: '0', label: 'Off'}, {value: String(2.39), label: '2.39'}, {value: String(2), label: '2:1'}, {value: String(1.85), label: '1.85'},
+                {value: String(4 / 3), label: '4:3'}, {value: String(1), label: '1:1'}]} />
+            <Text style={st.hint}>Black bars to a cinema shape. The picture itself is not cropped or moved.</Text>
           </>}
           {tool === 'grain' && <>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{gap: 6, paddingBottom: 4}}>
@@ -742,6 +782,7 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
             </ScrollView>
             {FX('Amount', 'grain')}{FX('Size', 'grainSize', {min: 0.5, max: 3, def: 1, format: v => v.toFixed(1)})}
             {FX('Emulsion', 'grainRough', {def: 0.6})}{FX('Colour grain', 'grainColor', {def: 0.2})}
+            {media.isVideo && FX('Gate weave', 'weave')}
           </>}
           {tool === 'halation' && <>{FX('Halation', 'halation')}{FX('Bloom', 'bloom')}</>}
           {tool === 'lens' && <>
@@ -756,7 +797,17 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
             {FX('Chromatic ab.', 'ca', {max: 2})}{FX('Distortion', 'distort', {min: -1, max: 1})}
             {FX('Softness', 'soft')}{FX('Glow', 'glow')}{FX('Halation', 'halation')}{FX('Vignette', 'vignette', {min: -1, max: 1})}
           </>}
-          {tool === 'glow' && <>{FX('Glow', 'glow')}{FX('Softness', 'soft')}{FX('Black mist', 'mist')}</>}
+          {tool === 'glow' && <>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{gap: 6, paddingBottom: 4}}>
+              {DIFFUSION.map(s => (
+                <Pressable key={s.name} style={st.grainChip} accessibilityRole="button" accessibilityLabel={`${s.name} filter`}
+                  onPress={() => { apply(g => ({...g, fx: {...g.fx, ...s.fx}})); flash(s.name); }}>
+                  <Text style={st.grainChipText}>{s.name}</Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+            {FX('Glow', 'glow')}{FX('Softness', 'soft')}{FX('Black mist', 'mist')}
+          </>}
           {tool === 'tone' && <TonePanel grade={grade} live={live} commit={commit} apply={apply} />}
           {tool === 'logwheels' && <LogWheelsPanel grade={grade} live={live} commit={commit} apply={apply} />}
           {tool === 'zones' && <ZonesPanel grade={grade} live={live} commit={commit} apply={apply} />}
@@ -803,7 +854,17 @@ const HSL_HUES = [0, 30, 60, 120, 180, 225, 275, 320];
 
 const toolLabel = (id: ToolId) => TOOL_GROUPS.flatMap(g => g.tools).find(t => t.id === id)?.label ?? '';
 
+/** Diffusion filter starting points (our own blends of glow, softness and black mist). */
+const DIFFUSION: Array<{name: string; fx: Partial<Grade['fx']>}> = [
+  {name: 'Off', fx: {glow: 0, soft: 0, mist: 0}},
+  {name: 'Light mist', fx: {glow: 0.15, soft: 0.25, mist: 0}},
+  {name: 'Heavy mist', fx: {glow: 0.35, soft: 0.55, mist: 0}},
+  {name: 'Black mist', fx: {glow: 0, soft: 0.1, mist: 0.5}},
+  {name: 'Sparkle', fx: {glow: 0.55, soft: 0.05, mist: 0.15}},
+];
+
 const TOOL_ICONS: Record<ToolId, IconName> = {
+  details: 'triangle', mixer: 'blend', colormix: 'hexagon', foliage: 'leaf', frame: 'rectangle-horizontal',
   cst: 'aperture', hdr: 'zap', lut: 'layers', light: 'sun', wb: 'thermometer', wheels: 'gauge', curves: 'spline', hsl: 'droplet',
   qualifier: 'pipette', split: 'contrast', masks: 'square-dashed', filmlooks: 'film', film: 'swatch-book', grain: 'sparkles',
   halation: 'sun-medium', lens: 'focus', glow: 'wand-sparkles', vhs: 'video', vignette: 'circle-dashed', presets: 'save',
@@ -826,11 +887,16 @@ function toolChanged(g: Grade, t: ToolId): boolean {
     case 'qualifier': return g.qualifier.enabled;
     case 'split': return g.split.shSat > 0 || g.split.hiSat > 0;
     case 'masks': return g.fx.masks.length > 0;
-    case 'film': return g.technicolor !== 0 || g.filmSat !== 0 || g.fade !== 0;
-    case 'grain': return g.fx.grain > 0;
+    case 'film': return g.technicolor !== 0 || g.filmSat !== 0 || g.fade !== 0 || g.dir !== 0 || g.density !== 0 || g.bleach !== 0;
+    case 'details': return g.fx.sharpen > 0 || g.fx.clarity !== 0;
+    case 'mixer': return ne(g.mixer, d.mixer);
+    case 'colormix': return ne(g.tetra, d.tetra);
+    case 'foliage': return ne(g.foliage, d.foliage);
+    case 'frame': return g.fx.frame > 0;
+    case 'grain': return g.fx.grain > 0 || g.fx.weave > 0;
     case 'halation': return g.fx.halation > 0 || g.fx.bloom > 0;
     case 'lens': return g.fx.ca > 0 || g.fx.distort !== 0;
-    case 'glow': return g.fx.glow > 0 || g.fx.soft > 0;
+    case 'glow': return g.fx.glow > 0 || g.fx.soft > 0 || g.fx.mist > 0;
     case 'vhs': return g.fx.vhs > 0 || g.fx.tape > 0 || g.fx.tv > 0 || g.fx.vcr.on;
     case 'tone': return [g.brightness, g.midtones, g.dehaze, g.filmContrast].some(v => v !== 0);
     case 'logwheels': return ne(g.logWheels, d.logWheels);
@@ -843,6 +909,67 @@ function toolChanged(g: Grade, t: ToolId): boolean {
     case 'vignette': return g.fx.vignette !== 0;
     default: return false;
   }
+}
+
+const MIX_ROWS = [{k: 'r', label: 'Red out', color: '#ff6b6b'}, {k: 'g', label: 'Green out', color: '#5fd07a'}, {k: 'b', label: 'Blue out', color: '#6aa8ff'}] as const;
+
+function MixerPanel({grade, live, commit, apply}: {grade: Grade; live: (fn: (g: Grade) => Grade) => void; commit: () => void; apply: (fn: (g: Grade) => Grade) => void}) {
+  const [row, setRow] = useState<'r' | 'g' | 'b'>('r');
+  const rows = grade.mixer.mono ? MIX_ROWS.slice(0, 1) : MIX_ROWS;
+  const cur = grade.mixer.mono ? 'r' : row;
+  const v = grade.mixer[cur];
+  return (
+    <>
+      <Segmented value={grade.mixer.mono ? 'mono' : 'colour'} onChange={m => apply(g => ({...g, mixer: {...g.mixer, mono: m === 'mono'}}))}
+        options={[{value: 'colour', label: 'Colour'}, {value: 'mono', label: 'Mono (B&W)'}]} />
+      {rows.length > 1 && (
+        <View style={{marginTop: 8}}>
+          <Segmented value={row} onChange={r => setRow(r as 'r' | 'g' | 'b')} options={rows.map(r => ({value: r.k, label: r.label}))} />
+        </View>
+      )}
+      {(['Red', 'Green', 'Blue'] as const).map((n, i) => (
+        <Slider key={n} label={`${n} in`} value={v[i]} min={-1} max={2} def={({r: 0, g: 1, b: 2}[cur] === i ? 1 : 0)}
+          accent={MIX_ROWS[i].color} format={x => `${Math.round(x * 100)}%`}
+          onChange={x => live(g => ({...g, mixer: {...g.mixer, [cur]: g.mixer[cur].map((y, j) => (j === i ? x : y))}}))} onEnd={commit} />
+      ))}
+      <Text style={st.hint}>{grade.mixer.mono
+        ? 'Black and white: choose how bright each colour turns. Keep the total near 100% to hold the exposure.'
+        : 'Each output channel is built from the input channels. Keep each row near 100% in total to hold the exposure.'}</Text>
+    </>
+  );
+}
+
+const MIX_CORNERS = [
+  {label: 'Red', c: '#ff4040', to: ['Green', 'Blue']}, {label: 'Green', c: '#40d060', to: ['Red', 'Blue']}, {label: 'Blue', c: '#4070ff', to: ['Red', 'Green']},
+  {label: 'Cyan', c: '#30d0e0', to: ['Green', 'Blue']}, {label: 'Magenta', c: '#e040d0', to: ['Red', 'Blue']}, {label: 'Yellow', c: '#f0d030', to: ['Red', 'Green']},
+];
+
+function ColourMixPanel({grade, live, commit}: {grade: Grade; live: (fn: (g: Grade) => Grade) => void; commit: () => void}) {
+  const [i, setI] = useState(0);
+  const m = MIX_CORNERS[i];
+  return (
+    <>
+      <View style={{flexDirection: 'row', gap: 6, marginBottom: 6}}>
+        {MIX_CORNERS.map((c, k) => {
+          const moved = grade.tetra[k].some(x => x !== 0);
+          return (
+            <Pressable key={c.label} onPress={() => setI(k)} accessibilityRole="button" accessibilityLabel={c.label}
+              style={[st.mixChip, i === k && st.mixChipOn]}>
+              <View style={[st.mixDot, {backgroundColor: c.c}]} />
+              <Text style={[st.mixChipText, i === k && {color: theme.text}]} numberOfLines={1} adjustsFontSizeToFit>{c.label}</Text>
+              {moved && <View style={st.mixMoved} />}
+            </Pressable>
+          );
+        })}
+      </View>
+      {m.to.map((t, s) => (
+        <Slider key={t} label={`Towards ${t.toLowerCase()}`} value={grade.tetra[i][s]} min={-1} max={1} def={0}
+          accent={MIX_CORNERS.find(x => x.label === t)!.c}
+          onChange={v => live(g => ({...g, tetra: g.tetra.map((p, k) => (k === i ? p.map((y, j) => (j === s ? v : y)) : p))}))} onEnd={commit} />
+      ))}
+      <Text style={st.hint}>Moves {m.label.toLowerCase()} towards its neighbours; colours in between follow smoothly. Negative moves it away.</Text>
+    </>
+  );
 }
 
 function IconBtn({icon, label, onPress, active, disabled}: {icon: IconName; label: string; onPress: () => void; active?: boolean; disabled?: boolean}) {
@@ -1017,7 +1144,7 @@ function QualifierPanel({grade, live, commit, apply}: {grade: Grade; live: (fn: 
   const setQ = (k: keyof Grade['qualifier']) => (v: number) => live(g => ({...g, qualifier: {...g.qualifier, [k]: v}}));
   return (
     <View>
-      <Text style={st.hint}>Pick one colour range (skin, sky, foliage) and correct only that, like a secondary in DaVinci.</Text>
+      <Text style={st.hint}>Pick one colour (skin, sky, leaves) and change only that colour.</Text>
       <View style={{flexDirection: 'row', gap: 8, marginVertical: 8, flexWrap: 'wrap'}}>
         <Btn label={q.enabled ? 'On' : 'Off'} active={q.enabled} onPress={() => apply(g => ({...g, qualifier: {...g.qualifier, enabled: !g.qualifier.enabled}}))} />
         {[['Skin', 25, 22], ['Sky', 210, 30], ['Foliage', 100, 35], ['Sunset', 15, 20]].map(([n, h, w]) => (
@@ -1150,8 +1277,9 @@ function MasksPanel({masks, sel, setSel, compSel, setCompSel, showMask, setShowM
 
   return (
     <View style={{gap: 10}}>
-      {/* mask list */}
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{gap: 8}}>
+      {/* mask list + show-mask toggle (always in reach) */}
+      <View style={{flexDirection: 'row', alignItems: 'center', gap: 8}}>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{gap: 8}} style={{flex: 1}}>
         {masks.map((x, i) => (
           <Pressable key={i} onPress={() => { setSel(i); setPainting(false); }} style={[st.maskChip, i === sel && st.maskChipOn, !x.enabled && {opacity: 0.5}]}>
             <Icon name={COMP_ICONS[x.comps[0]?.kind ?? 'all']} size={14} color={i === sel ? theme.accent : theme.text} />
@@ -1165,11 +1293,19 @@ function MasksPanel({masks, sel, setSel, compSel, setCompSel, showMask, setShowM
           </Pressable>
         )}
       </ScrollView>
+      {masks.length > 0 && (
+        <Pressable onPress={() => setShowMask(!showMask)} style={[st.maskChip, showMask && {backgroundColor: theme.accent, borderColor: theme.accent}]}
+          accessibilityRole="switch" accessibilityState={{checked: showMask}} accessibilityLabel="Show mask in red">
+          <Icon name={showMask ? 'eye' : 'eye-off'} size={14} color={showMask ? '#000' : theme.text} />
+          <Text style={[st.maskChipText, showMask && {color: '#000'}]}>Mask</Text>
+        </Pressable>
+      )}
+      </View>
 
       {imgBusy && <View style={{flexDirection: 'row', gap: 8, alignItems: 'center'}}><ActivityIndicator size="small" color={theme.accent} /><Text style={st.hint}>Loading picture…</Text></View>}
       {imgError && <Text style={[st.hint, {color: '#FF7A6B'}]}>{imgError}</Text>}
       {!m ? (
-        <Text style={st.hint}>Masks let you correct one part of the frame, like DaVinci power windows or Lightroom masks: paint with a brush, use shapes, select the subject with AI, or pick by brightness or colour. Combine pieces with add and subtract.</Text>
+        <Text style={st.hint}>Masks change just one part of the picture. Pick a shape, paint, or let AI find the person or sky. Then adjust the look for that area.</Text>
       ) : (
         <>
           {/* components */}
@@ -1327,7 +1463,6 @@ function MasksPanel({masks, sel, setSel, compSel, setCompSel, showMask, setShowM
           <Slider label="Tint" value={m.tint} onChange={setM('tint')} onEnd={commit} />
 
           <View style={{flexDirection: 'row', gap: 8, flexWrap: 'wrap', marginTop: 4}}>
-            <Btn label="Show mask" active={showMask} onPress={() => setShowMask(!showMask)} />
             <Btn label="Invert" active={m.invert} onPress={() => { update({...m, invert: !m.invert}); commit(); }} />
             <Btn label={m.enabled ? 'Hide effect' : 'Show effect'} active={!m.enabled} onPress={() => { update({...m, enabled: !m.enabled}); commit(); }} />
             {masks.length < MAX_MASKS && <Btn label="Duplicate" onPress={() => { setMasks(ms => [...ms, {...JSON.parse(JSON.stringify(m)), name: `Mask ${ms.length + 1}`}]); setSel(masks.length); }} />}
@@ -1478,6 +1613,7 @@ function ExportSheet({visible, onClose, media, grade, flash, onLibraryChanged, f
     : (format === 'png' ? `PNG · lossless · ${cs}` : hdrOut ? `Ultra HDR JPEG · ${cs} base + gain map` : `JPEG · ${cs}`);
   const [progress, setProgress] = useState<number | null>(null);
   const [name, setName] = useState('My look');
+  const [cubeSize, setCubeSize] = useState<33 | 65>(33);
   const bar = useRef(new Animated.Value(0)).current;
   useEffect(() => {
     const sub = DeviceEventEmitter.addListener('CineMediaGradeProgress', (e: {progress: number}) => {
@@ -1561,8 +1697,10 @@ function ExportSheet({visible, onClose, media, grade, flash, onLibraryChanged, f
           </>}
           <Text style={[ui.section, {marginTop: 4}]}>SHARE THIS GRADE AS A LUT</Text>
           <TextInput value={name} onChangeText={setName} style={st.input} maxLength={40} placeholderTextColor={theme.textFaint} />
+          <Segmented value={String(cubeSize)} onChange={v => setCubeSize(v === '65' ? 65 : 33)}
+            options={[{value: '33', label: '33-point (standard)'}, {value: '65', label: '65-point (finer)'}]} />
           <View style={st.actions}>
-            <Btn grow label="Export .cube file" onPress={() => Studio.exportCube(gradeJson(grade), name).then(p => flash(`Saved ${p}: works in DaVinci, Premiere, Final Cut, CapCut`)).catch(e => flash(e?.message ?? 'Failed'))} />
+            <Btn grow label="Export .cube file" onPress={() => Studio.exportCube(gradeJson(grade), name, cubeSize).then(p => flash(`Saved ${p}: works in DaVinci, Premiere, Final Cut, CapCut`)).catch(e => flash(e?.message ?? 'Failed'))} />
             <Btn grow label="Add to My LUTs" onPress={() => Studio.saveGradeAsLut(gradeJson(grade), name).then(() => { onLibraryChanged(); flash('Added to My LUTs'); }).catch(e => flash(e?.message ?? 'Failed'))} />
           </View>
           <Text style={st.hint}>The .cube contains the colour grade (input transform, LUTs, tone and colour). Masks, grain, halation and lens effects are spatial and stay in the app.</Text>
@@ -1603,10 +1741,11 @@ const st = StyleSheet.create({
   toast: {position: 'absolute', alignSelf: 'center', top: 110, backgroundColor: 'rgba(14,14,16,0.95)', borderRadius: 12,
     paddingHorizontal: 14, paddingVertical: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.lineStrong, maxWidth: '90%'},
   toastText: {color: theme.text, fontSize: 13, fontWeight: '700', textAlign: 'center'},
-  editorTop: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingTop: 40, paddingHorizontal: 10, paddingBottom: 8, backgroundColor: theme.bg},
-  iconBtn: {width: 40, height: 40, borderRadius: 12, backgroundColor: theme.surface3, alignItems: 'center', justifyContent: 'center'},
-  iconBtnOn: {backgroundColor: theme.selected},
-  exportBtn: {flexDirection: 'row', alignItems: 'center', gap: 6, height: 40, paddingHorizontal: 14, borderRadius: 12, backgroundColor: theme.primary},
+  editorTop: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingTop: 40, paddingHorizontal: 10, paddingBottom: 8, backgroundColor: theme.bg},
+  iconBtn: {width: 38, height: 38, borderRadius: 12, backgroundColor: theme.surface3, alignItems: 'center', justifyContent: 'center'},
+  iconBtnOn: {backgroundColor: theme.accent},
+  fullBtn: {position: 'absolute', width: 34, height: 34, borderRadius: 17, backgroundColor: 'rgba(0,0,0,0.55)', alignItems: 'center', justifyContent: 'center'},
+  exportBtn: {flexDirection: 'row', alignItems: 'center', gap: 6, height: 38, paddingHorizontal: 12, borderRadius: 12, backgroundColor: theme.primary},
   exportText: {color: theme.onAccent, fontSize: 14, fontWeight: '800'},
   toolTile: {width: 64, alignItems: 'center', gap: 5},
   toolIcon: {width: 44, height: 44, borderRadius: 14, backgroundColor: theme.surface3, alignItems: 'center', justifyContent: 'center'},
@@ -1675,6 +1814,11 @@ const st = StyleSheet.create({
   lutCardName: {color: theme.textDim, fontSize: 10.5, fontWeight: '700', textAlign: 'center', marginTop: 4},
   presetGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
   presetCard: {width: '48%', backgroundColor: theme.surface2, borderRadius: 12, padding: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.lineStrong},
+  mixChip: {flex: 1, alignItems: 'center', gap: 4, paddingVertical: 8, borderRadius: 12, backgroundColor: theme.surface2, borderWidth: 1, borderColor: 'transparent'},
+  mixChipOn: {borderColor: theme.accent},
+  mixDot: {width: 18, height: 18, borderRadius: 9},
+  mixChipText: {color: theme.textDim, fontSize: 11, fontWeight: '600'},
+  mixMoved: {position: 'absolute', top: 4, right: 6, width: 6, height: 6, borderRadius: 3, backgroundColor: theme.accent},
   grainChip: {paddingHorizontal: 12, paddingVertical: 7, borderRadius: 16, backgroundColor: theme.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.lineStrong},
   grainChipText: {color: theme.text, fontSize: 12, fontWeight: '700'},
   hdrBar: {position: 'absolute', left: 0, right: 0, top: 0, paddingTop: 44, paddingHorizontal: 14, paddingBottom: 10, flexDirection: 'row',

@@ -16,7 +16,7 @@ interface StudioModule {
   lutDelete(id: string): Promise<boolean>;
   lutRename(id: string, name: string): Promise<boolean>;
   saveGradeAsLut(grade: string, name: string): Promise<LibraryLut>;
-  exportCube(grade: string, name: string): Promise<string>;
+  exportCube(grade: string, name: string, size: number): Promise<string>;
   thumbs(uri: string, isVideo: boolean, baseGrade: string, variants: ThumbVariant[]): Promise<Record<string, string>>;
   sampleImage(): Promise<string>;
   hdrPreview(p: {uri: string; isVideo: boolean; frameMs: number; grade: string}): Promise<{uri: string; hdr: boolean; note?: string}>;
@@ -47,7 +47,7 @@ export const Studio = {
   lutDelete: (id: string) => need().lutDelete(id),
   lutRename: (id: string, name: string) => need().lutRename(id, name),
   saveGradeAsLut: (grade: string, name: string) => need().saveGradeAsLut(grade, name),
-  exportCube: (grade: string, name: string) => need().exportCube(grade, name),
+  exportCube: (grade: string, name: string, size: 33 | 65 = 33) => need().exportCube(grade, name, size),
   thumbs: (uri: string, isVideo: boolean, base: string, variants: ThumbVariant[]) =>
     need().thumbs(uri, isVideo, base, variants),
   sampleImage: () => need().sampleImage(),

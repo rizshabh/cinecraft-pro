@@ -3,6 +3,8 @@ package com.cinecraftpro
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.log10
@@ -17,6 +19,8 @@ import kotlin.math.pow
  * photo export and video export all use that same LUT, so what you see is exactly what you get.
  * Spatial effects (vignette, grain, halation, chromatic aberration) are separate: see StudioFx.
  */
+private data class Tet(val p: Int, val s: Int, val hi: Float, val mid: Float, val lo: Float)
+
 object GradeEngine {
   const val N = 33
 
@@ -91,6 +95,39 @@ object GradeEngine {
     val lut2Intensity = lut2?.optDouble("intensity", 1.0)?.toFloat() ?: 1f
     val offset = vec4(j.optJSONArray("offset"))
     val technicolor = j.optDouble("technicolor", 0.0).toFloat()
+    /** Channel mixer: output R, G, B each as a mix of the input channels (identity = no change), optional mono. */
+    val mixer: FloatArray? = j.optJSONObject("mixer")?.let { m ->
+      val r = m.optJSONArray("r"); val g = m.optJSONArray("g"); val b = m.optJSONArray("b")
+      val a = floatArrayOf(
+        r?.optDouble(0, 1.0)?.toFloat() ?: 1f, r?.optDouble(1, 0.0)?.toFloat() ?: 0f, r?.optDouble(2, 0.0)?.toFloat() ?: 0f,
+        g?.optDouble(0, 0.0)?.toFloat() ?: 0f, g?.optDouble(1, 1.0)?.toFloat() ?: 1f, g?.optDouble(2, 0.0)?.toFloat() ?: 0f,
+        b?.optDouble(0, 0.0)?.toFloat() ?: 0f, b?.optDouble(1, 0.0)?.toFloat() ?: 0f, b?.optDouble(2, 1.0)?.toFloat() ?: 1f)
+      val id = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+      if (a.indices.all { abs(a[it] - id[it]) < 1e-4f } && !m.optBoolean("mono", false)) null else a
+    }
+    val mixerMono = j.optJSONObject("mixer")?.optBoolean("mono", false) ?: false
+    /** Six-vertex colour mix: each primary / secondary corner of the colour cube moved towards its neighbours. */
+    val tetra: Array<FloatArray>? = j.optJSONArray("tetra")?.let { t ->
+      val v = Array(6) { i -> floatArrayOf(t.optJSONArray(i)?.optDouble(0, 0.0)?.toFloat() ?: 0f, t.optJSONArray(i)?.optDouble(1, 0.0)?.toFloat() ?: 0f) }
+      if (v.all { it[0] == 0f && it[1] == 0f }) null else {
+        // corners R, G, B, C, M, Y and the two neighbours each slider moves towards
+        val base = arrayOf(floatArrayOf(1f, 0f, 0f), floatArrayOf(0f, 1f, 0f), floatArrayOf(0f, 0f, 1f),
+          floatArrayOf(0f, 1f, 1f), floatArrayOf(1f, 0f, 1f), floatArrayOf(1f, 1f, 0f))
+        val toward = arrayOf(intArrayOf(1, 2), intArrayOf(0, 2), intArrayOf(0, 1), intArrayOf(1, 2), intArrayOf(0, 2), intArrayOf(0, 1))
+        Array(6) { i -> FloatArray(3) { k ->
+          var x = base[i][k]
+          for (s in 0..1) { val n = base[toward[i][s]]; x += (n[k] - base[i][k]) * v[i][s] * 0.5f }
+          x
+        } }
+      }
+    }
+    /** Film density (darker, richer saturated colours), bleach bypass, foliage hue / saturation / brightness. */
+    val density = j.optDouble("density", 0.0).toFloat()
+    val bleach = j.optDouble("bleach", 0.0).toFloat()
+    val foliage = j.optJSONObject("foliage")
+    val folHue = foliage?.optDouble("hue", 0.0)?.toFloat() ?: 0f
+    val folSat = foliage?.optDouble("sat", 0.0)?.toFloat() ?: 0f
+    val folLum = foliage?.optDouble("lum", 0.0)?.toFloat() ?: 0f
     val filmSat = j.optDouble("filmSat", 0.0).toFloat()
     val qual = j.optJSONObject("qualifier")?.takeIf { it.optBoolean("enabled", false) }
     val qHue = qual?.optDouble("hue", 30.0)?.toFloat() ?: 30f
@@ -555,6 +592,69 @@ object GradeEngine {
       if (p.dir > 0f) {
         val r = c[0]; val g = c[1]; val b = c[2]
         c[0] = r + p.dir * 0.22f * (r - (g + b) * 0.5f); c[1] = g + p.dir * 0.22f * (g - (r + b) * 0.5f); c[2] = b + p.dir * 0.22f * (b - (r + g) * 0.5f)
+      }
+
+      // 9e. channel mixer
+      p.mixer?.let { m ->
+        val r = c[0]; val g = c[1]; val b = c[2]
+        c[0] = m[0] * r + m[1] * g + m[2] * b; c[1] = m[3] * r + m[4] * g + m[5] * b; c[2] = m[6] * r + m[7] * g + m[8] * b
+        if (p.mixerMono) { val y = c[0]; c[1] = y; c[2] = y }
+      }
+
+      // 9f. six-vertex colour mix: tetrahedral interpolation through the moved cube corners (identity when unmoved)
+      p.tetra?.let { v ->
+        val r = c[0]; val g = c[1]; val b = c[2]
+        // order the channels: the largest picks the primary corner, the largest two the secondary corner
+        val (pi, si, hi, mid, lo) = when {
+          r >= g && g >= b -> Tet(0, 5, r, g, b)   // R, Y
+          r >= b && b >= g -> Tet(0, 4, r, b, g)   // R, M
+          g >= r && r >= b -> Tet(1, 5, g, r, b)   // G, Y
+          g >= b && b >= r -> Tet(1, 3, g, b, r)   // G, C
+          b >= r && r >= g -> Tet(2, 4, b, r, g)   // B, M
+          else -> Tet(2, 3, b, g, r)               // B, C
+        }
+        for (k in 0..2) c[k] = (hi - mid) * v[pi][k] + (mid - lo) * v[si][k] + lo
+      }
+
+      // 9g. film density: saturated colours get darker and deeper (negative: lighter)
+      if (p.density != 0f) {
+        val mx = max(c[0], max(c[1], c[2])); val mn = min(c[0], min(c[1], c[2]))
+        val sat = if (mx > 1e-5f) (mx - mn) / mx else 0f
+        val k = 1f - p.density * sat * 0.35f
+        for (i in 0..2) c[i] *= k
+      }
+
+      // 9h. bleach bypass: a black-and-white layer laid over the colour (overlay) → low saturation, hard contrast
+      if (p.bleach > 0f) {
+        val y = luma(c[0], c[1], c[2]).coerceIn(0f, 1f)
+        for (i in 0..2) {
+          val x = c[i].coerceIn(0f, 1f)
+          val o = if (y < 0.5f) 2f * x * y else 1f - 2f * (1f - x) * (1f - y)
+          c[i] += (o - c[i]) * p.bleach
+        }
+      }
+
+      // 9i. foliage: greens and yellow-greens only (hue about 60–170°)
+      if (p.folHue != 0f || p.folSat != 0f || p.folLum != 0f) {
+        val mx = max(c[0], max(c[1], c[2])); val mn = min(c[0], min(c[1], c[2]))
+        if (mx - mn > 1e-4f) {
+          val d = mx - mn
+          var h = when (mx) { c[0] -> 60f * (((c[1] - c[2]) / d) % 6f); c[1] -> 60f * ((c[2] - c[0]) / d + 2f); else -> 60f * ((c[0] - c[1]) / d + 4f) }
+          if (h < 0f) h += 360f
+          val w = smooth(45f, 75f, h) * (1f - smooth(150f, 185f, h)) * smooth(0.04f, 0.2f, d / max(mx, 1e-5f))
+          if (w > 0f) {
+            val y = luma(c[0], c[1], c[2])
+            // hue: rotate around the grey axis (positive → towards yellow / olive, negative → towards teal)
+            val ang = Math.toRadians((-p.folHue * 30f * w).toDouble())
+            val cs = cos(ang).toFloat(); val sn = sin(ang).toFloat()
+            val u = c[0] - y; val vv = c[2] - y
+            val ru = u * cs - vv * sn; val rv = u * sn + vv * cs
+            val nr = y + ru; val nb = y + rv; val ng = (y - 0.2126f * nr - 0.0722f * nb) / 0.7152f
+            val k = 1f + p.folSat * w
+            val l = 1f + p.folLum * 0.4f * w
+            c[0] = (y + (nr - y) * k) * l; c[1] = (y + (ng - y) * k) * l; c[2] = (y + (nb - y) * k) * l
+          }
+        }
       }
 
       // 9d. print simulation: paper black level / contrast, paper tint, highlight roll-off

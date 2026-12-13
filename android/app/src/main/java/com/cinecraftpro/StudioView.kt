@@ -1,5 +1,6 @@
 package com.cinecraftpro
 
+import kotlin.math.abs
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -47,9 +48,9 @@ class StudioViewManager : SimpleViewManager<StudioView>() {
   @ReactProp(name = "playing", defaultBoolean = false) fun setPlaying(v: StudioView, b: Boolean) { v.setPlaying(b) }
   @ReactProp(name = "muted", defaultBoolean = false) fun setMuted(v: StudioView, b: Boolean) { v.setMuted(b) }
   @ReactProp(name = "seek") fun setSeek(v: StudioView, s: ReadableMap?) { if (s != null && s.hasKey("ms")) v.seekTo(s.getDouble("ms").toInt()) }
-  @ReactProp(name = "scopes", defaultBoolean = false) fun setScopes(v: StudioView, b: Boolean) { v.scopes = b }
+  @ReactProp(name = "scopes", defaultBoolean = false) fun setScopes(v: StudioView, b: Boolean) { v.scopes = b; v.scopeNow() }
   /** hist | wave | parade | vector */
-  @ReactProp(name = "scopeMode") fun setScopeMode(v: StudioView, m: String?) { v.scopeMode = m ?: "hist" }
+  @ReactProp(name = "scopeMode") fun setScopeMode(v: StudioView, m: String?) { v.scopeMode = m ?: "hist"; v.scopeNow() }
   /** 0 normal, 1 false colour (exposure), 2 zebras (clipping) */
   @ReactProp(name = "viewMode", defaultInt = 0) fun setViewMode(v: StudioView, m: Int) { v.viewMode = m; v.requestRender() }
   @ReactProp(name = "zebra", defaultFloat = 0.95f) fun setZebra(v: StudioView, z: Float) { v.zebra = z; v.requestRender() }
@@ -92,6 +93,10 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
   }
 
   fun requestRender() { gl.requestRender() }
+  /** Measure the scopes on the next frame (also when paused: redraws the current frame). */
+  @Volatile var scopeDue = false
+  fun scopeNow() { scopeDue = true; gl.requestRender() }
+  private val scopeAfterGrade = Runnable { scopeNow() }
 
   private fun emit(name: String, map: com.facebook.react.bridge.WritableMap) {
     runCatching { ctx.reactApplicationContext.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java).emit(name, map) }
@@ -273,8 +278,9 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
         if (colorKey != lastColorKey) {
           val p = GradeEngine.Params(j)
           val rgb = GradeEngine.bake(p, GradeEngine.lookFrom(p) { LutLibrary.load(ctx, it) }, GradeEngine.N, GradeEngine.look2From(p) { LutLibrary.load(ctx, it) })
-          bytes = ByteBuffer.allocateDirect(rgb.size).order(ByteOrder.nativeOrder())
-          for (v in rgb) bytes.put((v * 255f + 0.5f).toInt().coerceIn(0, 255).toByte())
+          // half-float LUT: the preview interpolates with the same precision as the 16-bit export (no banding)
+          bytes = ByteBuffer.allocateDirect(rgb.size * 2).order(ByteOrder.nativeOrder())
+          for (v in rgb) bytes.putShort(HalfFloat.of(v.coerceIn(0f, 1f)))
           bytes.position(0)
           lastColorKey = colorKey
         }
@@ -290,6 +296,8 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
           renderer.fx = fx
         }
         gl.requestRender()
+        // re-measure the scopes once the grade settles (paused frames are not redrawn otherwise)
+        if (scopes) main.post { main.removeCallbacks(scopeAfterGrade); main.postDelayed(scopeAfterGrade, 300) }
       } catch (_: Exception) {
       } finally {
         baking = false
@@ -338,7 +346,13 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
       return s
     }
 
+    /** The last LUT uploaded (half floats), kept so a recreated GL surface gets the grade back. */
+    private var lastLut: ByteBuffer? = null
+    private var lastLutN = 0
+
     fun setLut(bytes: ByteBuffer, n: Int) {
+      lastLut = bytes; lastLutN = n
+      bytes.position(0)
       if (texLut == 0) {
         val t = IntArray(1); GLES30.glGenTextures(1, t, 0); texLut = t[0]
       }
@@ -349,11 +363,14 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
       GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
       GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
       GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
-      GLES30.glTexImage3D(GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGB8, n, n, n, 0, GLES30.GL_RGB, GLES30.GL_UNSIGNED_BYTE, bytes)
+      GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 2)
+      GLES30.glTexImage3D(GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGB16F, n, n, n, 0, GLES30.GL_RGB, GLES30.GL_HALF_FLOAT, bytes)
       lutSize = n
     }
 
+    private var lastMasks: List<StudioFxShader.Raster?>? = null
     fun setMasks(r: List<StudioFxShader.Raster?>) {
+      lastMasks = r
       if (maskTex[0] == 0) GLES20.glGenTextures(FxParams.MAX_MASKS, maskTex, 0)
       for (i in 0 until FxParams.MAX_MASKS) StudioGl.uploadMask(maskTex[i], r.getOrNull(i))
     }
@@ -375,13 +392,33 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
       val b = IntArray(1); GLES20.glGenBuffers(1, b, 0); vbo = b[0]
       GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vbo)
       GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, quad.size * 4, fb, GLES20.GL_STATIC_DRAW)
-      // identity LUT until the first bake arrives
-      val n = 2; val id = ByteBuffer.allocateDirect(n * n * n * 3)
-      for (bb in 0 until n) for (g in 0 until n) for (r in 0 until n) { id.put((r * 255).toByte()); id.put((g * 255).toByte()); id.put((bb * 255).toByte()) }
-      id.position(0); setLut(id, n)
+      // a new surface has no textures: re-upload the current grade, or an identity LUT until the first bake arrives
+      texLut = 0
+      maskTex.fill(0)
+      lastMasks?.let { setMasks(it) }
+      val keep = lastLut
+      if (keep != null) setLut(keep, lastLutN) else {
+        val n = 2; val id = ByteBuffer.allocateDirect(n * n * n * 3 * 2).order(ByteOrder.nativeOrder())
+        val one = HalfFloat.of(1f); val zero = HalfFloat.of(0f)
+        for (bb in 0 until n) for (g in 0 until n) for (r in 0 until n) { id.putShort(if (r == 1) one else zero); id.putShort(if (g == 1) one else zero); id.putShort(if (bb == 1) one else zero) }
+        id.position(0); setLut(id, n); lastLut = null
+      }
     }
 
     override fun onSurfaceChanged(unused: GL10?, width: Int, height: Int) { vw = width; vh = height }
+
+    /** Display time (CLOCK_MONOTONIC ns) of the video frame now in the texture, set by the decoder. */
+    private var frameNs = 0L
+    /**
+     * Media time of the frame being drawn. The player's position is "now"; the frame is due at its surface timestamp,
+     * which can be a few frames ahead or behind, so shift by the difference (exact enough to pick the right frame).
+     */
+    private fun frameTimeMs(): Float {
+      val pos = (runCatching { player?.currentPosition }.getOrNull() ?: 0).toFloat()
+      if (frameNs == 0L) return pos
+      val diffMs = (frameNs - System.nanoTime()) / 1e6f
+      return if (abs(diffMs) < 400f) (pos + diffMs).coerceAtLeast(0f) else pos
+    }
 
     override fun onDrawFrame(unused: GL10?) {
       GLES20.glViewport(0, 0, vw, vh)
@@ -389,7 +426,7 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
       GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
       if (useOes) {
         val s = st ?: return
-        runCatching { s.updateTexImage(); s.getTransformMatrix(texMatrix) }
+        runCatching { s.updateTexImage(); s.getTransformMatrix(texMatrix); frameNs = s.timestamp }
       } else if (tex2d == 0) return
       // fit content
       val va = vw.toFloat() / vh
@@ -419,7 +456,7 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
       GLES20.glUniform1f(u("uLutSize"), lutSize.toFloat())
       GLES20.glUniform1f(u("uSplit"), split)
       GLES20.glUniform1f(u("uOriginal"), if (original) 1f else 0f)
-      val timeMs = if (useOes) (runCatching { player?.currentPosition }.getOrNull() ?: 0).toFloat() else 0f
+      val timeMs = if (useOes) frameTimeMs() else 0f
       for ((k, v) in fx.uniforms(outAspect(), timeMs, contentAspect)) {
         val loc = u(k); if (loc < 0) continue
         when (v.size) { 1 -> GLES20.glUniform1f(loc, v[0]); 2 -> GLES20.glUniform2fv(loc, 1, v, 0); else -> GLES20.glUniform4fv(loc, 1, v, 0) }
@@ -438,7 +475,8 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
     /** RGB + luma histogram of what is on screen (graded), ~3x per second, for the scopes panel. */
     private fun maybeScope(x: Int, y: Int, w: Int, h: Int) {
       val now = System.currentTimeMillis()
-      if (now - lastScope < 330 || w <= 0 || h <= 0) return
+      if ((now - lastScope < 330 && !scopeDue) || w <= 0 || h <= 0) return
+      scopeDue = false
       lastScope = now
       val buf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
       GLES20.glReadPixels(x, y, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
