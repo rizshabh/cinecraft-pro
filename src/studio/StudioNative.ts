@@ -3,7 +3,8 @@ import {NativeModules, requireNativeComponent, type StyleProp, type ViewStyle} f
 import type {CapturedMedia} from '../native/CameraNative';
 
 /** Extra export choices. codec: video only. format / keepHdr (Ultra HDR): photos. keepHdr: 10-bit HDR video. */
-export interface ExportOptions {codec?: 'auto' | 'h264' | 'hevc'; keepHdr?: boolean; format?: 'jpeg' | 'png'; /** video only: save this frame as a photo */ frameMs?: number}
+export interface ExportOptions {codec?: 'auto' | 'h264' | 'hevc'; keepHdr?: boolean; format?: 'jpeg' | 'png'; /** video only: save this frame as a photo */ frameMs?: number;
+  /** video only: custom bitrate in Mbit/s (0 / absent = match the source) */ bitrateMbps?: number}
 export interface MediaProbe {hdr: boolean; transfer: string; codec: string; bitDepth: number}
 /** A preview to render: a LUT (merged into the base grade) or a complete grade. */
 export type ThumbVariant = {key: string; lut?: string | null; lut2?: string; grade?: string};
@@ -23,6 +24,15 @@ interface StudioModule {
   probeMedia(uri: string, isVideo: boolean): Promise<MediaProbe>;
   cancelExport(): Promise<boolean>;
   maskImageImport(uri: string): Promise<{id: string; w: number; h: number; uri: string}>;
+  stabilize(uri: string): Promise<string>;
+  trackMask(uri: string, x: number, y: number, rx: number, ry: number, startMs: number): Promise<number[]>;
+  autoUpright(uri: string, isVideo: boolean, frameMs: number): Promise<number>;
+  cancelAnalysis(): Promise<boolean>;
+  exportTimeline(project: string, name: string): Promise<CapturedMedia>;
+  voiceStart(): Promise<boolean>;
+  voiceStop(): Promise<string>;
+  backupExport(appJson: string): Promise<string>;
+  backupImport(uri: string): Promise<{app: string; lutIds: string}>;
 }
 
 const M = NativeModules.CineStudio as StudioModule | undefined;
@@ -46,6 +56,15 @@ export const Studio = {
   probeMedia: (uri: string, isVideo: boolean) => need().probeMedia(uri, isVideo),
   cancelExport: () => need().cancelExport(),
   maskImageImport: (uri: string) => need().maskImageImport(uri),
+  stabilize: (uri: string) => need().stabilize(uri),
+  trackMask: (uri: string, x: number, y: number, rx: number, ry: number, startMs: number) => need().trackMask(uri, x, y, rx, ry, startMs),
+  autoUpright: (uri: string, isVideo: boolean, frameMs: number) => need().autoUpright(uri, isVideo, frameMs),
+  cancelAnalysis: () => need().cancelAnalysis(),
+  exportTimeline: (project: object, name: string) => need().exportTimeline(JSON.stringify(project), name),
+  voiceStart: () => need().voiceStart(),
+  voiceStop: () => need().voiceStop(),
+  backupExport: (app: object) => need().backupExport(JSON.stringify(app)),
+  backupImport: (uri: string) => need().backupImport(uri),
 };
 
 type ViewProps = {
@@ -58,6 +77,11 @@ type ViewProps = {
   muted?: boolean;
   seek?: {ms: number; n: number} | null;
   scopes?: boolean;
+  /** hist | wave | parade | vector */
+  scopeMode?: string;
+  /** 0 normal, 1 false colour, 2 zebras */
+  viewMode?: number;
+  zebra?: number;
 };
 const NativeStudioView = requireNativeComponent<ViewProps>('CineStudioView');
 export const StudioPreview = React.memo((p: ViewProps) => React.createElement(NativeStudioView, p));

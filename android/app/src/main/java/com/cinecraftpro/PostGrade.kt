@@ -41,6 +41,8 @@ object PostGrade {
                   val p3: Boolean = false,
                   /** HDR tools for Ultra HDR: highlights (-1..1 scales the gain map's range), peak (nits the highlights may reach). */
                   val hdr: HdrTools = HdrTools(),
+                  /** Crop / straighten / perspective, applied to the upright picture before grading. */
+                  val geo: Geometry? = null,
                   /** Write here instead of the gallery (HDR preview), and cap the size. */
                   val outFile: File? = null, val maxPixels: Long = MAX_PHOTO_PIXELS.toLong())
 
@@ -70,6 +72,16 @@ object PostGrade {
     return mapOf("hdr" to gain, "transfer" to (if (gain) "Ultra HDR" else "SDR"), "codec" to "Photo", "bitDepth" to 8)
   }
 
+  private fun orientMatrix(orientation: Int) = android.graphics.Matrix().apply {
+    when (orientation) {
+      ExifInterface.ORIENTATION_ROTATE_90 -> postRotate(90f); ExifInterface.ORIENTATION_ROTATE_180 -> postRotate(180f)
+      ExifInterface.ORIENTATION_ROTATE_270 -> postRotate(270f); ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> postScale(-1f, 1f)
+      ExifInterface.ORIENTATION_FLIP_VERTICAL -> postScale(1f, -1f)
+      ExifInterface.ORIENTATION_TRANSPOSE -> { postRotate(90f); postScale(-1f, 1f) }
+      ExifInterface.ORIENTATION_TRANSVERSE -> { postRotate(270f); postScale(-1f, 1f) }
+    }
+  }
+
   @androidx.annotation.RequiresApi(29)
   fun gradePhoto(ctx: Context, src: Uri, lut: IntArray, displayName: String, progress: (Float) -> Unit, post: ((Bitmap) -> Unit)? = null,
                  opts: PhotoOpts = PhotoOpts()): MediaLibrary.Item {
@@ -85,9 +97,20 @@ object PostGrade {
     if (opts.p3) decode.inPreferredColorSpace = android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.DISPLAY_P3)
     var bmp = resolver.openInputStream(src)?.use { BitmapFactory.decodeStream(it, null, decode) } ?: error("This photo could not be decoded.")
     if (opts.p3) bmp.setColorSpace(android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB))
-    val orientation = runCatching {
+    var orientation = runCatching {
       resolver.openInputStream(src)?.use { ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL) }
     }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+    opts.geo?.let { g ->
+      // geometry is defined on the upright picture: rotate the pixels first, then crop / straighten (gain map is dropped)
+      if (orientation != ExifInterface.ORIENTATION_NORMAL) {
+        val r = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, orientMatrix(orientation), true)
+        if (r !== bmp) { bmp.recycle(); bmp = r }
+        orientation = ExifInterface.ORIENTATION_NORMAL
+      }
+      val out = g.applyBitmap(bmp)
+      if (out !== bmp) { bmp.recycle(); bmp = out }
+      if (!bmp.isMutable) bmp = bmp.copy(Bitmap.Config.ARGB_8888, true)
+    }
     try {
       val prog = { f: Float -> progress(f * (if (post != null) 0.6f else 0.9f)) }
       if (opts.rgb != null) Grading.applyFloatToBitmap(bmp, opts.rgb, Grading.LUT_SIZE, prog) else Grading.applyToBitmap(bmp, lut, onProgress = prog)
@@ -107,13 +130,7 @@ object PostGrade {
       }
       if (png && orientation != ExifInterface.ORIENTATION_NORMAL) {
         // PNG has no reliable orientation tag: rotate the pixels instead.
-        val m = android.graphics.Matrix()
-        when (orientation) {
-          ExifInterface.ORIENTATION_ROTATE_90 -> m.postRotate(90f); ExifInterface.ORIENTATION_ROTATE_180 -> m.postRotate(180f)
-          ExifInterface.ORIENTATION_ROTATE_270 -> m.postRotate(270f); ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.postScale(-1f, 1f)
-          ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.postScale(1f, -1f)
-        }
-        val r = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        val r = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, orientMatrix(orientation), true)
         if (r !== bmp) { bmp.recycle(); bmp = r }
       }
       if (opts.p3) bmp.setColorSpace(android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.DISPLAY_P3))
@@ -144,18 +161,20 @@ object PostGrade {
   class VideoJob(val transformer: Transformer, val tmp: File, val done: (MediaLibrary.Item?, String?) -> Unit) { @Volatile var cancelled = false }
   @Volatile var current: VideoJob? = null
 
-  class VideoInfo(val mime: String, val bitrate: Int, val transfer: Int, val tenBit: Boolean) {
+  class VideoInfo(val mime: String, val bitrate: Int, val transfer: Int, val tenBit: Boolean, val width: Int = 0, val height: Int = 0) {
     val hdr get() = transfer == MediaFormat.COLOR_TRANSFER_HLG || transfer == MediaFormat.COLOR_TRANSFER_ST2084
   }
 
   fun videoInfo(ctx: Context, src: Uri): VideoInfo {
-    var mime = MimeTypes.VIDEO_H264; var bitrate = 0; var transfer = 0; var tenBit = false
+    var mime = MimeTypes.VIDEO_H264; var bitrate = 0; var transfer = 0; var tenBit = false; var vw = 0; var vh = 0
     runCatching {
       val ex = MediaExtractor(); ex.setDataSource(ctx, src, null)
       for (i in 0 until ex.trackCount) {
         val f = ex.getTrackFormat(i); val m = f.getString(MediaFormat.KEY_MIME) ?: continue
         if (m.startsWith("video/")) {
           mime = m
+          if (f.containsKey(MediaFormat.KEY_WIDTH)) vw = f.getInteger(MediaFormat.KEY_WIDTH)
+          if (f.containsKey(MediaFormat.KEY_HEIGHT)) vh = f.getInteger(MediaFormat.KEY_HEIGHT)
           if (f.containsKey(MediaFormat.KEY_BIT_RATE)) bitrate = f.getInteger(MediaFormat.KEY_BIT_RATE)
           if (f.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) transfer = f.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
           if (f.containsKey(MediaFormat.KEY_PROFILE)) {
@@ -173,11 +192,13 @@ object PostGrade {
       bitrate = (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toIntOrNull() ?: 0)
       r.release()
     }
-    return VideoInfo(mime, bitrate, transfer, tenBit)
+    return VideoInfo(mime, bitrate, transfer, tenBit, vw, vh)
   }
 
   /** codec: auto (same as source) / h264 / hevc. keepHdr: 10-bit HDR HEVC out for HDR sources, else tone-mapped SDR. */
-  class VideoOpts(val codec: String = "auto", val keepHdr: Boolean = true, val rgb: FloatArray? = null, val hdr: HdrTools = HdrTools())
+  class VideoOpts(val codec: String = "auto", val keepHdr: Boolean = true, val rgb: FloatArray? = null, val hdr: HdrTools = HdrTools(),
+                  /** Custom bitrate in Mbit/s (0 = match the source). Capped at what the encoder supports. */
+                  val bitrateMbps: Float = 0f)
 
   /**
    * Must be called on the main thread. fxFor builds the position-based effects (masks, grain…); it runs on the
@@ -199,7 +220,10 @@ object PostGrade {
       else -> if (info.mime == MimeTypes.VIDEO_H265 || info.mime == MimeTypes.VIDEO_H264) info.mime else MimeTypes.VIDEO_H264
     }
     if (keepHdr) mime = MimeTypes.VIDEO_H265  // HDR needs 10-bit HEVC
-    val bitrate = info.bitrate
+    val bitrate = if (opts.bitrateMbps > 0f) {
+      val cap = VideoEncoders.maxBitrate(mime, info.width, info.height)
+      (opts.bitrateMbps * 1_000_000).toInt().let { if (cap > 0) minOf(it, cap) else it }
+    } else info.bitrate
 
     val tmp = File(ctx.cacheDir, "grade_${System.nanoTime()}.mp4")
     val encoderSettings = VideoEncoderSettings.Builder().apply { if (bitrate > 0) setBitrate((bitrate * bitrateScale).toInt().coerceAtLeast(2_000_000)) }.build()
@@ -251,7 +275,7 @@ object PostGrade {
           if (keepHdr) {
             // This phone could not encode 10-bit HDR: try again as tone-mapped SDR rather than failing.
             MediaLibrary.main.post {
-              gradeVideo(ctx, src, lut, displayName, progress, done, extraEffects, bitrateScale, VideoOpts(opts.codec, keepHdr = false, rgb = opts.rgb, hdr = opts.hdr)) {
+              gradeVideo(ctx, src, lut, displayName, progress, done, extraEffects, bitrateScale, VideoOpts(opts.codec, keepHdr = false, rgb = opts.rgb, hdr = opts.hdr, bitrateMbps = opts.bitrateMbps)) {
                 note("$it (this phone could not export HDR)")
               }
             }

@@ -5,12 +5,16 @@ import {CINEMA_LOG_PROFILES} from '../camera/logProfiles';
 /** A freehand brush stroke. Points are 0..1 of the image (y down); size = radius as a fraction of width. */
 export interface Stroke {p: number[]; size: number; soft: number; flow: number; erase: boolean}
 
-export type CompKind = 'brush' | 'linear' | 'radial' | 'rect' | 'subject' | 'image' | 'all';
+export type CompKind = 'brush' | 'linear' | 'radial' | 'rect' | 'subject' | 'background' | 'sky' | 'curve' | 'image' | 'all';
+/** How a component combines with the ones before it. */
+export type CompMode = 'add' | 'sub' | 'int' | 'mul' | 'diff';
 /** A picture imported for an image mask (stored privately by the native side). */
 export interface MaskImageRef {id: string; w: number; h: number; uri: string}
 /** One building block of a mask, combined in order (add = union, sub = cut out), like desktop editors. */
 export interface MaskComp {
-  kind: CompKind; mode: 'add' | 'sub';
+  kind: CompKind; mode: CompMode;
+  /** Curve masks: closed smooth shape through these points (x, y pairs, 0..1). */
+  pts?: number[];
   x: number; y: number; angle: number; rx: number; ry: number; rot: number; round: number; feather: number;
   strokes: Stroke[]; frameMs: number;
   /** Image masks only: the picture, which channel drives the mask, black / white points, invert. */
@@ -23,8 +27,14 @@ export interface Mask {
   range: {type: 'none' | 'luma' | 'color'; lo: number; hi: number; hue: number; width: number; feather: number};
   exposure: number; contrast: number; highlights: number; shadows: number;
   saturation: number; temperature: number; tint: number;
+  /** Motion tracking: [ms, dx, dy, …] keyframes that move the mask with the subject (videos). */
+  track?: number[];
 }
 export const MAX_MASKS = 4;
+
+/** Crop / straighten / perspective / anamorphic desqueeze. Crop is in fractions of the corrected picture. */
+export interface Geo {crop: {x: number; y: number; w: number; h: number}; angle: number; persH: number; persV: number; desqueeze: number; flipH: boolean; flipV: boolean}
+export interface RemapSlot {on: boolean; from: number; range: number; to: number; sat: number; lum: number}
 
 export type LutRef =
   | {kind: 'file'; id: string; name: string; intensity: number}
@@ -51,10 +61,34 @@ export interface Grade {
   qualifier: {enabled: boolean; hue: number; width: number; satMin: number; lumMin: number; lumMax: number; soft: number;
     hueShift: number; sat: number; exposure: number};
   technicolor: number; filmSat: number;
+  /** Tone extras: brightness (gamma), midtones, dehaze, film-style contrast. */
+  brightness: number; midtones: number; dehaze: number; filmContrast: number;
+  /** DIR couplers (film colour separation). */
+  dir: number;
+  /** HDR zones: exposure in stops for black, shadow, dark, light, highlight, specular. */
+  zones: number[];
+  /** Log wheels: shadow / midtone / highlight colour offsets with movable range boundaries. */
+  logWheels: {sh: number[]; mid: number[]; hi: number[]; lo: number; hiRange: number};
+  /** Colour remap: move one colour family to another. */
+  remap: RemapSlot[];
+  /** Skin tones: even out, hue, saturation, brightness (skin only). */
+  skin: {uniform: number; hue: number; sat: number; lum: number};
+  /** Print film simulation. */
+  print: {on: boolean; paper: 'matte' | 'neutral' | 'glossy'; tint: number; rolloff: number};
+  /** Tools switched off (kept but not applied). */
+  off: ToolId[];
   lut: LutRef | null;
   lut2: (LutRef & {kind: 'file'}) | null;
   fx: {vignette: number; grain: number; grainSize: number; grainRough: number; grainColor: number; halation: number; bloom: number; ca: number; distort: number;
-    glow: number; soft: number; vhs: number; masks: Mask[]};
+    glow: number; soft: number; vhs: number; masks: Mask[];
+    /** Black mist filter, skin smoothing, tape damage, TV signal. */
+    mist: number; skinSmooth: number; tape: number; tv: number;
+    /** Camcorder date / time stamp. */
+    vcr: {on: boolean; text: string};
+    /** Stabilisation strength and the analysed path id (videos). */
+    stab: number; stabId: string;
+    geo: Geo;
+  };
 }
 
 const LIN = [0, 0.25, 0.5, 0.75, 1];
@@ -73,21 +107,35 @@ export const DEFAULT_GRADE: Grade = {
   split: {shHue: 200, shSat: 0, hiHue: 35, hiSat: 0, balance: 0},
   qualifier: {enabled: false, hue: 25, width: 25, satMin: 0.15, lumMin: 0.1, lumMax: 0.95, soft: 0.5, hueShift: 0, sat: 0, exposure: 0},
   technicolor: 0, filmSat: 0,
+  brightness: 0, midtones: 0, dehaze: 0, filmContrast: 0, dir: 0,
+  zones: [0, 0, 0, 0, 0, 0],
+  logWheels: {sh: [0, 0, 0, 0], mid: [0, 0, 0, 0], hi: [0, 0, 0, 0], lo: 0.33, hiRange: 0.6},
+  remap: [
+    {on: false, from: 120, range: 35, to: 75, sat: 0, lum: 0},
+    {on: false, from: 210, range: 35, to: 185, sat: 0, lum: 0},
+    {on: false, from: 30, range: 25, to: 22, sat: 0, lum: 0},
+  ],
+  skin: {uniform: 0, hue: 0, sat: 0, lum: 0},
+  print: {on: false, paper: 'neutral', tint: 0, rolloff: 0.5},
+  off: [],
   lut: null, lut2: null,
-  fx: {vignette: 0, grain: 0, grainSize: 1, grainRough: 0.6, grainColor: 0.2, halation: 0, bloom: 0, ca: 0, distort: 0, glow: 0, soft: 0, vhs: 0, masks: []},
+  fx: {vignette: 0, grain: 0, grainSize: 1, grainRough: 0.6, grainColor: 0.2, halation: 0, bloom: 0, ca: 0, distort: 0, glow: 0, soft: 0, vhs: 0, masks: [],
+    mist: 0, skinSmooth: 0, tape: 0, tv: 0, vcr: {on: false, text: 'PLAY ▶'}, stab: 0, stabId: '',
+    geo: {crop: {x: 0, y: 0, w: 1, h: 1}, angle: 0, persH: 0, persV: 0, desqueeze: 1, flipH: false, flipV: false}},
 };
 
 export const cloneGrade = (g: Grade): Grade => JSON.parse(JSON.stringify(g));
 
-export const newComp = (kind: CompKind, mode: 'add' | 'sub' = 'add', frameMs = 0): MaskComp => ({
+export const newComp = (kind: CompKind, mode: CompMode = 'add', frameMs = 0): MaskComp => ({
   kind, mode, x: 0.5, y: kind === 'linear' ? 0.35 : 0.5, angle: 90,
   rx: kind === 'rect' ? 0.25 : kind === 'image' ? 0.5 : 0.28, ry: kind === 'rect' ? 0.18 : kind === 'image' ? 0.5 : 0.22,
   rot: 0, round: kind === 'image' ? 0 : 0.2, feather: kind === 'brush' || kind === 'image' ? 0 : 0.12, strokes: [], frameMs,
   img: null, channel: 'luma', lo: 0, hi: 1, inv: false,
+  ...(kind === 'curve' ? {pts: [0.5, 0.25, 0.7, 0.4, 0.65, 0.72, 0.35, 0.72, 0.3, 0.4], feather: 0.1} : {}),
 });
 
 /** An image-mask component for a picture, stretched to fill the frame (move / scale / rotate it with the handles). */
-export const newImageComp = (img: MaskImageRef, mode: 'add' | 'sub' = 'add'): MaskComp => ({...newComp('image', mode), img});
+export const newImageComp = (img: MaskImageRef, mode: CompMode = 'add'): MaskComp => ({...newComp('image', mode), img});
 
 export const newMask = (kind: CompKind | 'luma' | 'color', index: number, frameMs = 0): Mask => ({
   name: `Mask ${index + 1}`, enabled: true, invert: false,
@@ -98,7 +146,8 @@ export const newMask = (kind: CompKind | 'luma' | 'color', index: number, frameM
 });
 
 export const COMP_LABEL: Record<CompKind, string> = {
-  brush: 'Brush', linear: 'Linear gradient', radial: 'Radial', rect: 'Rectangle', subject: 'Select subject (AI)', image: 'Image mask', all: 'Whole image',
+  brush: 'Brush', linear: 'Linear gradient', radial: 'Radial', rect: 'Rectangle', subject: 'Select subject (AI)', background: 'Background (AI)',
+  sky: 'Sky', curve: 'Curve (pen)', image: 'Image mask', all: 'Whole image',
 };
 
 /** Upgrades grades saved by older versions (simple masks) to the current mask model. */
@@ -106,6 +155,14 @@ export function normalizeGrade(g: any): Grade {
   const out: Grade = {...cloneGrade(DEFAULT_GRADE), ...(g ?? {})};
   out.fx = {...DEFAULT_GRADE.fx, ...(g?.fx ?? {})};
   out.hdr = {...DEFAULT_GRADE.hdr, ...(g?.hdr ?? {})};
+  out.logWheels = {...cloneGrade(DEFAULT_GRADE).logWheels, ...(g?.logWheels ?? {})};
+  out.skin = {...DEFAULT_GRADE.skin, ...(g?.skin ?? {})};
+  out.print = {...DEFAULT_GRADE.print, ...(g?.print ?? {})};
+  out.remap = DEFAULT_GRADE.remap.map((d, i) => ({...d, ...(g?.remap?.[i] ?? {})}));
+  out.zones = DEFAULT_GRADE.zones.map((d, i) => (typeof g?.zones?.[i] === 'number' ? g.zones[i] : d));
+  out.off = Array.isArray(g?.off) ? g.off : [];
+  out.fx.vcr = {...DEFAULT_GRADE.fx.vcr, ...(g?.fx?.vcr ?? {})};
+  out.fx.geo = {...cloneGrade(DEFAULT_GRADE).fx.geo, ...(g?.fx?.geo ?? {})};
   out.fx.masks = (out.fx.masks ?? []).slice(0, MAX_MASKS).map((m: any, i: number) => {
     if (m && Array.isArray(m.comps)) return {...newMask('brush', i), ...m, comps: m.comps.map((c: any) => ({...newComp(c.kind), ...c}))};
     const old = m ?? {};
@@ -156,7 +213,45 @@ export function lutPayload(l: LutRef | null): object | null {
 }
 
 /** Serialises a grade for the native side (resolves built-in looks to curves). */
-export function gradeJson(g: Grade, extra?: {showMask?: number}): string {
+/** What each switchable tool owns: switching a tool off resets these to their defaults in what the engine sees. */
+const TOOL_RESET: Partial<Record<ToolId, (g: Grade, d: Grade) => Grade>> = {
+  lut: g => ({...g, lut: null, lut2: null}),
+  light: (g, d) => ({...g, exposure: d.exposure, contrast: d.contrast, highlights: d.highlights, shadows: d.shadows, whites: d.whites, blacks: d.blacks}),
+  tone: (g, d) => ({...g, brightness: d.brightness, midtones: d.midtones, dehaze: d.dehaze, filmContrast: d.filmContrast}),
+  wb: (g, d) => ({...g, temperature: d.temperature, tint: d.tint, saturation: d.saturation, vibrance: d.vibrance}),
+  wheels: (g, d) => ({...g, lift: d.lift, gamma: d.gamma, gain: d.gain, offset: d.offset}),
+  logwheels: (g, d) => ({...g, logWheels: d.logWheels}),
+  zones: (g, d) => ({...g, zones: d.zones}),
+  curves: (g, d) => ({...g, curves: d.curves}),
+  hsl: (g, d) => ({...g, hsl: d.hsl}),
+  remap: (g, d) => ({...g, remap: d.remap}),
+  skin: (g, d) => ({...g, skin: d.skin, fx: {...g.fx, skinSmooth: 0}}),
+  qualifier: (g, d) => ({...g, qualifier: d.qualifier}),
+  split: (g, d) => ({...g, split: d.split}),
+  masks: g => ({...g, fx: {...g.fx, masks: []}}),
+  hdr: (g, d) => ({...g, hdr: d.hdr}),
+  film: g => ({...g, technicolor: 0, filmSat: 0, fade: 0, dir: 0}),
+  print: (g, d) => ({...g, print: d.print}),
+  grain: g => ({...g, fx: {...g.fx, grain: 0}}),
+  halation: g => ({...g, fx: {...g.fx, halation: 0, bloom: 0}}),
+  lens: g => ({...g, fx: {...g.fx, ca: 0, distort: 0}}),
+  glow: g => ({...g, fx: {...g.fx, glow: 0, soft: 0, mist: 0}}),
+  vhs: (g, d) => ({...g, fx: {...g.fx, vhs: 0, tape: 0, tv: 0, vcr: d.fx.vcr}}),
+  vignette: g => ({...g, fx: {...g.fx, vignette: 0}}),
+  crop: (g, d) => ({...g, fx: {...g.fx, geo: d.fx.geo}}),
+  stab: g => ({...g, fx: {...g.fx, stab: 0}}),
+};
+export const canSwitchOff = (t: ToolId) => !!TOOL_RESET[t];
+/** The grade as the engine should see it: tools that are switched off are reset. */
+export function effectiveGrade(g: Grade, opts?: {noGeo?: boolean}): Grade {
+  let out = g;
+  for (const t of g.off ?? []) { const f = TOOL_RESET[t]; if (f) out = f(out, DEFAULT_GRADE); }
+  if (opts?.noGeo) out = {...out, fx: {...out.fx, geo: DEFAULT_GRADE.fx.geo}};
+  return out;
+}
+
+export function gradeJson(g0: Grade, extra?: {showMask?: number; noGeo?: boolean}): string {
+  const g = effectiveGrade(g0, {noGeo: extra?.noGeo});
   return JSON.stringify({
     ...g,
     lut: lutPayload(g.lut),
@@ -226,26 +321,59 @@ export const FILM_PRESETS: Array<{id: string; name: string; note: string; apply:
     contrast: 0.35, blacks: -0.25, saturation: -0.45, tint: -0.12, fade: 0.1,
     split: {shHue: 110, shSat: 0.35, hiHue: 55, hiSat: 0.2, balance: 0},
     fx: {...g.fx, grain: 0.55, grainSize: 1.8, vignette: 0.5, ca: 0.5, soft: 0.1}})},
+  // More stock-inspired looks: our own grades, named by character rather than by brand.
+  {id: 'soft400', name: 'Portrait 400', note: 'Pastel, airy portrait stock with soft greens and more grain', apply: g => ({...g,
+    exposure: 0.1, contrast: -0.12, highlights: -0.3, shadows: 0.2, saturation: -0.15, fade: 0.14, temperature: 0.05, tint: 0.04,
+    hsl: {...g.hsl, sat: [0, -0.1, -0.15, -0.35, -0.1, -0.05, 0, 0], hue: [0, 0.08, 0, 0.2, 0, 0, 0, 0], lum: [0, 0.05, 0, 0.1, 0, 0, 0, 0]},
+    skin: {uniform: 0.3, hue: 0, sat: -0.05, lum: 0.1},
+    fx: {...g.fx, grain: 0.28, grainSize: 1.2, halation: 0.12}})},
+  {id: 'sunny200', name: 'Sunny 200', note: 'Warm consumer print film: sunny yellows, punchy blues', apply: g => ({...g,
+    temperature: 0.22, contrast: 0.12, vibrance: 0.2, highlights: -0.1, filmSat: 0.2, dir: 0.3,
+    hsl: {...g.hsl, sat: [0.05, 0.1, 0.2, 0, 0, 0.15, 0, 0], hue: [0, 0, -0.1, -0.15, 0, -0.05, 0, 0], lum: g.hsl.lum},
+    print: {on: true, paper: 'glossy', tint: 0.3, rolloff: 0.6},
+    fx: {...g.fx, grain: 0.25, grainSize: 1.1, vignette: 0.15}})},
+  {id: 'vivid100', name: 'Vivid Slide 100', note: 'Slide film: deep blacks, saturated colour, clean whites', apply: g => ({...g,
+    contrast: 0.3, blacks: -0.15, saturation: 0.25, filmSat: 0.3, dir: 0.5, filmContrast: 0.3, temperature: -0.04,
+    fx: {...g.fx, grain: 0.08, grainSize: 0.7, vignette: 0.2}})},
+  {id: 'richneg', name: 'Rich Negative', note: 'Cinema negative with strong colour separation and soft print roll-off', apply: g => ({...g,
+    contrast: 0.05, highlights: -0.2, filmSat: 0.2, dir: 0.7,
+    print: {on: true, paper: 'neutral', tint: 0.1, rolloff: 0.7},
+    split: {shHue: 190, shSat: 0.15, hiHue: 38, hiSat: 0.12, balance: 0},
+    fx: {...g.fx, grain: 0.15, grainSize: 1, halation: 0.18}})},
+  {id: 'mattedream', name: 'Matte Dream', note: 'Matte paper print, lifted blacks and black-mist highlights', apply: g => ({...g,
+    contrast: -0.1, dehaze: -0.2, fade: 0.1, temperature: 0.08,
+    print: {on: true, paper: 'matte', tint: 0.2, rolloff: 0.8},
+    fx: {...g.fx, mist: 0.45, grain: 0.18, halation: 0.15}})},
+  {id: 'hazecut', name: 'Clear Air', note: 'Landscape: haze removed, rich skies, crisp detail', apply: g => ({...g,
+    dehaze: 0.45, vibrance: 0.25, highlights: -0.2, shadows: 0.1,
+    remap: g.remap.map((r, i) => (i === 1 ? {...r, on: true, from: 215, to: 205, sat: 0.2, lum: -0.1} : r))})},
 ];
 
 /** Tool sections, grouped like a desktop grading app: Colour / Film / Effects. */
 export type ToolId =
-  | 'cst' | 'hdr' | 'lut' | 'light' | 'wb' | 'wheels' | 'curves' | 'hsl' | 'qualifier' | 'split' | 'masks'
-  | 'filmlooks' | 'film' | 'grain' | 'halation'
-  | 'lens' | 'glow' | 'vhs' | 'vignette' | 'presets';
+  | 'cst' | 'hdr' | 'lut' | 'light' | 'tone' | 'wb' | 'wheels' | 'logwheels' | 'zones' | 'curves' | 'hsl' | 'remap' | 'skin'
+  | 'qualifier' | 'split' | 'masks'
+  | 'filmlooks' | 'film' | 'print' | 'grain' | 'halation'
+  | 'lens' | 'glow' | 'vhs' | 'vignette' | 'presets'
+  | 'crop' | 'stab';
 
 export const TOOL_GROUPS: Array<{id: string; label: string; tools: Array<{id: ToolId; label: string}>}> = [
   {id: 'color', label: 'Colour', tools: [
-    {id: 'cst', label: 'Colour mgmt'}, {id: 'lut', label: 'LUTs'}, {id: 'light', label: 'Light'}, {id: 'wb', label: 'White bal.'},
-    {id: 'wheels', label: 'Wheels'}, {id: 'curves', label: 'Curves'}, {id: 'hsl', label: 'HSL'},
+    {id: 'cst', label: 'Colour mgmt'}, {id: 'lut', label: 'LUTs'}, {id: 'light', label: 'Light'}, {id: 'tone', label: 'Tone'},
+    {id: 'wb', label: 'White bal.'}, {id: 'wheels', label: 'Wheels'}, {id: 'logwheels', label: 'Log wheels'}, {id: 'zones', label: 'HDR zones'},
+    {id: 'curves', label: 'Curves'}, {id: 'hsl', label: 'HSL'}, {id: 'remap', label: 'Colour remap'}, {id: 'skin', label: 'Skin'},
     {id: 'qualifier', label: 'Qualifier'}, {id: 'split', label: 'Split tone'}, {id: 'masks', label: 'Masks'}, {id: 'hdr', label: 'HDR'},
   ]},
   {id: 'film', label: 'Film', tools: [
-    {id: 'filmlooks', label: 'Film looks'}, {id: 'film', label: 'Film colour'}, {id: 'grain', label: 'Grain'}, {id: 'halation', label: 'Halation'},
+    {id: 'filmlooks', label: 'Film looks'}, {id: 'film', label: 'Film colour'}, {id: 'print', label: 'Print'}, {id: 'grain', label: 'Grain'},
+    {id: 'halation', label: 'Halation'},
   ]},
   {id: 'fx', label: 'Effects', tools: [
-    {id: 'lens', label: 'Lens'}, {id: 'glow', label: 'Glow'}, {id: 'vhs', label: 'Tape'}, {id: 'vignette', label: 'Vignette'},
+    {id: 'lens', label: 'Lens'}, {id: 'glow', label: 'Glow & mist'}, {id: 'vhs', label: 'Retro'}, {id: 'vignette', label: 'Vignette'},
     {id: 'presets', label: 'My looks'},
+  ]},
+  {id: 'frame', label: 'Frame', tools: [
+    {id: 'crop', label: 'Crop & rotate'}, {id: 'stab', label: 'Stabilise'},
   ]},
 ];
 
@@ -271,11 +399,11 @@ export const TOOL_INFO: Record<ToolId, {what: string; tip: string}> = {
     tip: 'Turn on the mask view while you narrow the selection, then switch it off to judge the result.'},
   split: {what: 'Split toning adds one colour to the shadows and another to the highlights. Balance moves the boundary between them.',
     tip: 'Teal shadows with warm highlights is the blockbuster look; keep the amounts low.'},
-  masks: {what: 'Correct only part of the frame. Build a mask from a brush, linear, radial or rectangle shapes, the AI subject, or a picture (image mask). Refine by brightness or colour, then apply its own correction.',
-    tip: 'Use Add and Subtract to combine pieces, and Show to see exactly what is selected.'},
+  masks: {what: 'Correct only part of the frame. Build a mask from a brush, linear, radial, rectangle or curve (pen) shapes, the AI subject or background, the sky, or a picture (image mask). Combine pieces with Add, Subtract, Intersect, Multiply or Difference, refine by brightness or colour, then apply its own correction. On video, Track makes a mask follow the subject.',
+    tip: 'Use Show to see exactly what is selected. Track works best on a clear, textured area.'},
   filmlooks: {what: 'Ready-made film-inspired grades built from the tools in this app. Applying one sets several tools at once, which you can then fine-tune.',
     tip: 'Apply a stock, then adjust exposure and white balance for your shot.'},
-  film: {what: 'Film-style colour response. Technicolor 3-strip recreates rich dye-transfer colour; film saturation shapes colour like film instead of digital; fade lifts the blacks.',
+  film: {what: 'Film-style colour response. Technicolor 3-strip recreates rich dye-transfer colour; film saturation shapes colour like film instead of digital; DIR couplers give the cleaner colour separation of film; fade lifts the blacks.',
     tip: 'A little film saturation helps digital footage feel less harsh.'},
   grain: {what: 'Adds film grain that moves frame to frame in video. Size sets how coarse it is, Emulsion turns even digital noise into film-like clumps that sit in the shadows and mids, and Colour grain gives each colour layer its own grain.',
     tip: 'Grain hides banding and makes heavy grades feel organic. Keep it subtle for phones.'},
@@ -283,12 +411,28 @@ export const TOOL_INFO: Record<ToolId, {what: string; tip: string}> = {
     tip: 'Most visible on lights, windows and the sun. Pair with grain for a film look.'},
   lens: {what: 'The character of the lens. Pick a lens look to set everything at once, then fine-tune: chromatic aberration splits colour at the edges, distortion bends the frame (barrel or pincushion), softness and glow bloom the highlights, halation adds the red glow around bright edges, vignette darkens the corners.',
     tip: 'Small amounts add character; large amounts look like a cheap or broken lens.'},
-  glow: {what: 'Glow lays a soft, light version of the image on top, like a diffusion filter. Softness reduces harsh detail and lifts the blacks a little, like a mist filter.',
+  glow: {what: 'Glow lays a soft, light version of the image on top, like a diffusion filter. Softness reduces harsh detail. Black mist makes highlights bleed softly into the shadows and lifts the blacks, like a mist filter on a cinema lens.',
     tip: 'Great for portraits and night lights. Lower contrast in Light if it gets milky.'},
-  vhs: {what: 'Imitates video tape: colour smeared sideways, scanlines, a slightly unstable picture and a tinted tone.',
+  vhs: {what: 'Retro video. Tape imitates VHS (colour smear, scanlines, wobble); Tape damage adds tearing, dropouts and head-switching noise; TV signal adds a ghost image, phosphor stripes and a rolling bar; Date stamp burns in a camcorder-style date and time.',
     tip: 'Combine with grain and a soft vignette, or use the Camcorder film look as a start.'},
   vignette: {what: 'Darkens (or brightens, when negative) the edges of the frame to draw the eye to the centre.',
     tip: 'Keep it low enough that viewers do not notice it is there.'},
+  tone: {what: 'More tone shaping. Brightness lifts or lowers the mids without clipping; Midtones changes only the middle greys; Dehaze cuts haze and fog (or adds it when negative); Film contrast is a film-style S-curve that keeps highlights soft.',
+    tip: 'Dehaze is great for landscapes and windows; a little negative dehaze gives a dreamy look.'},
+  logwheels: {what: 'Log-style colour wheels: tint the shadows, midtones and highlights separately, with movable boundaries between them, like a desktop grading suite\'s log mode. More precise than Lift / Gamma / Gain because each wheel only touches its own range.',
+    tip: 'Move the Shadow / Highlight range sliders to choose exactly where each wheel works.'},
+  zones: {what: 'HDR zones set exposure per brightness zone, measured in stops from mid grey: Black, Shadow, Dark, Light, Highlight and Specular. Each zone blends smoothly into the next.',
+    tip: 'Lift Shadow and lower Highlight to fit a high-contrast scene without touching the mids.'},
+  remap: {what: 'Colour remap moves one colour family to another hue, with its own saturation and brightness: turn green leaves golden, blue skies teal, or make orange skin warmer.',
+    tip: 'Turn a slot on, pick the From colour, then drag To. Keep Range narrow to avoid touching skin.'},
+  skin: {what: 'Skin editing. Even out makes blotchy or mixed skin colours more uniform; Hue / Saturation / Brightness change only skin tones; Smoothing softens skin texture while keeping edges (eyes, lips, hair) sharp.',
+    tip: 'Small amounts look natural. Use Hue to fix skin that went too red or too yellow.'},
+  print: {what: 'Print film simulation: how a print stock and paper would show your image. Paper sets the black level and contrast (matte = soft, glossy = deep blacks), Tint warms or cools the whites, Roll-off sets how gently highlights fade to white.',
+    tip: 'Combine with a film look and grain for a printed, analogue finish.'},
+  crop: {what: 'Crop, straighten and fix perspective. Pick an aspect ratio (including 2:1, 2.39:1 and 21:9), rotate with the straighten dial or Auto upright, correct converging lines with vertical / horizontal perspective, and unsqueeze anamorphic footage.',
+    tip: 'The picture zooms in automatically so no empty corners appear. Guides help you compose.'},
+  stab: {what: 'Stabilise (beta) smooths shaky handheld video. The clip is analysed once on your phone, then the camera path is smoothed and the frame zoomed in slightly to hide the moving edges.',
+    tip: 'Works best on small shakes. Higher strength looks smoother but zooms in more.'},
   presets: {what: 'Your saved looks. Save the current grade to reuse it on other photos and videos, or export it as a .cube LUT for other apps.',
     tip: 'Save a look once per project so every clip matches.'},
 };

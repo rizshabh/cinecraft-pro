@@ -11,18 +11,24 @@ import {theme} from '../theme';
 import {Btn, CloseButton, Segmented, Sheet, ui} from '../components/ui';
 import {logProfileFor} from '../camera/mediaMeta';
 import {CINEMA_LOG_PROFILES} from '../camera/logProfiles';
+import {TimelineEditor} from './TimelineEditor';
 import {HdrImage, Studio, StudioPreview, type LibraryLut, type MediaProbe, type ThumbVariant} from './StudioNative';
 import {sampleImageUri, usePreviews} from './samplePreviews';
 import {
-  BUILTIN_LOOKS, COMP_LABEL, DEFAULT_GRADE, FILM_PRESETS, HSL_BANDS, INPUTS, MAX_MASKS, TOOL_GROUPS, cloneGrade, gradeJson, lutPayload,
-  newComp, newImageComp, newMask, normalizeGrade, TOOL_INFO, type CompKind, type Grade, type LutRef, type Mask, type MaskComp, type ToolId,
+  BUILTIN_LOOKS, canSwitchOff, COMP_LABEL, DEFAULT_GRADE, effectiveGrade, FILM_PRESETS, HSL_BANDS, INPUTS, MAX_MASKS, TOOL_GROUPS, cloneGrade, gradeJson, lutPayload,
+  newComp, newImageComp, newMask, normalizeGrade, TOOL_INFO, type CompKind, type CompMode, type Grade, type LutRef, type Mask, type MaskComp, type ToolId,
 } from './gradeModel';
 import {BrushPainter, ColorWheel, CompHandles, CurveEditor, Histogram, Slider} from './controls';
 import {Icon, type IconName} from '../components/Icon';
+import {
+  addCurvePoint, compArea, CropPanel, CurveHandles, Guides, HistorySheet, LogWheelsPanel, PrintPanel, RemapPanel, RetroPanel, ScopeBox, SkinPanel,
+  StabPanel, TonePanel, VcrOverlay, ZonesPanel, type Guide, type ScopeMode,
+} from './ExtraPanels';
 
 const PROJECTS_KEY = 'cinecraft.studio.projects.v1';
 const LOOKS_KEY = 'cinecraft.studio.looks.v1';
 const GROUPS_KEY = 'cinecraft.studio.groups.v1';
+const EXPORT_KEY = 'cinecraft.studio.export.v1';
 type SavedLook = {id: string; name: string; grade: Grade};
 /** Batch group: several photos / videos that share one look. Editing the group re-grades every member. */
 type GradeGroup = {id: string; name: string; uris: string[]; grade: Grade};
@@ -40,6 +46,7 @@ export function LutStudio({visible, onClose, initial}: {visible: boolean; onClos
   const [library, setLibrary] = useState<LibraryLut[]>([]);
   const [groups, setGroups] = useState<GradeGroup[]>([]);
   const [editGroup, setEditGroup] = useState<string | null>(null);
+  const [timeline, setTimeline] = useState(false);
 
   const reloadLibrary = useCallback(() => { Studio.lutList().then(setLibrary).catch(() => {}); }, []);
   useEffect(() => {
@@ -54,7 +61,7 @@ export function LutStudio({visible, onClose, initial}: {visible: boolean; onClos
     AsyncStorage.getItem(GROUPS_KEY).then(v => v && setGroups((JSON.parse(v) as GradeGroup[]).map(x => ({...x, grade: normalizeGrade(x.grade)})))).catch(() => {});
   }, [visible, reloadLibrary]);
   useEffect(() => { if (visible && initial) setMedia({uri: initial.uri, isVideo: initial.isVideo, name: initial.name}); }, [visible, initial]);
-  useEffect(() => { if (!visible) { setMedia(null); setEditGroup(null); } }, [visible]);
+  useEffect(() => { if (!visible) { setMedia(null); setEditGroup(null); setTimeline(false); } }, [visible]);
 
   const saveProject = useCallback((uri: string, g: Grade) => {
     setProjects(prev => {
@@ -82,9 +89,12 @@ export function LutStudio({visible, onClose, initial}: {visible: boolean; onClos
   const group = groups.find(x => x.id === editGroup) ?? null;
 
   return (
-    <Modal visible={visible} animationType="slide" statusBarTranslucent onRequestClose={() => (media ? setMedia(null) : onClose())}>
+    <Modal visible={visible} animationType="slide" statusBarTranslucent
+      onRequestClose={() => (timeline ? setTimeline(false) : media ? setMedia(null) : onClose())}>
       <View style={st.root}>
-        {media ? (
+        {timeline ? (
+          <TimelineEditor onClose={() => setTimeline(false)} looks={looks} projects={projects} />
+        ) : media ? (
           <Editor key={group ? `g:${group.id}` : media.uri} media={media} initialGrade={group ? group.grade : projects[media.uri]}
             library={library} looks={looks} groupLabel={group ? `${group.name} · ${group.uris.length}` : undefined}
             onLibraryChanged={reloadLibrary} onLooksChanged={saveLooks}
@@ -93,7 +103,7 @@ export function LutStudio({visible, onClose, initial}: {visible: boolean; onClos
         ) : (
           <Home onClose={onClose} onOpen={m => { setEditGroup(null); setMedia(m); }} projects={projects} library={library} looks={looks}
             onLibraryChanged={reloadLibrary} onLooksChanged={saveLooks} groups={groups} saveGroups={saveGroups}
-            onOpenGroup={(gr, m) => { setEditGroup(gr.id); setMedia(m); }} />
+            onOpenGroup={(gr, m) => { setEditGroup(gr.id); setMedia(m); }} onTimeline={() => setTimeline(true)} />
         )}
       </View>
     </Modal>
@@ -102,7 +112,8 @@ export function LutStudio({visible, onClose, initial}: {visible: boolean; onClos
 
 /* ─────────────────────────── Home: projects + LUT library ─────────────────────────── */
 
-function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLooksChanged, groups, saveGroups, onOpenGroup}: {
+function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLooksChanged, groups, saveGroups, onOpenGroup, onTimeline}: {
+  onTimeline: () => void;
   onClose: () => void; onOpen: (m: Media) => void; projects: Record<string, Grade>; library: LibraryLut[]; looks: SavedLook[];
   onLibraryChanged: () => void; onLooksChanged: (l: SavedLook[]) => void;
   groups: GradeGroup[]; saveGroups: (fn: (g: GradeGroup[]) => GradeGroup[]) => void; onOpenGroup: (g: GradeGroup, m: Media) => void;
@@ -157,6 +168,38 @@ function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLo
     }
   };
 
+  const backup = () => {
+    Studio.backupExport({looks, groups})
+      .then(p => flash(`Backup saved to ${p}`))
+      .catch(e => flash(e?.message ?? 'Backup failed'));
+  };
+  const restore = async () => {
+    try {
+      const f = await DocumentPicker.pickSingle({type: [DocumentPicker.types.allFiles], copyTo: 'cachesDirectory'});
+      const r = await Studio.backupImport(f.fileCopyUri ?? f.uri);
+      const app = JSON.parse(r.app) as {looks?: SavedLook[]; groups?: GradeGroup[]};
+      const ids = JSON.parse(r.lutIds) as Record<string, string>;
+      // LUTs get new ids on this phone: point the restored looks at them
+      const fix = (g: any): Grade => {
+        const n = normalizeGrade(g);
+        const lut = n.lut?.kind === 'file' && ids[n.lut.id] ? {...n.lut, id: ids[n.lut.id]} : n.lut;
+        const lut2 = n.lut2 && ids[n.lut2.id] ? {...n.lut2, id: ids[n.lut2.id]} : n.lut2;
+        return {...n, lut, lut2};
+      };
+      const have = new Set(looks.map(l => l.id));
+      const newLooks = (app.looks ?? []).filter(l => l && !have.has(l.id)).map(l => ({...l, grade: fix(l.grade)}));
+      const haveG = new Set(groups.map(g => g.id));
+      const newGroups = (app.groups ?? []).filter(g => g && !haveG.has(g.id)).map(g => ({...g, grade: fix(g.grade)}));
+      if (newLooks.length) onLooksChanged([...looks, ...newLooks]);
+      if (newGroups.length) saveGroups(gs => [...gs, ...newGroups]);
+      onLibraryChanged();
+      flash(`Restored ${Object.keys(ids).length} LUTs, ${newLooks.length} looks, ${newGroups.length} groups`);
+    } catch (e: any) {
+      if (DocumentPicker.isCancel?.(e)) return;
+      flash(e?.message ?? 'Restore failed');
+    }
+  };
+
   const makeGroup = () => {
     const uris = selected;
     const lead = projects[uris[0]];
@@ -181,6 +224,7 @@ function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLo
           <Text style={st.title}>LUT Studio</Text>
           <Text style={st.subtitle}>Grade photos and videos · offline</Text>
         </View>
+        <Btn label="Edit video" onPress={onTimeline} />
         <Btn label="Open file" onPress={openFromPhone} />
       </View>
       <View style={{paddingHorizontal: 12, paddingBottom: 8, flexDirection: 'row'}}>
@@ -250,6 +294,12 @@ function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLo
               <Btn variant="danger" label="Delete" onPress={() => onLooksChanged(looks.filter(x => x.id !== l.id))} />
             </View>
           ))}
+          <Text style={[ui.section, {marginTop: 10}]}>BACKUP</Text>
+          <View style={{flexDirection: 'row', gap: 8}}>
+            <Btn grow label="Back up looks & LUTs" onPress={backup} />
+            <Btn grow label="Restore backup" onPress={restore} />
+          </View>
+          <Text style={st.hint}>One file in Download/CineCraft with your looks, groups and every LUT (as .cube). Restore it on this or another phone; nothing is overwritten.</Text>
           <Text style={[ui.section, {marginTop: 10}]}>BUILT-IN</Text>
           <Text style={st.emptySmall}>{BUILTIN_LOOKS.length} looks, {FILM_PRESETS.length} film presets and {INPUTS.length - 1} LOG → Rec.709 transforms are built in. Shown on a sample photo; tap one to try it.</Text>
           <View style={st.presetGrid}>
@@ -399,7 +449,10 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
   const [pos, setPos] = useState({positionMs: 0, durationMs: 0});
   const [seek, setSeek] = useState<{ms: number; n: number} | null>(null);
   const [scopes, setScopes] = useState(false);
-  const [scope, setScope] = useState<{r: number[]; g: number[]; b: number[]; l: number[]} | null>(null);
+  const [scope, setScope] = useState<{r: number[]; g: number[]; b: number[]; l: number[]; image?: string} | null>(null);
+  const [scopeMode, setScopeMode] = useState<ScopeMode>('hist');
+  const [viewMode, setViewMode] = useState(0);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [contentAspect, setContentAspect] = useState(16 / 9);
   const [box, setBox] = useState({w: width, h: 300});
   const [maskSel, setMaskSel] = useState(0);
@@ -453,14 +506,29 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
   const undo = () => { if (!past.length) return; const prev = past[past.length - 1]; setFuture(f => [committed.current, ...f]); setPast(p => p.slice(0, -1)); jump(prev); };
   const redo = () => { if (!future.length) return; const n = future[0]; setPast(p => [...p, committed.current]); setFuture(f => f.slice(1)); jump(n); };
 
-  const json = useMemo(() => gradeJson(grade, {showMask: tool === 'masks' && showMask ? maskSel : -1}), [grade, tool, showMask, maskSel]);
+  // While masks are edited the preview shows the whole (uncropped) picture, so the handles line up with what they mask.
+  const noGeo = tool === 'masks';
+  const json = useMemo(() => gradeJson(grade, {showMask: tool === 'masks' && showMask ? maskSel : -1, noGeo}), [grade, tool, showMask, maskSel, noGeo]);
+  const eff = useMemo(() => effectiveGrade(grade, {noGeo}), [grade, noGeo]);
+  const geo = eff.fx.geo;
+  const viewAspect = contentAspect * geo.desqueeze * geo.crop.w / Math.max(0.05, geo.crop.h);
 
-  // image rect inside the preview box (for mask handles and the split handle)
+  // image rect inside the preview box (for mask handles, guides and the split handle)
   const rect = useMemo(() => {
     const va = box.w / box.h;
-    const w = contentAspect > va ? box.w : box.h * contentAspect; const h = contentAspect > va ? box.w / contentAspect : box.h;
+    const w = viewAspect > va ? box.w : box.h * viewAspect; const h = viewAspect > va ? box.w / viewAspect : box.h;
     return {x: (box.w - w) / 2, y: (box.h - h) / 2, w, h};
-  }, [box, contentAspect]);
+  }, [box, viewAspect]);
+  const [guide, setGuide] = useState<Guide>('thirds');
+  /** History panel: jump back to step i (later steps stay available for redo). */
+  const jumpTo = (i: number) => {
+    if (i >= past.length) return;
+    const target = past[i];
+    setFuture(f => [...past.slice(i + 1), committed.current, ...f]);
+    setPast(p => p.slice(0, i));
+    jump(target);
+  };
+  const toggleOff = (t: ToolId) => apply(g => ({...g, off: g.off.includes(t) ? g.off.filter(x => x !== t) : [...g.off, t]}));
 
   // split handle drag
   const splitRef = useRef(split); splitRef.current = split;
@@ -508,7 +576,8 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
           {groupLabel && <View style={st.groupChip}><Icon name="layers" size={12} color={theme.accent} /><Text style={st.groupChipText} numberOfLines={1}>{groupLabel}</Text></View>}
         </View>
         <IconBtn icon="square-split-horizontal" label="Before / after split" active={split >= 0} onPress={() => setSplit(s => (s < 0 ? 0.5 : -1))} />
-        <IconBtn icon="chart-column" label="Scopes" active={scopes} onPress={() => setScopes(s => !s)} />
+        <IconBtn icon="rotate-ccw" label="History" disabled={!past.length} onPress={() => setHistoryOpen(true)} />
+        <IconBtn icon="chart-column" label="Scopes" active={scopes} onPress={() => { if (scopes) setViewMode(0); setScopes(s => !s); }} />
         <Pressable onPress={() => { setPlaying(false); setExportOpen(true); }} style={st.exportBtn} accessibilityRole="button" accessibilityLabel="Export">
           <Icon name="download" size={16} color="#000" stroke={2.4} />
           <Text style={st.exportText}>Export</Text>
@@ -518,7 +587,8 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
       {/* preview */}
       <View style={{flex: 1}} onLayout={e => setBox({w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height})}>
         <StudioPreview style={StyleSheet.absoluteFill} source={{uri: media.uri, isVideo: media.isVideo}} grade={json}
-          split={split} showOriginal={holdOriginal} playing={media.isVideo && playing && !exportOpen} seek={seek} scopes={scopes || tool === 'curves'} />
+          split={split} showOriginal={holdOriginal} playing={media.isVideo && playing && !exportOpen} seek={seek} scopes={scopes || tool === 'curves'}
+          scopeMode={scopes ? scopeMode : 'hist'} viewMode={viewMode} />
         {split >= 0 && (
           <View {...splitPan.panHandlers} style={[st.splitHandle, {left: rect.x + split * rect.w - 22, top: rect.y, height: rect.h}]}>
             <View style={st.splitKnob}><Icon name="move-horizontal" size={18} color="#000" stroke={2.4} /></View>
@@ -537,9 +607,13 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
             });
           }} />
         )}
-        {tool === 'masks' && activeComp && !painting && <CompHandles comp={activeComp} rect={rect} onEnd={commit}
+        {tool === 'masks' && activeComp && !painting && activeComp.kind !== 'curve' && <CompHandles comp={activeComp} rect={rect} onEnd={commit}
           onChange={c => updateComp(() => c)} />}
-        {scopes && <View style={[st.scopeBox, {top: rect.y + 8, left: rect.x + 8}]}><Histogram data={scope} /></View>}
+        {tool === 'masks' && activeComp && activeComp.kind === 'curve' && <CurveHandles comp={activeComp} rect={rect} onEnd={commit}
+          onChange={c => updateComp(() => c)} />}
+        {tool === 'crop' && <Guides rect={rect} guide={guide} />}
+        {eff.fx.vcr.on && !holdOriginal && <VcrOverlay rect={rect} text={eff.fx.vcr.text} />}
+        {scopes && <ScopeBox data={scope} mode={scopeMode} setMode={setScopeMode} view={viewMode} setView={setViewMode} bounds={box} />}
       </View>
 
       <View style={st.transport}>
@@ -572,18 +646,29 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
             <Pressable key={t.id} onPress={() => { setTool(t.id); setPainting(false); }} style={st.toolTile} accessibilityRole="button" accessibilityLabel={t.label}>
               <View style={[st.toolIcon, tool === t.id && st.toolIconOn]}>
                 <Icon name={TOOL_ICONS[t.id]} size={19} stroke={1.9} color={tool === t.id ? theme.accent : theme.textDim} />
-                {toolChanged(grade, t.id) && <View style={[st.changedDot, null]} />}
+                {toolChanged(grade, t.id) && <View style={[st.changedDot, grade.off.includes(t.id) && st.changedDotOff]} />}
               </View>
               <Text numberOfLines={1} style={[st.toolTileText, tool === t.id && {color: theme.text}]}>{t.label}</Text>
             </Pressable>
           ))}
         </ScrollView>
         <ScrollView style={{height: panelH}} contentContainerStyle={{paddingHorizontal: 14, paddingBottom: 24}} keyboardShouldPersistTaps="handled">
-          <Pressable onPress={() => setInfoOpen(true)} hitSlop={6} style={st.infoRow} accessibilityRole="button"
-            accessibilityLabel={`About ${toolLabel(tool)}`}>
-            <Icon name="info" size={14} color={theme.textDim} />
-            <Text style={st.infoRowText}>About {toolLabel(tool)}</Text>
-          </Pressable>
+          <View style={{flexDirection: 'row', alignItems: 'center'}}>
+            <Pressable onPress={() => setInfoOpen(true)} hitSlop={6} style={st.infoRow} accessibilityRole="button"
+              accessibilityLabel={`About ${toolLabel(tool)}`}>
+              <Icon name="info" size={14} color={theme.textDim} />
+              <Text style={st.infoRowText}>About {toolLabel(tool)}</Text>
+            </Pressable>
+            <View style={{flex: 1}} />
+            {canSwitchOff(tool) && (
+              <Pressable onPress={() => toggleOff(tool)} hitSlop={6} style={[st.onOff, !grade.off.includes(tool) && st.onOffOn]}
+                accessibilityRole="switch" accessibilityState={{checked: !grade.off.includes(tool)}} accessibilityLabel={`${toolLabel(tool)} on or off`}>
+                <Icon name={grade.off.includes(tool) ? 'eye-off' : 'eye'} size={13} color={grade.off.includes(tool) ? theme.textDim : '#000'} />
+                <Text style={[st.onOffText, !grade.off.includes(tool) && {color: '#000'}]}>{grade.off.includes(tool) ? 'OFF' : 'ON'}</Text>
+              </Pressable>
+            )}
+          </View>
+          {grade.off.includes(tool) && <Text style={[st.hint, {marginBottom: 6}]}>This tool is switched off: its settings are kept but not applied.</Text>}
           {tool === 'cst' && <>
             <InputPanel value={grade.input} onPick={v => apply(g => ({...g, input: v}))} />
             <Text style={[ui.section, {marginTop: 12}]}>DISPLAY TRANSFORM</Text>
@@ -635,11 +720,12 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
           </>}
           {tool === 'masks' && <MasksPanel masks={masks} sel={maskSel} setSel={i => { setMaskSel(i); setCompSel(0); }} compSel={compSel} setCompSel={setCompSel}
             showMask={showMask} setShowMask={setShowMask} apply={apply} update={updateMask} commit={commit} painting={painting} setPainting={setPainting}
-            brush={brush} setBrush={setBrush} isVideo={media.isVideo} frameMs={pos.positionMs} live={live} />}
+            brush={brush} setBrush={setBrush} isVideo={media.isVideo} uri={media.uri} frameMs={pos.positionMs} live={live} flash={flash} />}
           {tool === 'filmlooks' && <FilmLooksGrid media={media} grade={grade} onPick={p => { apply(g => p.apply({...g, fx: {...g.fx}})); flash(p.name); }} />}
           {tool === 'film' && <>
             {S('3-Strip', 'technicolor', {min: 0, max: 1})}
             {S('Film satur.', 'filmSat')}
+            {S('DIR couplers', 'dir', {min: 0, max: 1})}
             {S('Fade', 'fade', {min: 0, max: 1})}
           </>}
           {tool === 'grain' && <>
@@ -667,8 +753,17 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
             {FX('Chromatic ab.', 'ca', {max: 2})}{FX('Distortion', 'distort', {min: -1, max: 1})}
             {FX('Softness', 'soft')}{FX('Glow', 'glow')}{FX('Halation', 'halation')}{FX('Vignette', 'vignette', {min: -1, max: 1})}
           </>}
-          {tool === 'glow' && <>{FX('Glow', 'glow')}{FX('Softness', 'soft')}</>}
-          {tool === 'vhs' && FX('Tape (VHS)', 'vhs')}
+          {tool === 'glow' && <>{FX('Glow', 'glow')}{FX('Softness', 'soft')}{FX('Black mist', 'mist')}</>}
+          {tool === 'tone' && <TonePanel grade={grade} live={live} commit={commit} apply={apply} />}
+          {tool === 'logwheels' && <LogWheelsPanel grade={grade} live={live} commit={commit} apply={apply} />}
+          {tool === 'zones' && <ZonesPanel grade={grade} live={live} commit={commit} apply={apply} />}
+          {tool === 'remap' && <RemapPanel grade={grade} live={live} commit={commit} apply={apply} />}
+          {tool === 'skin' && <SkinPanel grade={grade} live={live} commit={commit} apply={apply} />}
+          {tool === 'print' && <PrintPanel grade={grade} live={live} commit={commit} apply={apply} />}
+          {tool === 'crop' && <CropPanel grade={grade} live={live} commit={commit} apply={apply} srcAspect={contentAspect} media={media}
+            frameMs={pos.positionMs} guide={guide} setGuide={setGuide} flash={flash} />}
+          {tool === 'stab' && <StabPanel grade={grade} live={live} commit={commit} apply={apply} media={media} flash={flash} />}
+          {tool === 'vhs' && <RetroPanel grade={grade} live={live} commit={commit} apply={apply} />}
           {tool === 'vignette' && FX('Vignette', 'vignette', {min: -1, max: 1})}
           {tool === 'presets' && <LooksPanel media={media} grade={grade} looks={looks} onLooksChanged={onLooksChanged} apply={apply} flash={flash}
             onLibraryChanged={onLibraryChanged} />}
@@ -690,6 +785,7 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
       </Sheet>
       <ExportSheet visible={exportOpen} onClose={() => setExportOpen(false)} media={media} grade={grade} flash={flash}
         onLibraryChanged={onLibraryChanged} frameMs={pos.positionMs} />
+      <HistorySheet visible={historyOpen} onClose={() => setHistoryOpen(false)} media={media} past={past} current={grade} onJump={jumpTo} />
       <HdrPreviewModal visible={hdrOpen} onClose={() => setHdrOpen(false)} media={media} grade={grade} frameMs={pos.positionMs} />
       {toast && <View style={st.toast} pointerEvents="none"><Text style={st.toastText}>{toast}</Text></View>}
     </View>
@@ -708,6 +804,7 @@ const TOOL_ICONS: Record<ToolId, IconName> = {
   cst: 'aperture', hdr: 'zap', lut: 'layers', light: 'sun', wb: 'thermometer', wheels: 'gauge', curves: 'spline', hsl: 'droplet',
   qualifier: 'pipette', split: 'contrast', masks: 'square-dashed', filmlooks: 'film', film: 'swatch-book', grain: 'sparkles',
   halation: 'sun-medium', lens: 'focus', glow: 'wand-sparkles', vhs: 'video', vignette: 'circle-dashed', presets: 'save',
+  tone: 'sliders-horizontal', logwheels: 'gauge', zones: 'mountain-snow', remap: 'palette', skin: 'user-round', print: 'image', crop: 'scan', stab: 'crosshair',
 };
 
 /** Small amber dot on a tool that has edits. */
@@ -731,7 +828,15 @@ function toolChanged(g: Grade, t: ToolId): boolean {
     case 'halation': return g.fx.halation > 0 || g.fx.bloom > 0;
     case 'lens': return g.fx.ca > 0 || g.fx.distort !== 0;
     case 'glow': return g.fx.glow > 0 || g.fx.soft > 0;
-    case 'vhs': return g.fx.vhs > 0;
+    case 'vhs': return g.fx.vhs > 0 || g.fx.tape > 0 || g.fx.tv > 0 || g.fx.vcr.on;
+    case 'tone': return [g.brightness, g.midtones, g.dehaze, g.filmContrast].some(v => v !== 0);
+    case 'logwheels': return ne(g.logWheels, d.logWheels);
+    case 'zones': return g.zones.some(v => v !== 0);
+    case 'remap': return g.remap.some(r => r.on);
+    case 'skin': return ne(g.skin, d.skin) || g.fx.skinSmooth > 0;
+    case 'print': return g.print.on;
+    case 'crop': return ne(g.fx.geo, d.fx.geo);
+    case 'stab': return !!g.fx.stabId && g.fx.stab > 0;
     case 'vignette': return g.fx.vignette !== 0;
     default: return false;
   }
@@ -928,20 +1033,32 @@ function QualifierPanel({grade, live, commit, apply}: {grade: Grade; live: (fn: 
   );
 }
 
+const MODE_LABEL: Record<CompMode, string> = {add: 'Add', sub: 'Subtract', int: 'Intersect', mul: 'Multiply', diff: 'Difference'};
+const MODE_ICON: Record<CompMode, IconName> = {add: 'plus', sub: 'minus', int: 'blend', mul: 'x', diff: 'contrast'};
+const MODES: CompMode[] = ['add', 'sub', 'int', 'mul', 'diff'];
+/** The first part of a mask can only add or subtract (there is nothing before it to intersect with). */
+const nextMode = (m: CompMode, first: boolean): CompMode => (first ? (m === 'add' ? 'sub' : 'add') : MODES[(MODES.indexOf(m) + 1) % MODES.length]);
+
 const COMP_ICONS: Record<CompKind, IconName> = {
   brush: 'brush', linear: 'blend', radial: 'circle-dashed', rect: 'square-dashed', subject: 'user-round', image: 'images', all: 'image',
+  background: 'image', sky: 'mountain-snow', curve: 'spline',
 };
 
 /** Desktop-style masking: up to 4 masks, each built from add / subtract components + a range + its own correction. */
 function MasksPanel({masks, sel, setSel, compSel, setCompSel, showMask, setShowMask, apply, update, commit, painting, setPainting,
-  brush, setBrush, isVideo, frameMs, live}: {
+  brush, setBrush, isVideo, uri, frameMs, live, flash}: {
   masks: Mask[]; sel: number; setSel: (i: number) => void; compSel: number; setCompSel: (i: number) => void;
   showMask: boolean; setShowMask: (b: boolean) => void; apply: (fn: (g: Grade) => Grade) => void; update: (m: Mask) => void;
   commit: () => void; painting: boolean; setPainting: (b: boolean) => void;
   brush: {size: number; soft: number; flow: number; erase: boolean}; setBrush: (b: {size: number; soft: number; flow: number; erase: boolean}) => void;
-  isVideo: boolean; frameMs: number; live: (fn: (g: Grade) => Grade) => void;
+  isVideo: boolean; uri: string; frameMs: number; live: (fn: (g: Grade) => Grade) => void; flash: (m: string) => void;
 }) {
-  const [adding, setAdding] = useState<null | 'new' | 'add' | 'sub'>(null);
+  const [adding, setAdding] = useState<null | 'new' | CompMode>(null);
+  const [tracking, setTracking] = useState<number | null>(null);
+  useEffect(() => {
+    const sub = DeviceEventEmitter.addListener('CineStudioAnalysis', (e: {progress: number}) => setTracking(t => (t === null ? t : e.progress)));
+    return () => sub.remove();
+  }, []);
   const [imgBusy, setImgBusy] = useState(false);
   const [imgError, setImgError] = useState<string | null>(null);
   const m = masks[sel];
@@ -959,7 +1076,7 @@ function MasksPanel({masks, sel, setSel, compSel, setCompSel, showMask, setShowM
     catch (e: any) { setImgError(e?.message ?? 'Could not use that picture.'); return null; }
     finally { setImgBusy(false); }
   };
-  const pickImage = async (mode: null | 'new' | 'add' | 'sub') => {
+  const pickImage = async (mode: null | 'new' | CompMode) => {
     const img = await choosePicture();
     if (!img) return;
     if (mode === 'new' || !m) {
@@ -969,7 +1086,7 @@ function MasksPanel({masks, sel, setSel, compSel, setCompSel, showMask, setShowM
       setMasks(ms => [...ms, nm]);
       setSel(masks.length); setCompSel(0); setPainting(false); setShowMask(true);
     } else {
-      update({...m, comps: [...m.comps, newImageComp(img, mode === 'sub' ? 'sub' : 'add')]});
+      update({...m, comps: [...m.comps, newImageComp(img, mode ?? 'add')]});
       commit();
       setCompSel(m.comps.length); setPainting(false);
     }
@@ -984,7 +1101,7 @@ function MasksPanel({masks, sel, setSel, compSel, setCompSel, showMask, setShowM
       setSel(masks.length); setCompSel(0); setPainting(kind === 'brush'); setShowMask(true);
     } else {
       const k: CompKind = kind === 'luma' || kind === 'color' ? 'all' : kind;
-      update({...m, comps: [...m.comps, newComp(k, mode === 'sub' ? 'sub' : 'add', Math.round(frameMs))]});
+      update({...m, comps: [...m.comps, newComp(k, mode ?? 'add', Math.round(frameMs))]});
       commit();
       setCompSel(m.comps.length); setPainting(k === 'brush');
     }
@@ -997,7 +1114,10 @@ function MasksPanel({masks, sel, setSel, compSel, setCompSel, showMask, setShowM
     {k: 'linear', label: 'Linear', icon: 'blend', note: 'Graduated, e.g. sky'},
     {k: 'radial', label: 'Radial', icon: 'circle-dashed', note: 'Oval, e.g. a face'},
     {k: 'rect', label: 'Rectangle', icon: 'square-dashed', note: 'Rotatable, rounded'},
+    {k: 'curve', label: 'Curve (pen)', icon: 'spline', note: 'Draw any shape with points'},
     {k: 'subject', label: 'Subject (AI)', icon: 'user-round', note: isVideo ? 'People in this frame' : 'People in the photo'},
+    {k: 'background', label: 'Background (AI)', icon: 'image', note: 'Everything except people'},
+    {k: 'sky', label: 'Sky', icon: 'mountain-snow', note: 'Finds the sky automatically'},
     {k: 'image', label: 'Image', icon: 'images', note: 'Use a picture as the mask'},
     ...(adding === 'new' ? [
       {k: 'luma' as const, label: 'Luminance', icon: 'sun' as IconName, note: 'By brightness'},
@@ -1009,7 +1129,7 @@ function MasksPanel({masks, sel, setSel, compSel, setCompSel, showMask, setShowM
     return (
       <View style={{gap: 8}}>
         <View style={{flexDirection: 'row', alignItems: 'center'}}>
-          <Text style={[ui.section, {flex: 1}]}>{adding === 'new' ? 'NEW MASK' : adding === 'add' ? 'ADD TO MASK' : 'SUBTRACT FROM MASK'}</Text>
+          <Text style={[ui.section, {flex: 1}]}>{adding === 'new' ? 'NEW MASK' : adding === 'add' ? 'ADD TO MASK' : adding === 'sub' ? 'SUBTRACT FROM MASK' : 'INTERSECT WITH MASK'}</Text>
           <Btn label="Cancel" onPress={() => setAdding(null)} />
         </View>
         <View style={st.kindGrid}>
@@ -1053,13 +1173,14 @@ function MasksPanel({masks, sel, setSel, compSel, setCompSel, showMask, setShowM
           <View style={st.compList}>
             {m.comps.map((c, k) => (
               <Pressable key={k} onPress={() => { setCompSel(k); setPainting(c.kind === 'brush'); }} style={[st.compRow, k === ci && st.compRowOn]}>
-                <View style={[st.compMode, c.mode === 'sub' && st.compModeSub]}>
-                  <Icon name={c.mode === 'sub' ? 'minus' : 'plus'} size={12} color="#000" stroke={3} />
+                <View style={[st.compMode, c.mode !== 'add' && st.compModeSub, (c.mode === 'int' || c.mode === 'mul' || c.mode === 'diff') && {backgroundColor: theme.accent}]}>
+                  <Icon name={MODE_ICON[c.mode]} size={12} color="#000" stroke={3} />
                 </View>
                 <Icon name={COMP_ICONS[c.kind]} size={16} color={theme.text} />
                 <Text style={st.compLabel} numberOfLines={1}>{COMP_LABEL[c.kind]}{c.kind === 'brush' ? `  ·  ${c.strokes.length} stroke${c.strokes.length === 1 ? '' : 's'}` : ''}</Text>
-                <Pressable hitSlop={8} onPress={() => { update({...m, comps: m.comps.map((x, j) => (j === k ? {...x, mode: x.mode === 'add' ? 'sub' : 'add'} : x))}); commit(); }}>
-                  <Text style={st.compAction}>{c.mode === 'sub' ? 'Subtract' : 'Add'}</Text>
+                <Pressable hitSlop={8} accessibilityRole="button" accessibilityLabel={`Combine mode ${MODE_LABEL[c.mode]}, tap to change`}
+                  onPress={() => { update({...m, comps: m.comps.map((x, j) => (j === k ? {...x, mode: nextMode(x.mode, j === 0)} : x))}); commit(); }}>
+                  <Text style={st.compAction}>{MODE_LABEL[c.mode]}</Text>
                 </Pressable>
                 {m.comps.length > 1 && (
                   <Pressable hitSlop={8} onPress={() => { update({...m, comps: m.comps.filter((_, j) => j !== k)}); commit(); setCompSel(0); }}>
@@ -1071,7 +1192,9 @@ function MasksPanel({masks, sel, setSel, compSel, setCompSel, showMask, setShowM
             <View style={{flexDirection: 'row', gap: 8}}>
               <Btn grow label="+ Add" onPress={() => setAdding('add')} />
               <Btn grow label="− Subtract" onPress={() => setAdding('sub')} />
+              <Btn grow label="∩ Intersect" onPress={() => setAdding('int')} />
             </View>
+            <Text style={st.hint}>Tap a part's mode to cycle Add, Subtract, Intersect, Multiply and Difference.</Text>
           </View>
 
           {/* component tools */}
@@ -1131,7 +1254,47 @@ function MasksPanel({masks, sel, setSel, compSel, setCompSel, showMask, setShowM
               </View>
             );
           })()}
-          {comp?.kind === 'subject' && <Text style={st.hint}>{isVideo ? 'Selects the people in the frame shown when you added it (it does not follow movement).' : 'Selects the people in the photo, on your phone.'}</Text>}
+          {comp?.kind === 'subject' && <Text style={st.hint}>{isVideo ? 'Selects the people in the frame shown when you added it. Use Track below to follow movement.' : 'Selects the people in the photo, on your phone.'}</Text>}
+          {comp?.kind === 'background' && <Text style={st.hint}>Everything except the people{isVideo ? ' in the frame shown when you added it' : ''}: great for darkening or blurring the surroundings.</Text>}
+          {comp?.kind === 'sky' && <Text style={st.hint}>Finds bright, smooth, blue or grey areas connected to the top of the picture. Refine with Subtract or a luminance range if it picks up too much.</Text>}
+          {comp?.kind === 'curve' && <>
+            <Slider label="Feather" value={comp.feather} min={0} max={0.5} def={0.1} onEnd={commit}
+              onChange={v => update({...m, comps: m.comps.map((x, j) => (j === ci ? {...x, feather: v} : x))})} />
+            <View style={{flexDirection: 'row', gap: 8}}>
+              <Btn grow label="+ Point" disabled={(comp.pts?.length ?? 0) >= 48} onPress={() => {
+                update({...m, comps: m.comps.map((x, j) => (j === ci ? {...x, pts: addCurvePoint(x.pts ?? [])} : x))}); commit();
+              }} />
+              <Btn grow label="− Point" disabled={(comp.pts?.length ?? 0) <= 6} onPress={() => {
+                update({...m, comps: m.comps.map((x, j) => (j === ci ? {...x, pts: (x.pts ?? []).slice(0, -2)} : x))}); commit();
+              }} />
+            </View>
+            <Text style={st.hint}>Drag the points to outline any shape; the edge is drawn as a smooth curve through them.</Text>
+          </>}
+          {isVideo && comp && comp.kind !== 'all' && (
+            <View style={st.brushBox}>
+              <Text style={ui.section}>MOTION TRACKING (BETA)</Text>
+              {tracking !== null ? (
+                <View style={{flexDirection: 'row', alignItems: 'center', gap: 10}}>
+                  <ActivityIndicator size="small" color={theme.accent} />
+                  <Text style={[st.hint, {flex: 1}]}>Tracking… {Math.round(tracking * 100)}%</Text>
+                  <Btn label="Cancel" onPress={() => Studio.cancelAnalysis()} />
+                </View>
+              ) : (
+                <View style={{flexDirection: 'row', gap: 8}}>
+                  <Btn grow variant={m.track?.length ? 'secondary' : 'primary'} label={m.track?.length ? 'Track again' : 'Track from here'} onPress={() => {
+                    const a = compArea(comp);
+                    setTracking(0);
+                    Studio.trackMask(uri, a.x, a.y, a.rx, a.ry, Math.round(frameMs))
+                      .then(k => { update({...m, track: k}); commit(); flash(`Tracked ${Math.round(k.length / 3)} positions`); })
+                      .catch(e => flash(e?.message ?? 'Tracking failed'))
+                      .finally(() => setTracking(null));
+                  }} />
+                  {!!m.track?.length && <Btn grow label="Clear" onPress={() => { update({...m, track: undefined}); commit(); }} />}
+                </View>
+              )}
+              <Text style={st.hint}>Place the mask on the subject at this moment, then track: the mask follows it through the whole clip.</Text>
+            </View>
+          )}
 
           {/* range refinement */}
           <Text style={[ui.section, {marginTop: 4}]}>REFINE BY RANGE</Text>
@@ -1279,7 +1442,26 @@ function ExportSheet({visible, onClose, media, grade, flash, onLibraryChanged, f
   const [codec, setCodec] = useState<'auto' | 'h264' | 'hevc'>('auto');
   const [keepHdr, setKeepHdr] = useState(true);
   const [format, setFormat] = useState<'jpeg' | 'png'>('jpeg');
+  /** Custom bitrate (Mbit/s), used when quality is 0 ("Custom"). */
+  const [mbps, setMbps] = useState(50);
   const [probe, setProbe] = useState<MediaProbe | null>(null);
+  // remembered export settings: restored when the sheet opens, saved when they change
+  const loaded = useRef(false);
+  useEffect(() => {
+    AsyncStorage.getItem(EXPORT_KEY).then(t => {
+      const v = t ? JSON.parse(t) : null;
+      if (v) {
+        if ([1, 0.7, 0.4, 0].includes(v.quality)) setQuality(v.quality);
+        if (['auto', 'h264', 'hevc'].includes(v.codec)) setCodec(v.codec);
+        if (typeof v.keepHdr === 'boolean') setKeepHdr(v.keepHdr);
+        if (v.format === 'jpeg' || v.format === 'png') setFormat(v.format);
+        if (typeof v.mbps === 'number') setMbps(Math.min(200, Math.max(2, v.mbps)));
+      }
+    }).catch(() => {}).finally(() => { loaded.current = true; });
+  }, []);
+  useEffect(() => {
+    if (loaded.current) AsyncStorage.setItem(EXPORT_KEY, JSON.stringify({quality, codec, keepHdr, format, mbps})).catch(() => {});
+  }, [quality, codec, keepHdr, format, mbps]);
   useEffect(() => {
     if (!visible) return;
     let alive = true;
@@ -1304,7 +1486,8 @@ function ExportSheet({visible, onClose, media, grade, flash, onLibraryChanged, f
     setProgress(0); bar.setValue(0);
     try {
       const r = await Studio.exportMedia({uri: media.uri, isVideo: media.isVideo, name: media.name, label: grade.lut?.name ?? 'Studio',
-        grade: gradeJson(grade), bitrateScale: quality, codec, keepHdr, format, ...(asFrame ? {frameMs} : {})});
+        grade: gradeJson(grade), bitrateScale: quality || 1, codec, keepHdr, format, ...(asFrame ? {frameMs} : {}),
+        ...(media.isVideo && quality === 0 ? {bitrateMbps: Math.round(mbps)} : {})});
       setProgress(null); onClose();
       flash(asFrame ? `Frame saved to Pictures/CineCraft · ${r.note ?? `JPEG · ${cs}`}` : `Saved to ${media.isVideo ? 'Movies' : 'Pictures'}/CineCraft · ${r.note ?? summary}`);
     } catch (e: any) { setProgress(null); if (e?.message !== 'Cancelled.') flash(e?.message ?? 'Export failed'); }
@@ -1332,8 +1515,13 @@ function ExportSheet({visible, onClose, media, grade, flash, onLibraryChanged, f
             <View style={{gap: 6}}>
               <Text style={ui.section}>QUALITY</Text>
               <View style={{flexDirection: 'row'}}>
-                <Segmented grow value={quality} onChange={setQuality} options={[{value: 1, label: 'Original'}, {value: 0.7, label: 'High'}, {value: 0.4, label: 'Small file'}]} />
+                <Segmented grow value={quality} onChange={setQuality}
+                  options={[{value: 1, label: 'Original'}, {value: 0.7, label: 'High'}, {value: 0.4, label: 'Small'}, {value: 0, label: 'Custom'}]} />
               </View>
+              {quality === 0 && <>
+                <Slider label="Bitrate" value={mbps} min={2} max={200} def={50} step={1} format={v => `${Math.round(v)} Mb/s`} gradient={[]} onChange={setMbps} />
+                <Text style={st.hint}>Higher keeps more detail and makes bigger files. Capped at what this phone's encoder supports.</Text>
+              </>}
               <Text style={ui.section}>CODEC</Text>
               <View style={{flexDirection: 'row', opacity: hdrOut ? 0.4 : 1}} pointerEvents={hdrOut ? 'none' : 'auto'}>
                 <Segmented grow value={codec} onChange={setCodec} options={[{value: 'auto', label: 'Same as source'}, {value: 'h264', label: 'H.264'}, {value: 'hevc', label: 'HEVC'}]} />
@@ -1361,7 +1549,8 @@ function ExportSheet({visible, onClose, media, grade, flash, onLibraryChanged, f
                 : 'Ultra HDR keeps the photo\'s HDR highlights on supported screens and looks normal everywhere else.'}</Text>
             </View>
           )}
-          <Text style={st.hint}>Output: {summary}</Text>
+          <Text style={st.hint}>Output: {summary}{media.isVideo && quality === 0 ? ` · ${Math.round(mbps)} Mb/s` : ''}{media.isVideo && grade.fx.stabId && grade.fx.stab > 0 && !grade.off.includes('stab') ? ' · stabilised' : ''}</Text>
+          <Text style={st.hint}>Export settings are remembered for next time.</Text>
           <Btn variant="primary" label={`Save ${media.isVideo ? 'video' : 'photo'}`} onPress={() => doExport()} />
           {media.isVideo && <>
             <Btn label={`Save this frame as a photo${probe?.hdr && keepHdr ? ' (Ultra HDR)' : ''}`} onPress={() => doExport(true)} />
@@ -1420,6 +1609,10 @@ const st = StyleSheet.create({
   toolIcon: {width: 44, height: 44, borderRadius: 14, backgroundColor: theme.surface3, alignItems: 'center', justifyContent: 'center'},
   toolIconOn: {backgroundColor: theme.surface3, borderWidth: 1, borderColor: theme.accent},
   changedDot: {position: 'absolute', top: 5, right: 5, width: 6, height: 6, borderRadius: 3, backgroundColor: theme.accent},
+  changedDotOff: {backgroundColor: theme.textDim},
+  onOff: {flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 10, paddingVertical: 5, borderRadius: 13, borderWidth: 1, borderColor: theme.lineStrong},
+  onOffOn: {backgroundColor: theme.accent, borderColor: theme.accent},
+  onOffText: {color: theme.textDim, fontSize: 11, fontWeight: '800', letterSpacing: 0.8},
   toolIconChanged: {borderWidth: 1.5},
   toolTileText: {color: theme.textDim, fontSize: 10.5, fontWeight: '700'},
   kindGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},

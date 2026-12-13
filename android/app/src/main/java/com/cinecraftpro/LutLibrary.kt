@@ -200,24 +200,55 @@ object LutLibrary {
     val safe = title.replace(Regex("[^A-Za-z0-9 _-]"), "").trim().ifEmpty { "CineCraft Look" }.take(48)
     val fileName = "$safe.cube"
     val text = GradeEngine.toCubeText(rgb, n, safe)
+    return saveDownload(ctx, fileName, text.toByteArray(), "application/octet-stream")
+  }
+
+  /** Saves a file to Download/CineCraft; returns its display path. */
+  fun saveDownload(ctx: Context, fileName: String, bytes: ByteArray, mime: String): String {
     if (Build.VERSION.SDK_INT >= 29) {
       val values = ContentValues().apply {
         put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-        put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+        put(MediaStore.MediaColumns.MIME_TYPE, mime)
         put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/CineCraft")
         put(MediaStore.MediaColumns.IS_PENDING, 1)
       }
       val item = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: error("Could not create the file.")
       try {
-        ctx.contentResolver.openOutputStream(item)?.use { it.write(text.toByteArray()) } ?: error("Could not write the file.")
+        ctx.contentResolver.openOutputStream(item)?.use { it.write(bytes) } ?: error("Could not write the file.")
         ctx.contentResolver.update(item, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
       } catch (e: Exception) { runCatching { ctx.contentResolver.delete(item, null, null) }; throw e }
     } else {
       @Suppress("DEPRECATION")
       val d = File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "CineCraft").apply { mkdirs() }
-      File(d, fileName).writeText(text)
+      File(d, fileName).writeBytes(bytes)
     }
     return "Download/CineCraft/$fileName"
+  }
+
+  /** Backup: every imported / saved LUT as .cube text. */
+  fun backupLuts(ctx: Context): JSONArray {
+    val out = JSONArray()
+    val idx = list(ctx)
+    for (i in 0 until idx.length()) {
+      val e = idx.getJSONObject(i)
+      val l = load(ctx, e.getString("id")) ?: continue
+      out.put(JSONObject().put("id", e.getString("id")).put("name", e.optString("name")).put("cube", GradeEngine.toCubeText(l.data, l.size, e.optString("name"))))
+    }
+    return out
+  }
+
+  /** Restores LUTs from a backup; returns old id → new id. */
+  fun restoreLuts(ctx: Context, luts: JSONArray): JSONObject {
+    val map = JSONObject()
+    for (i in 0 until luts.length()) {
+      val e = luts.optJSONObject(i) ?: continue
+      runCatching {
+        val name = e.optString("name", "LUT")
+        val added = add(ctx, parseCube(e.getString("cube"), name), name, "cube")
+        map.put(e.optString("id"), added.getString("id"))
+      }
+    }
+    return map
   }
 
   @Suppress("unused") private fun isPerfectSquare(x: Int) = sqrt(x.toDouble()).roundToInt().let { it * it == x }

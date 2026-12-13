@@ -3,6 +3,7 @@ package com.cinecraftpro
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.log10
 import kotlin.math.max
@@ -26,6 +27,35 @@ object GradeEngine {
     val gamutSoft = j.optString("gamutMap", "soft") != "clip"
     /** Working / output colour space for photos: "srgb" (Rec.709 primaries) or "p3" (Display P3, wider). */
     val outP3 = j.optString("outSpace", "srgb") == "p3"
+    // ── extra tone / colour tools ──
+    val brightness = j.optDouble("brightness", 0.0).toFloat()
+    val midtones = j.optDouble("midtones", 0.0).toFloat()
+    val dehaze = j.optDouble("dehaze", 0.0).toFloat()
+    val filmContrast = j.optDouble("filmContrast", 0.0).toFloat()
+    val dir = j.optDouble("dir", 0.0).toFloat()
+    /** HDR zones: exposure (stops) for black, shadow, dark, light, highlight, specular, by scene brightness. */
+    val zones = FloatArray(6) { i -> j.optJSONArray("zones")?.optDouble(i, 0.0)?.toFloat() ?: 0f }
+    val lw = j.optJSONObject("logWheels")
+    val lwSh = vec4(lw?.optJSONArray("sh")); val lwMid = vec4(lw?.optJSONArray("mid")); val lwHi = vec4(lw?.optJSONArray("hi"))
+    val lwLo = lw?.optDouble("lo", 0.33)?.toFloat() ?: 0.33f; val lwHiR = lw?.optDouble("hiRange", 0.6)?.toFloat() ?: 0.6f
+    val hasLogWheels = lwSh.any { it != 0f } || lwMid.any { it != 0f } || lwHi.any { it != 0f }
+    /** Colour remap slots: {on, from (hue°), range (°), to (hue°), sat, lum}. */
+    val remap: List<FloatArray> = (0 until (j.optJSONArray("remap")?.length() ?: 0)).mapNotNull { i ->
+      j.optJSONArray("remap")?.optJSONObject(i)?.takeIf { it.optBoolean("on", false) }?.let {
+        floatArrayOf(it.optDouble("from", 0.0).toFloat(), it.optDouble("range", 30.0).toFloat(), it.optDouble("to", 0.0).toFloat(),
+          it.optDouble("sat", 0.0).toFloat(), it.optDouble("lum", 0.0).toFloat())
+      }
+    }
+    val skin = j.optJSONObject("skin")
+    val skinUniform = skin?.optDouble("uniform", 0.0)?.toFloat() ?: 0f
+    val skinHue = skin?.optDouble("hue", 0.0)?.toFloat() ?: 0f
+    val skinSat = skin?.optDouble("sat", 0.0)?.toFloat() ?: 0f
+    val skinLum = skin?.optDouble("lum", 0.0)?.toFloat() ?: 0f
+    val hasSkin = skinUniform != 0f || skinHue != 0f || skinSat != 0f || skinLum != 0f
+    val print = j.optJSONObject("print")?.takeIf { it.optBoolean("on", false) }
+    val paper = print?.optString("paper", "neutral") ?: "neutral"
+    val paperTint = print?.optDouble("tint", 0.0)?.toFloat() ?: 0f
+    val rolloff = print?.optDouble("rolloff", 0.5)?.toFloat() ?: 0.5f
     val exposure = j.optDouble("exposure", 0.0).toFloat()
     val temperature = j.optDouble("temperature", 0.0).toFloat()
     val tint = j.optDouble("tint", 0.0).toFloat()
@@ -195,6 +225,18 @@ object GradeEngine {
       }
     }
   }
+  /** Smooth membership of a brightness (stops from 18 % grey) in HDR zone z: black, shadow, dark, light, highlight, specular. */
+  private val ZONE_C = floatArrayOf(-5f, -2.75f, -0.9f, 0.75f, 2.25f, 4f)
+  private fun zoneWeight(z: Int, st: Float): Float {
+    if (z == 0 && st <= ZONE_C[0]) return 1f
+    if (z == 5 && st >= ZONE_C[5]) return 1f
+    val lo = if (z > 0) ZONE_C[z - 1] else ZONE_C[0] - 1f; val hi = if (z < 5) ZONE_C[z + 1] else ZONE_C[5] + 1f
+    return when {
+      st <= lo || st >= hi -> 0f
+      st <= ZONE_C[z] -> smooth(lo, ZONE_C[z], st)
+      else -> 1f - smooth(ZONE_C[z], hi, st)
+    }
+  }
   private fun luma(r: Float, g: Float, b: Float) = 0.2126f * r + 0.7152f * g + 0.0722f * b
   private fun smooth(e0: Float, e1: Float, x: Float): Float { val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f); return t * t * (3 - 2 * t) }
 
@@ -329,6 +371,14 @@ object GradeEngine {
       // 2. exposure + white balance in linear light
       c[0] *= expGain * wbR; c[1] *= expGain * wbG; c[2] *= expGain * wbB
 
+      // 2b. HDR zones: exposure per brightness zone, measured in stops from 18 % grey
+      if (p.zones.any { it != 0f }) {
+        val st = ln(max(luma(c[0], c[1], c[2]), 1e-5f) / 0.18f) / ln(2f)
+        var ev = 0f
+        for (z in 0..5) ev += p.zones[z] * zoneWeight(z, st)
+        val k = 2f.pow(ev); for (i in 0..2) c[i] *= k
+      }
+
       // back to display space (log footage gets the filmic tone map = "Rec.709" output)
       if (inp != null) for (k in 0..2) c[k] = displayTransform(p.tone, c[k]) else for (k in 0..2) c[k] = srgbEncode(c[k])
 
@@ -373,6 +423,27 @@ object GradeEngine {
         for (i in 0..2) c[i] += delta
       }
 
+      // 4b. brightness (gamma), midtones, dehaze, film contrast
+      if (p.brightness != 0f) { val g = 1f / (1f + p.brightness * 0.6f); for (i in 0..2) c[i] = if (c[i] > 0) c[i].pow(g) else c[i] }
+      if (p.midtones != 0f) { val y = luma(c[0], c[1], c[2]).coerceIn(0f, 1f); val d = p.midtones * 0.6f * y * (1f - y); for (i in 0..2) c[i] += d }
+      if (p.dehaze != 0f) {
+        val y = luma(c[0], c[1], c[2])
+        if (p.dehaze > 0f) {
+          // remove a veil: pull the haze floor to black, add mid contrast and colour back
+          val a = p.dehaze * 0.12f
+          for (i in 0..2) c[i] = (c[i] - a) / (1f - a)
+          val y2 = luma(c[0], c[1], c[2]); val k = 1f + p.dehaze * 0.35f
+          for (i in 0..2) c[i] = y2 + (c[i] - y2) * k + (y2 - 0.45f) * p.dehaze * 0.15f
+        } else {
+          val k = -p.dehaze
+          for (i in 0..2) c[i] = mixf(c[i], 0.72f + (y - 0.5f) * 0.3f, k * 0.45f)
+        }
+      }
+      if (p.filmContrast != 0f) for (i in 0..2) {
+        val x = c[i].coerceIn(0f, 1f)
+        c[i] += p.filmContrast * 1.6f * x * (1f - x) * (x - 0.5f) * (if (x < 0.5f) 1.2f else 0.8f)
+      }
+
       // 5. colour wheels (lift / gamma / gain; index 3 = master)
       if (p.lift.any { it != 0f } || p.gamma.any { it != 0f } || p.gain.any { it != 0f }) {
         for (i in 0..2) {
@@ -386,6 +457,15 @@ object GradeEngine {
       }
 
       if (p.offset.any { it != 0f }) for (i in 0..2) c[i] += (p.offset[i] + p.offset[3]) * 0.1f
+
+      // 5b. log wheels: shadow / midtone / highlight colour balance on log-like display values, with movable ranges
+      if (p.hasLogWheels) {
+        val y = luma(c[0], c[1], c[2])
+        val wS = 1f - smooth(p.lwLo - 0.12f, p.lwLo + 0.12f, y)
+        val wH = smooth(p.lwHiR - 0.12f, p.lwHiR + 0.12f, y)
+        val wM = (1f - wS - wH).coerceAtLeast(0f)
+        for (i in 0..2) c[i] += 0.12f * (wS * (p.lwSh[i] + p.lwSh[3]) + wM * (p.lwMid[i] + p.lwMid[3]) + wH * (p.lwHi[i] + p.lwHi[3]))
+      }
 
       // 6. curves (master then per channel)
       p.curveM?.let { for (i in 0..2) c[i] = evalCurve(it, c[i]) }
@@ -413,6 +493,30 @@ object GradeEngine {
         val w = wh * ws * wl
         if (w > 0f) {
           hsvToRgb(hsv[0] + p.qHueShift * 40f * w, (hsv[1] * (1f + p.qSat * w)).coerceIn(0f, 1f), hsv[2] * 2f.pow(p.qExp * 0.7f * w), c)
+        }
+      }
+
+      // 7c. colour remap: move one colour family to another hue (with its own saturation / brightness)
+      for (rm in p.remap) {
+        rgbToHsv(c[0].coerceIn(0f, 1.5f), c[1].coerceIn(0f, 1.5f), c[2].coerceIn(0f, 1.5f), hsv)
+        val dh = abs(((hsv[0] - rm[0] + 540f) % 360f) - 180f)
+        val w = (1f - smooth(rm[1] * 0.6f, rm[1], dh)) * smooth(0.04f, 0.15f, hsv[1])
+        if (w > 0f) {
+          val shift = ((rm[2] - rm[0] + 540f) % 360f) - 180f
+          hsvToRgb(hsv[0] + shift * w, (hsv[1] * (1f + rm[3] * w)).coerceIn(0f, 1f), hsv[2] * (1f + rm[4] * 0.4f * w), c)
+        }
+      }
+
+      // 7d. skin tones: even out (pull towards one healthy hue) and adjust hue / saturation / brightness of skin only
+      if (p.hasSkin) {
+        rgbToHsv(c[0].coerceIn(0f, 1.5f), c[1].coerceIn(0f, 1.5f), c[2].coerceIn(0f, 1.5f), hsv)
+        val dh = abs(((hsv[0] - 24f + 540f) % 360f) - 180f)
+        val w = (1f - smooth(14f, 30f, dh)) * smooth(0.08f, 0.2f, hsv[1]) * (1f - smooth(0.7f, 0.9f, hsv[1])) * smooth(0.1f, 0.25f, hsv[2])
+        if (w > 0f) {
+          val toward = ((24f - hsv[0] + 540f) % 360f) - 180f
+          val h = hsv[0] + (toward * p.skinUniform * 0.8f + p.skinHue * 12f) * w
+          val sat = hsv[1] * (1f + (p.skinSat - p.skinUniform * 0.15f) * w)
+          hsvToRgb(h, sat.coerceIn(0f, 1f), hsv[2] * (1f + p.skinLum * 0.25f * w), c)
         }
       }
 
@@ -445,6 +549,26 @@ object GradeEngine {
         val sat = if (mx > 1e-5f) (mx - mn) / mx else 0f
         val k = 1f + p.filmSat
         for (i in 0..2) c[i] = (y + (c[i] - y) * k) * (1f - p.filmSat.coerceAtLeast(0f) * sat * 0.25f)
+      }
+
+      // 9c. DIR couplers: each dye layer holds back the others → richer, cleaner separated colour, a bit more edge
+      if (p.dir > 0f) {
+        val r = c[0]; val g = c[1]; val b = c[2]
+        c[0] = r + p.dir * 0.22f * (r - (g + b) * 0.5f); c[1] = g + p.dir * 0.22f * (g - (r + b) * 0.5f); c[2] = b + p.dir * 0.22f * (b - (r + g) * 0.5f)
+      }
+
+      // 9d. print simulation: paper black level / contrast, paper tint, highlight roll-off
+      if (p.print != null) {
+        val (black, con) = when (p.paper) { "matte" -> 0.06f to 0.86f; "glossy" -> 0f to 1.12f; else -> 0.025f to 1f }
+        val y0 = luma(c[0], c[1], c[2])
+        for (i in 0..2) {
+          var x = 0.45f + (c[i] - 0.45f) * con
+          val ro = 0.65f + (1f - p.rolloff) * 0.3f
+          if (x > ro) x = ro + (1f - ro) * (1f - exp(-(x - ro) / (1f - ro)))
+          c[i] = black + x * (1f - black)
+        }
+        val hw = smooth(0.4f, 1f, y0)
+        c[0] += p.paperTint * 0.04f * hw; c[2] -= p.paperTint * 0.04f * hw; c[1] += abs(p.paperTint) * 0.005f * hw
       }
 
       // 10. fade (lifted blacks, softened whites)

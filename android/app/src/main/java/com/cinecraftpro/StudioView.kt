@@ -48,6 +48,11 @@ class StudioViewManager : SimpleViewManager<StudioView>() {
   @ReactProp(name = "muted", defaultBoolean = false) fun setMuted(v: StudioView, b: Boolean) { v.setMuted(b) }
   @ReactProp(name = "seek") fun setSeek(v: StudioView, s: ReadableMap?) { if (s != null && s.hasKey("ms")) v.seekTo(s.getDouble("ms").toInt()) }
   @ReactProp(name = "scopes", defaultBoolean = false) fun setScopes(v: StudioView, b: Boolean) { v.scopes = b }
+  /** hist | wave | parade | vector */
+  @ReactProp(name = "scopeMode") fun setScopeMode(v: StudioView, m: String?) { v.scopeMode = m ?: "hist" }
+  /** 0 normal, 1 false colour (exposure), 2 zebras (clipping) */
+  @ReactProp(name = "viewMode", defaultInt = 0) fun setViewMode(v: StudioView, m: Int) { v.viewMode = m; v.requestRender() }
+  @ReactProp(name = "zebra", defaultFloat = 0.95f) fun setZebra(v: StudioView, z: Float) { v.zebra = z; v.requestRender() }
 }
 
 @SuppressLint("ViewConstructor")
@@ -61,6 +66,9 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
   @Volatile var split = -1f
   @Volatile var original = false
   @Volatile var scopes = false
+  @Volatile var scopeMode = "hist"
+  @Volatile var viewMode = 0
+  @Volatile var zebra = 0.95f
   private var uri: String? = null
   private var isVideo = false
   private var player: MediaPlayer? = null
@@ -118,7 +126,7 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
       }
       val dw = if (rot % 180 != 0) h else w; val dh = if (rot % 180 != 0) w else h
       imageAspect = if (dh > 0) dw.toFloat() / dh else 16f / 9f
-      subjectSource = null; lastMaskKeys = emptyList(); subjectMap = null
+      subjectSource = null; lastMaskKeys = emptyList(); subjectMap = null; frameMap = null
       rebake()
       gl.queueEvent {
         val st = renderer.prepareVideo(if (dh > 0) dw.toFloat() / dh else 16f / 9f)
@@ -220,18 +228,24 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
   @Volatile private var lastMaskKeys: List<String> = emptyList()
 
   /** AI person mask for the photo, or for the chosen video frame (computed once, on-device). */
-  private fun subjectFor(m: FxParams.MaskDef): Bitmap? {
+  private var frameMap: Pair<String, Bitmap?>? = null
+  private fun sourcesFor(m: FxParams.MaskDef): MaskRaster.Sources {
+    val key = if (isVideo) "v:${m.subjectFrameMs}" else "img"
+    val frame = frameMap?.takeIf { it.first == key }?.second ?: frameAt(m).also { frameMap = key to it }
+    return MaskRaster.Sources(frame) { subjectFor(m, frame) }
+  }
+  private fun frameAt(m: FxParams.MaskDef): Bitmap? = if (!isVideo) subjectSource else runCatching {
+    val r = MediaMetadataRetriever()
+    val u = uri ?: return@runCatching null
+    if (u.startsWith("file://")) r.setDataSource(Uri.parse(u).path) else r.setDataSource(ctx, Uri.parse(u))
+    val f = if (android.os.Build.VERSION.SDK_INT >= 27) r.getScaledFrameAtTime(m.subjectFrameMs * 1000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 1024, 1024)
+      else r.getFrameAtTime(m.subjectFrameMs * 1000)
+    r.release(); f
+  }.getOrNull()
+  private fun subjectFor(m: FxParams.MaskDef, frame: Bitmap?): Bitmap? {
     val key = if (isVideo) "v:${m.subjectFrameMs}" else "img"
     subjectMap?.let { if (it.first == key) return it.second }
-    val src: Bitmap? = if (!isVideo) subjectSource else runCatching {
-      val r = MediaMetadataRetriever()
-      val u = uri ?: return@runCatching null
-      if (u.startsWith("file://")) r.setDataSource(Uri.parse(u).path) else r.setDataSource(ctx, Uri.parse(u))
-      val f = if (android.os.Build.VERSION.SDK_INT >= 27) r.getScaledFrameAtTime(m.subjectFrameMs * 1000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 1024, 1024)
-        else r.getFrameAtTime(m.subjectFrameMs * 1000)
-      r.release(); f
-    }.getOrNull()
-    val mask = src?.let { MaskRaster.personMask(it) }
+    val mask = frame?.let { MaskRaster.personMask(it) }
     subjectMap = key to mask
     main.post { emit("CineStudioSubject", Arguments.createMap().apply { putBoolean("found", mask != null) }) }
     return mask
@@ -267,7 +281,7 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
         val keys = fx.masks.map { it.key }
         var rasters: List<StudioFxShader.Raster?>? = null
         if (keys != lastMaskKeys) {
-          rasters = StudioGl.rasters(fx, 512, imageAspect) { m -> subjectFor(m) }
+          rasters = StudioGl.rasters(fx, 512, imageAspect) { m -> sourcesFor(m) }
           lastMaskKeys = keys
         }
         gl.queueEvent {
@@ -379,7 +393,8 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
       } else if (tex2d == 0) return
       // fit content
       val va = vw.toFloat() / vh
-      val (w, h) = if (contentAspect > va) vw to (vw / contentAspect).toInt() else (vh * contentAspect).toInt() to vh
+      val ca = outAspect()
+      val (w, h) = if (ca > va) vw to (vw / ca).toInt() else (vh * ca).toInt() to vh
       val x = (vw - w) / 2; val y = (vh - h) / 2
       GLES20.glViewport(x, y, w, h)
       GLES20.glUseProgram(program)
@@ -404,16 +419,21 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
       GLES20.glUniform1f(u("uLutSize"), lutSize.toFloat())
       GLES20.glUniform1f(u("uSplit"), split)
       GLES20.glUniform1f(u("uOriginal"), if (original) 1f else 0f)
-      for ((k, v) in fx.uniforms(contentAspect)) {
+      val timeMs = if (useOes) (runCatching { player?.currentPosition }.getOrNull() ?: 0).toFloat() else 0f
+      for ((k, v) in fx.uniforms(outAspect(), timeMs, contentAspect)) {
         val loc = u(k); if (loc < 0) continue
-        if (v.size == 1) GLES20.glUniform1f(loc, v[0]) else GLES20.glUniform4fv(loc, 1, v, 0)
+        when (v.size) { 1 -> GLES20.glUniform1f(loc, v[0]); 2 -> GLES20.glUniform2fv(loc, 1, v, 0); else -> GLES20.glUniform4fv(loc, 1, v, 0) }
       }
+      GLES20.glUniform1f(u("uView"), viewMode.toFloat())
+      GLES20.glUniform1f(u("uZebra"), zebra)
       if (useOes) seed = (seed + 1f) % 997f
       GLES20.glUniform1f(u("uSeed"), seed)
       GLES20.glUniform2f(u("uRes"), w.toFloat(), h.toFloat())
       GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-      if (scopes) maybeScope(x, y, w, h)
+      if (scopes && viewMode == 0) maybeScope(x, y, w, h)  // scopes measure the picture, not the false-colour / zebra view
     }
+
+    private fun outAspect() = fx.geo?.outAspect(contentAspect) ?: contentAspect
 
     /** RGB + luma histogram of what is on screen (graded), ~3x per second, for the scopes panel. */
     private fun maybeScope(x: Int, y: Int, w: Int, h: Int) {
@@ -432,12 +452,14 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
         i += step
       }
       val mx = maxOf(hr.max(), hg.max(), hb.max(), hl.max()).coerceAtLeast(1)
+      val img = if (scopeMode != "hist") runCatching { Scopes.render(scopeMode, buf, w, h) }.getOrNull() else null
       main.post {
         emit("CineStudioScope", Arguments.createMap().apply {
           putArray("r", Arguments.fromList(hr.map { it.toDouble() / mx }))
           putArray("g", Arguments.fromList(hg.map { it.toDouble() / mx }))
           putArray("b", Arguments.fromList(hb.map { it.toDouble() / mx }))
           putArray("l", Arguments.fromList(hl.map { it.toDouble() / mx }))
+          img?.let { putString("image", it) }
         })
       }
     }
@@ -477,7 +499,7 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
       uniform sampler2D uTex; uniform samplerExternalOES uOes; uniform int uIsOes; uniform mat4 uTexMatrix;
       uniform sampler3D uLut; uniform float uLutSize;
       uniform float uSplit; uniform float uOriginal;
-      uniform vec2 uRes;
+      uniform vec2 uRes; uniform float uView; uniform float uZebra;
       ${StudioFxShader.DECLS}
       vec3 srcAt(vec2 uv){
         vec2 t = (uTexMatrix * vec4(clamp(uv, 0.0, 1.0), 0.0, 1.0)).xy;
@@ -490,6 +512,18 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
         vec3 c;
         if (uOriginal > 0.5 || (uSplit >= 0.0 && uv.x < uSplit)) c = srcAt(uv);
         else c = fxAll(uv);
+        if (uView > 0.5 && uView < 1.5) {
+          // false colour: exposure zones from deep blue (crushed) through grey/green (mid) to red (clipped)
+          float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+          c = y < 0.02 ? vec3(0.35, 0.0, 0.5) : y < 0.1 ? vec3(0.0, 0.2, 0.85) : y < 0.2 ? vec3(0.1, 0.5, 0.95) :
+              y < 0.38 ? vec3(y) : y < 0.48 ? vec3(0.2, 0.75, 0.25) : y < 0.55 ? vec3(0.95, 0.6, 0.7) :
+              y < 0.8 ? vec3(y) : y < 0.93 ? vec3(1.0, 0.85, 0.0) : y < 0.98 ? vec3(1.0, 0.45, 0.0) : vec3(1.0, 0.0, 0.0);
+        } else if (uView > 1.5) {
+          // zebras: diagonal stripes over anything at or above the level
+          float y = max(c.r, max(c.g, c.b));
+          float st = step(0.5, fract((gl_FragCoord.x + gl_FragCoord.y) / 12.0));
+          if (y >= uZebra) c = mix(c, vec3(st), 0.75);
+        }
         if (uSplit >= 0.0 && abs(uv.x - uSplit) < 1.5 / uRes.x) c = vec3(1.0);
         fragColor = vec4(c, 1.0);
       }

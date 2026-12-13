@@ -182,10 +182,16 @@ class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJ
         val lut = GradeEngine.toArgb(rgb)
         val isVideo = !asPhoto
         val aspect = mediaAspect(src, isVideo)
-        val rasters = if (fx.masks.any { it.active }) StudioGl.rasters(fx, if (isVideo) 768 else 1536, aspect) { m -> subjectFrame(src, isVideo, m.subjectFrameMs)?.let { MaskRaster.personMask(it) } } else emptyList()
+        val rasters = if (fx.masks.any { it.active }) StudioGl.rasters(fx, if (isVideo) 768 else 1536, aspect) { m -> subjectFrame(src, isVideo, m.subjectFrameMs).let { f -> MaskRaster.Sources(f) { f?.let { MaskRaster.personMask(it) } } } } else emptyList()
+        val vcr = j.optJSONObject("fx")?.optJSONObject("vcr")?.takeIf { it.optBoolean("on", false) }
+        val osd = vcr?.let { Timeline.TitleOverlay(JSONObject().put("vcr", it)) }
         if (!isVideo) {
-          val item = PostGrade.gradePhoto(ctx, src, lut, name, { emitProgress(it) }, if (fx.any) ({ b: Bitmap -> StudioFxShader.applyCpu(b, fx, rasters) }) else null,
-            PostGrade.PhotoOpts(format, keepHdr, rgb = rgb, p3 = p3, hdr = hdrTools))
+          val post: ((Bitmap) -> Unit)? = if (fx.any || osd != null) ({ b: Bitmap ->
+            if (fx.any) StudioFxShader.applyCpu(b, fx, rasters)
+            osd?.let { o -> o.configure(androidx.media3.common.util.Size(b.width, b.height)); android.graphics.Canvas(b).drawBitmap(o.getBitmap(0), 0f, 0f, null) }
+          }) else null
+          val item = PostGrade.gradePhoto(ctx, src, lut, name, { emitProgress(it) }, post,
+            PostGrade.PhotoOpts(format, keepHdr, rgb = rgb, p3 = p3, hdr = hdrTools, geo = fx.geo))
           promise.resolve(itemMap(item).apply { frameNote?.let { putString("note", it) } })
         } else {
           var note: String? = null
@@ -193,7 +199,7 @@ class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJ
             PostGrade.gradeVideo(ctx, src, lut, name, { emitProgress(it) }, { item, err ->
               if (item != null) promise.resolve(itemMap(item).apply { note?.let { putString("note", it) } })
               else promise.reject("EXPORT", err ?: "Export failed.")
-            }, if (fx.any) listOf(StudioFxEffect(fx, rasters)) else emptyList(), scale, PostGrade.VideoOpts(codec, keepHdr, rgb, hdrTools)) { note = it }
+            }, (if (fx.any) listOf(StudioFxEffect(fx, rasters)) else emptyList()) + listOfNotNull(osd?.let { androidx.media3.effect.OverlayEffect(listOf(it)) }), scale, PostGrade.VideoOpts(codec, keepHdr, rgb, hdrTools, if (payload.hasKey("bitrateMbps")) payload.getDouble("bitrateMbps").toFloat() else 0f)) { note = it }
           }
         }
       } catch (e: Exception) { promise.reject("EXPORT", e.message ?: "Export failed.", e) }
@@ -222,9 +228,9 @@ class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJ
         val rgb = GradeEngine.bakeJson(ctx, j.toString())
         val dir = java.io.File(ctx.cacheDir, "hdrpreview").apply { mkdirs(); listFiles()?.forEach { it.delete() } }
         val out = java.io.File(dir, "p_${System.nanoTime()}.jpg")
-        val rasters = if (fx.masks.any { it.active }) StudioGl.rasters(fx, 1024, mediaAspect(src, false)) { m -> subjectFrame(src, false, m.subjectFrameMs)?.let { MaskRaster.personMask(it) } } else emptyList()
+        val rasters = if (fx.masks.any { it.active }) StudioGl.rasters(fx, 1024, mediaAspect(src, false)) { m -> subjectFrame(src, false, m.subjectFrameMs).let { f -> MaskRaster.Sources(f) { f?.let { MaskRaster.personMask(it) } } } } else emptyList()
         PostGrade.gradePhoto(ctx, src, GradeEngine.toArgb(rgb), "preview", {}, if (fx.any) ({ b: Bitmap -> StudioFxShader.applyCpu(b, fx, rasters) }) else null,
-          PostGrade.PhotoOpts("jpeg", true, 92, rgb, hdr = PostGrade.HdrTools.from(j.optJSONObject("hdr")), outFile = out, maxPixels = 2_400_000))
+          PostGrade.PhotoOpts("jpeg", true, 92, rgb, hdr = PostGrade.HdrTools.from(j.optJSONObject("hdr")), outFile = out, maxPixels = 2_400_000, geo = fx.geo))
         val hdr = runCatching { BitmapFactory.decodeFile(out.absolutePath)?.let { b -> b.hasGainmap().also { b.recycle() } } }.getOrNull() == true
         promise.resolve(Arguments.createMap().apply {
           putString("uri", Uri.fromFile(out).toString()); putBoolean("hdr", hdr)
@@ -314,7 +320,109 @@ class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJ
     }
   }
 
-  @ReactMethod fun cancelExport(promise: Promise) { MediaLibrary.main.post { PostGrade.cancel(); promise.resolve(true) } }
+  @ReactMethod fun cancelExport(promise: Promise) { MediaLibrary.main.post { if (!Timeline.cancel()) PostGrade.cancel(); promise.resolve(true) } }
+
+  // ─────────── analysis: stabilise, motion tracking, auto upright ───────────
+  private val analysisExec = Executors.newSingleThreadExecutor()
+  @Volatile private var analysisCancelled = false
+  private fun emitAnalysis(p: Float) = runCatching {
+    ctx.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+      .emit("CineStudioAnalysis", Arguments.createMap().apply { putDouble("progress", p.toDouble()) })
+  }
+  @ReactMethod fun cancelAnalysis(promise: Promise) { analysisCancelled = true; promise.resolve(true) }
+
+  /** Measures camera shake in a video; resolves the id of the smoothed path (grade fx.stabId). */
+  @ReactMethod fun stabilize(uri: String, promise: Promise) {
+    analysisCancelled = false
+    analysisExec.execute {
+      try { promise.resolve(Stabilizer.analyze(ctx, Uri.parse(uri), { emitAnalysis(it) }, { analysisCancelled })) }
+      catch (e: Exception) { promise.reject("STABILIZE", e.message ?: "Could not stabilise this clip.", e) }
+    }
+  }
+
+  /** Follows a mask's area through the clip; resolves [ms, dx, dy, …] keyframes. */
+  @ReactMethod fun trackMask(uri: String, x: Double, y: Double, rx: Double, ry: Double, startMs: Double, promise: Promise) {
+    analysisCancelled = false
+    analysisExec.execute {
+      try {
+        val k = Tracker.track(ctx, Uri.parse(uri), x.toFloat(), y.toFloat(), rx.toFloat(), ry.toFloat(), startMs.toLong(), { emitAnalysis(it) }, { analysisCancelled })
+        promise.resolve(Arguments.fromList(k.map { it.toDouble() }))
+      } catch (e: Exception) { promise.reject("TRACK", e.message ?: "Could not track this area.", e) }
+    }
+  }
+
+  /** Suggested straighten angle (degrees) from the picture's strong lines. */
+  @ReactMethod fun autoUpright(uri: String, isVideo: Boolean, frameMs: Double, promise: Promise) {
+    analysisExec.execute {
+      try {
+        val f = subjectFrame(Uri.parse(uri), isVideo, frameMs.toLong()) ?: error("Could not read the picture.")
+        promise.resolve(Geometry.autoAngle(f).toDouble())
+      } catch (e: Exception) { promise.reject("UPRIGHT", e.message ?: "Could not straighten automatically.", e) }
+    }
+  }
+
+  // ─────────── backup ───────────
+  /** Writes looks + groups (JSON from the app) and every LUT (as .cube text) to one backup file in Download/CineCraft. */
+  @ReactMethod fun backupExport(appJson: String, promise: Promise) {
+    exec.execute {
+      try {
+        val j = JSONObject(appJson).put("luts", LutLibrary.backupLuts(ctx)).put("format", "cinecraft-backup-1")
+        val name = "CineCraft backup ${java.text.SimpleDateFormat("yyyy-MM-dd HHmm", java.util.Locale.US).format(java.util.Date())}.json"
+        promise.resolve(LutLibrary.saveDownload(ctx, name, j.toString().toByteArray(), "application/json"))
+      } catch (e: Exception) { promise.reject("BACKUP", e.message ?: "Could not write the backup.", e) }
+    }
+  }
+  /** Reads a backup file: restores its LUTs and resolves {app (JSON string), lutIds (old → new)}. */
+  @ReactMethod fun backupImport(uri: String, promise: Promise) {
+    exec.execute {
+      try {
+        val text = ctx.contentResolver.openInputStream(Uri.parse(uri))?.use { it.readBytes().decodeToString() } ?: error("Could not read the file.")
+        if (text.length > 64_000_000) error("This file is too large.")
+        val j = JSONObject(text)
+        if (j.optString("format") != "cinecraft-backup-1") error("This is not a CineCraft backup.")
+        val map = LutLibrary.restoreLuts(ctx, j.optJSONArray("luts") ?: JSONArray())
+        j.remove("luts")
+        promise.resolve(Arguments.createMap().apply { putString("app", j.toString()); putString("lutIds", map.toString()) })
+      } catch (e: Exception) { promise.reject("BACKUP", e.message ?: "Could not read the backup.", e) }
+    }
+  }
+
+  // ─────────── timeline ───────────
+  @ReactMethod fun exportTimeline(project: String, name: String, promise: Promise) {
+    val j = runCatching { JSONObject(project) }.getOrElse { promise.reject("TIMELINE", "Bad project."); return }
+    MediaLibrary.main.post {
+      Timeline.export(ctx, j, name, { emitProgress(it) }) { item, err ->
+        if (item != null) promise.resolve(itemMap(item)) else promise.reject("TIMELINE", err ?: "Export failed.")
+      }
+    }
+  }
+
+  private var recorder: android.media.MediaRecorder? = null
+  private var voiceFile: File? = null
+  /** Records a voiceover (AAC in .m4a) until voiceStop. */
+  @ReactMethod fun voiceStart(promise: Promise) {
+    try {
+      voiceStopQuiet()
+      val f = File(File(ctx.filesDir, "voice").apply { mkdirs() }, "vo_${System.currentTimeMillis()}.m4a")
+      val r = (if (Build.VERSION.SDK_INT >= 31) android.media.MediaRecorder(ctx) else @Suppress("DEPRECATION") android.media.MediaRecorder()).apply {
+        setAudioSource(android.media.MediaRecorder.AudioSource.MIC)
+        setOutputFormat(android.media.MediaRecorder.OutputFormat.MPEG_4)
+        setAudioEncoder(android.media.MediaRecorder.AudioEncoder.AAC)
+        setAudioEncodingBitRate(128_000); setAudioSamplingRate(48_000)
+        setOutputFile(f.absolutePath)
+        prepare(); start()
+      }
+      recorder = r; voiceFile = f
+      promise.resolve(true)
+    } catch (e: Exception) { voiceStopQuiet(); promise.reject("VOICE", e.message ?: "Could not start recording (microphone permission?).", e) }
+  }
+  @ReactMethod fun voiceStop(promise: Promise) {
+    val f = voiceFile
+    val ok = runCatching { recorder?.stop() }.isSuccess
+    runCatching { recorder?.release() }; recorder = null; voiceFile = null
+    if (ok && f != null && f.length() > 0) promise.resolve("file://${f.absolutePath}") else { f?.delete(); promise.reject("VOICE", "Nothing was recorded.") }
+  }
+  private fun voiceStopQuiet() { runCatching { recorder?.stop() }; runCatching { recorder?.release() }; recorder = null }
 
   @ReactMethod fun addListener(eventName: String) {}
   @ReactMethod fun removeListeners(count: Int) {}

@@ -21,13 +21,16 @@ import kotlin.math.sqrt
  * Coordinates are 0..1 of the image, y down; sizes are fractions of the image width/height.
  */
 object MaskRaster {
+  /** What frame-based components need: the picture (sky) and the AI person map (subject / background), made on demand. */
+  class Sources(val frame: Bitmap?, personFn: () -> Bitmap?) { val person: Bitmap? by lazy(personFn) }
+
   private fun smooth(e0: Float, e1: Float, x: Float): Float {
     if (e1 <= e0) return if (x < e0) 0f else 1f
     val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f); return t * t * (3 - 2 * t)
   }
 
   /** subject: person-confidence map (any size) or null. aspect = image width / height. */
-  fun render(comps: JSONArray?, w: Int, h: Int, aspect: Float, subject: Bitmap?): ByteArray {
+  fun render(comps: JSONArray?, w: Int, h: Int, aspect: Float, src: Sources?): ByteArray {
     val acc = FloatArray(w * h)
     val tmp = FloatArray(w * h)
     var first = true
@@ -39,14 +42,25 @@ object MaskRaster {
         "radial" -> radial(c, tmp, w, h, aspect)
         "rect" -> rect(c, tmp, w, h, aspect)
         "brush" -> brush(c, tmp, w, h, aspect)
-        "subject" -> subjectFill(subject, tmp, w, h)
+        "subject" -> subjectFill(src?.person, tmp, w, h)
+        "background" -> { subjectFill(src?.person, tmp, w, h); if (src?.person != null) for (i in tmp.indices) tmp[i] = 1f - tmp[i] }
+        "sky" -> sky(src?.frame, tmp, w, h)
+        "curve" -> curve(c, tmp, w, h)
         "image" -> image(c, tmp, w, h, aspect)
         "all" -> java.util.Arrays.fill(tmp, 1f)
         else -> continue
       }
-      val sub = c.optString("mode") == "sub"
+      val mode = c.optString("mode", "add")
+      val sub = mode == "sub"
       if (first && sub) java.util.Arrays.fill(acc, 1f)  // subtracting first means "everything except"
-      for (i in acc.indices) acc[i] = if (sub) acc[i] * (1f - tmp[i]) else max(acc[i], tmp[i])
+      if (first && mode == "int") java.util.Arrays.fill(acc, 1f)
+      for (i in acc.indices) acc[i] = when (mode) {
+        "sub" -> acc[i] * (1f - tmp[i])
+        "int" -> min(acc[i], tmp[i])                       // intersect: only where both are
+        "mul" -> acc[i] * tmp[i]                           // multiply: soft intersect
+        "diff" -> abs(acc[i] - tmp[i])                     // difference: one or the other, not both
+        else -> max(acc[i], tmp[i])                        // add (union)
+      }
       first = false
     }
     return ByteArray(w * h) { (acc[it].coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte() }
@@ -130,6 +144,66 @@ object MaskRaster {
       }
     }
     // erase strokes only remove brush paint inside this component
+  }
+
+  /**
+   * Sky: scores each pixel for "sky-ness" (bright, blue / grey-white, smooth), then keeps only the regions connected to
+   * the top of the picture, so blue clothes or water lower down are not picked up. Feathered at the end.
+   */
+  private fun sky(frame: Bitmap?, out: FloatArray, w: Int, h: Int) {
+    if (frame == null) return
+    val sc = Bitmap.createScaledBitmap(frame, w, h, true)
+    val px = IntArray(w * h); sc.getPixels(px, 0, w, 0, 0, w, h)
+    if (sc !== frame) sc.recycle()
+    val lum = FloatArray(w * h); val score = FloatArray(w * h)
+    for (i in px.indices) {
+      val r = ((px[i] shr 16) and 0xff) / 255f; val g = ((px[i] shr 8) and 0xff) / 255f; val b = (px[i] and 0xff) / 255f
+      lum[i] = 0.2126f * r + 0.7152f * g + 0.0722f * b
+      val mx = max(r, max(g, b)); val mn = min(r, min(g, b)); val sat = if (mx > 0f) (mx - mn) / mx else 0f
+      val blue = smooth(-0.02f, 0.12f, b - r) * smooth(0.25f, 0.5f, mx)                     // clear sky
+      val grey = (1f - smooth(0.12f, 0.28f, sat)) * smooth(0.55f, 0.8f, lum[i])               // overcast / haze
+      val sunset = smooth(0.5f, 0.75f, lum[i]) * smooth(0.1f, 0.3f, r - b) * (1f - smooth(0.6f, 0.9f, sat))
+      score[i] = max(blue, max(grey, sunset * 0.8f))
+    }
+    // texture: sky is smooth, so busy areas (leaves, buildings) are not sky
+    for (y in 1 until h - 1) for (x in 1 until w - 1) {
+      val i = y * w + x
+      val gr = abs(lum[i + 1] - lum[i - 1]) + abs(lum[i + w] - lum[i - w])
+      score[i] *= 1f - smooth(0.06f, 0.2f, gr)
+    }
+    // flood fill from the top rows through sky-like pixels
+    val seen = BooleanArray(w * h); val q = IntArray(w * h); var qh = 0; var qt = 0
+    for (y in 0 until max(1, h / 12)) for (x in 0 until w) { val i = y * w + x; if (score[i] > 0.5f) { seen[i] = true; q[qt++] = i } }
+    while (qh < qt) {
+      val i = q[qh++]; val x = i % w; val y = i / w
+      out[i] = score[i]
+      fun go(j: Int) { if (!seen[j] && score[j] > 0.3f && abs(lum[j] - lum[i]) < 0.08f) { seen[j] = true; q[qt++] = j } }
+      if (x > 0) go(i - 1); if (x < w - 1) go(i + 1); if (y > 0) go(i - w); if (y < h - 1) go(i + w)
+    }
+    for (i in out.indices) out[i] = smooth(0.2f, 0.6f, out[i])
+    blur(out, w, h, max(1, w / 160))
+  }
+
+  /** Curve (freehand pen) mask: a closed smooth shape through the points (Catmull-Rom), with a soft edge. */
+  private fun curve(c: JSONObject, out: FloatArray, w: Int, h: Int) {
+    val a = c.optJSONArray("pts") ?: return
+    val n = a.length() / 2
+    if (n < 3) return
+    val xs = FloatArray(n) { a.optDouble(it * 2, 0.0).toFloat() * w }; val ys = FloatArray(n) { a.optDouble(it * 2 + 1, 0.0).toFloat() * h }
+    val path = android.graphics.Path()
+    for (i in 0 until n) {
+      val p0 = (i - 1 + n) % n; val p2 = (i + 1) % n; val p3 = (i + 2) % n
+      if (i == 0) path.moveTo(xs[i], ys[i])
+      path.cubicTo(xs[i] + (xs[p2] - xs[p0]) / 6f, ys[i] + (ys[p2] - ys[p0]) / 6f,
+        xs[p2] - (xs[p3] - xs[i]) / 6f, ys[p2] - (ys[p3] - ys[i]) / 6f, xs[p2], ys[p2])
+    }
+    path.close()
+    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    android.graphics.Canvas(bmp).drawPath(path, android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = android.graphics.Color.WHITE })
+    val px = IntArray(w * h); bmp.getPixels(px, 0, w, 0, 0, w, h); bmp.recycle()
+    for (i in px.indices) out[i] = ((px[i] ushr 24) and 0xff) / 255f
+    val f = c.optDouble("feather", 0.1).toFloat()
+    if (f > 0f) blur(out, w, h, max(1, (f * w * 0.08f).toInt()))
   }
 
   private fun subjectFill(subject: Bitmap?, out: FloatArray, w: Int, h: Int) {
