@@ -6,7 +6,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import {launchImageLibrary} from 'react-native-image-picker';
 import DocumentPicker from 'react-native-document-picker';
 import {theme} from '../theme';
-import {Btn, CloseButton, Segmented, ui} from '../components/ui';
+import {Btn, CloseButton, Segmented, Sheet, ui} from '../components/ui';
 import {Icon} from '../components/Icon';
 import {Slider} from './controls';
 import {Studio, StudioPreview} from './StudioNative';
@@ -32,7 +32,11 @@ export interface EditProject {
   aspect: number; height: number; vcr: boolean; bitrateMbps: number;
 }
 const EMPTY: EditProject = {clips: [], titles: [], music: null, voice: null, aspect: 0, height: 1080, vcr: false, bitrateMbps: 0};
+/** Older single-edit storage (migrated into the list on first open). */
 const KEY = 'cinecraft.studio.timeline.v1';
+const LIST_KEY = 'cinecraft.studio.timelines.v2';
+/** One saved edit (timeline project). */
+export interface SavedEdit {id: string; name: string; updated: number; project: EditProject}
 const uid = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 const clipLen = (c: Clip) => Math.max(0, c.outMs - c.inMs);
 const fmt = (ms: number) => { const t = Math.max(0, ms / 1000); return `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, '0')}`; };
@@ -59,11 +63,45 @@ export function TimelineEditor({onClose, looks, projects}: {onClose: () => void;
   const [toast, setToast] = useState<string | null>(null);
   const flash = useCallback((m: string) => { setToast(m); setTimeout(() => setToast(null), 2600); }, []);
 
-  // load / save the project
+  // several saved edits; the open one autosaves
+  const [edits, setEdits] = useState<SavedEdit[]>([]);
+  const [currentId, setCurrentId] = useState('');
+  const [listOpen, setListOpen] = useState(false);
+  const [renaming, setRenaming] = useState<string | null>(null);
   useEffect(() => {
-    AsyncStorage.getItem(KEY).then(t => { if (t) setP({...EMPTY, ...JSON.parse(t)}); }).catch(() => {}).finally(() => setLoaded(true));
+    (async () => {
+      let list: SavedEdit[] = [];
+      try { const t = await AsyncStorage.getItem(LIST_KEY); if (t) list = JSON.parse(t); } catch {}
+      if (!list.length) {
+        let first: EditProject = EMPTY;
+        try { const old = await AsyncStorage.getItem(KEY); if (old) first = {...EMPTY, ...JSON.parse(old)}; } catch {}
+        list = [{id: uid(), name: 'Edit 1', updated: Date.now(), project: first}];
+      }
+      list = list.map(e => ({...e, project: {...EMPTY, ...e.project}})).sort((a, b) => b.updated - a.updated);
+      setEdits(list); setCurrentId(list[0].id); setP(list[0].project); setLoaded(true);
+    })();
   }, []);
-  useEffect(() => { if (loaded) AsyncStorage.setItem(KEY, JSON.stringify(p)).catch(() => {}); }, [p, loaded]);
+  useEffect(() => {
+    if (!loaded || !currentId) return;
+    setEdits(list => {
+      const next = list.map(e => (e.id === currentId ? {...e, project: p, updated: Date.now()} : e));
+      AsyncStorage.setItem(LIST_KEY, JSON.stringify(next)).catch(() => {});
+      return next;
+    });
+  }, [p, loaded, currentId]);
+  const saveList = (next: SavedEdit[]) => { setEdits(next); AsyncStorage.setItem(LIST_KEY, JSON.stringify(next)).catch(() => {}); };
+  const openEdit = (e: SavedEdit) => { setCurrentId(e.id); setP(e.project); setSel(0); setTitleSel(0); setPlaying(false); setListOpen(false); };
+  const newEdit = () => {
+    const e: SavedEdit = {id: uid(), name: `Edit ${edits.length + 1}`, updated: Date.now(), project: EMPTY};
+    saveList([e, ...edits]); openEdit(e);
+  };
+  const deleteEdit = (id: string) => {
+    const rest = edits.filter(e => e.id !== id);
+    if (!rest.length) { const e: SavedEdit = {id: uid(), name: 'Edit 1', updated: Date.now(), project: EMPTY}; saveList([e]); openEdit(e); return; }
+    saveList(rest);
+    if (id === currentId) openEdit(rest[0]);
+  };
+  const current = edits.find(e => e.id === currentId);
   useEffect(() => {
     const a = DeviceEventEmitter.addListener('CineStudioPlayback', (e: {positionMs: number; durationMs: number}) => setPos(e));
     const b = DeviceEventEmitter.addListener('CineMediaGradeProgress', (e: {progress: number}) => setProgress(x => (x === null ? x : e.progress)));
@@ -175,10 +213,13 @@ export function TimelineEditor({onClose, looks, projects}: {onClose: () => void;
     <View style={{flex: 1}}>
       <View style={s.top}>
         <CloseButton onPress={onClose} />
-        <View style={{flex: 1}}>
-          <Text style={s.title}>Edit</Text>
-          <Text style={s.sub}>{p.clips.length} clip{p.clips.length === 1 ? '' : 's'} · {fmt(total)}</Text>
-        </View>
+        <Pressable style={{flex: 1}} onPress={() => setListOpen(true)} accessibilityRole="button" accessibilityLabel="Edit projects">
+          <View style={{flexDirection: 'row', alignItems: 'center', gap: 4}}>
+            <Text style={s.title} numberOfLines={1}>{current?.name ?? 'Edit'}</Text>
+            <Icon name="chevron-right" size={16} color={theme.textDim} />
+          </View>
+          <Text style={s.sub}>{p.clips.length} clip{p.clips.length === 1 ? '' : 's'} · {fmt(total)} · {edits.length} project{edits.length === 1 ? '' : 's'}</Text>
+        </Pressable>
         <Btn label="Preview" disabled={!p.clips.length || progress !== null} onPress={() => render(true)} />
         <Pressable onPress={() => render(false)} disabled={!p.clips.length || progress !== null} style={[s.exportBtn, (!p.clips.length || progress !== null) && {opacity: 0.4}]}
           accessibilityRole="button" accessibilityLabel="Export video">
@@ -344,11 +385,35 @@ export function TimelineEditor({onClose, looks, projects}: {onClose: () => void;
             <Slider label="Bitrate" value={p.bitrateMbps} min={0} max={150} def={0} step={1} format={v => (v < 1 ? 'Auto' : `${Math.round(v)} Mb/s`)} gradient={[]}
               onChange={v => setP(x => ({...x, bitrateMbps: Math.round(v)}))} />
             <View style={[s.row, {marginTop: 6}]}><Btn grow label={p.vcr ? 'Date stamp: on' : 'Date stamp: off'} active={p.vcr} onPress={() => setP(x => ({...x, vcr: !x.vcr}))} /></View>
-            <Pressable onPress={() => { setP(EMPTY); setSel(0); }} style={{marginTop: 14}}><Text style={s.link}>Start a new edit (clears this one)</Text></Pressable>
+            <Pressable onPress={() => { setP(EMPTY); setSel(0); }} style={{marginTop: 14}}><Text style={s.link}>Clear this edit</Text></Pressable>
           </>}
         </ScrollView>
       </View>
 
+      <Sheet visible={listOpen} onClose={() => { setListOpen(false); setRenaming(null); }} title="Edit projects" subtitle="Each edit saves automatically." bottomInset={20}>
+        <View style={{paddingHorizontal: 18, gap: 8, paddingBottom: 10}}>
+          <Btn variant="primary" label="+ New edit" onPress={newEdit} />
+          <ScrollView style={{maxHeight: 360}} contentContainerStyle={{gap: 6}}>
+            {edits.map(e => (
+              <View key={e.id} style={[s.editRow, e.id === currentId && {borderColor: theme.accent}]}>
+                {renaming === e.id ? (
+                  <TextInput autoFocus defaultValue={e.name} style={[s.input, {flex: 1, marginTop: 0}]} maxLength={40}
+                    onSubmitEditing={ev => { saveList(edits.map(x => (x.id === e.id ? {...x, name: ev.nativeEvent.text.trim() || x.name} : x))); setRenaming(null); }}
+                    onBlur={() => setRenaming(null)} accessibilityLabel="Edit name" />
+                ) : (
+                  <Pressable style={{flex: 1}} onPress={() => openEdit(e)} accessibilityRole="button" accessibilityLabel={`Open ${e.name}`}>
+                    <Text style={s.clipName} numberOfLines={1}>{e.name}</Text>
+                    <Text style={s.clipDur}>{e.project.clips.length} clips · {fmt(e.project.clips.reduce((t, c) => t + clipLen(c), 0))} · {new Date(e.updated).toLocaleDateString()}</Text>
+                  </Pressable>
+                )}
+                <Btn label="Rename" onPress={() => setRenaming(e.id)} />
+                <Btn label="Copy" onPress={() => saveList([{id: uid(), name: `${e.name} copy`, updated: Date.now(), project: JSON.parse(JSON.stringify(e.project))}, ...edits])} />
+                <Btn variant="danger" label="Delete" onPress={() => deleteEdit(e.id)} />
+              </View>
+            ))}
+          </ScrollView>
+        </View>
+      </Sheet>
       <Modal visible={!!previewUri} animationType="fade" onRequestClose={() => setPreviewUri(null)}>
         <View style={{flex: 1, backgroundColor: '#000'}}>
           {previewUri && <StudioPreview style={{flex: 1}} source={{uri: previewUri, isVideo: true}} grade="{}" split={-1} showOriginal={false} playing />}
@@ -396,6 +461,7 @@ const s = StyleSheet.create({
   colorDot: {width: 26, height: 26, borderRadius: 13, borderWidth: 1, borderColor: theme.lineStrong},
   colorDotOn: {borderWidth: 3, borderColor: theme.accent},
   link: {color: theme.accent, fontSize: 13, fontWeight: '700'},
+  editRow: {flexDirection: 'row', alignItems: 'center', gap: 6, padding: 10, borderRadius: 12, backgroundColor: theme.surface2, borderWidth: 1, borderColor: 'transparent'},
   previewBar: {flexDirection: 'row', alignItems: 'center', gap: 10, padding: 14, paddingBottom: 28, backgroundColor: theme.surface},
   toast: {position: 'absolute', bottom: 330, alignSelf: 'center', backgroundColor: 'rgba(20,20,22,0.95)', paddingHorizontal: 14, paddingVertical: 9, borderRadius: 18},
   toastText: {color: theme.text, fontSize: 13, fontWeight: '700'},
