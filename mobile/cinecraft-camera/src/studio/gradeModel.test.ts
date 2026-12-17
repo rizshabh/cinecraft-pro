@@ -1,4 +1,4 @@
-import {cloneGrade, DEFAULT_GRADE, effectiveGrade, FILM_PRESETS, normalizeGrade, withFilmBuild, withLook} from './gradeModel';
+import {cloneGrade, DEFAULT_GRADE, effectiveGrade, FILM_PRESETS, normalizeGrade, resetTool, withFilmBuild, withLook} from './gradeModel';
 
 describe('film look layer', () => {
   const base = {...cloneGrade(DEFAULT_GRADE), exposure: 0.4, temperature: 0.2};
@@ -70,6 +70,19 @@ describe('film builder', () => {
   it('every film look has its own id', () => {
     const ids = FILM_PRESETS.map(p => p.id);
     expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it('resets one tool, switches it back on and leaves the rest', () => {
+    const g = {...cloneGrade(DEFAULT_GRADE), exposure: 1, temperature: 0.3, off: ['light' as const]};
+    const r = resetTool(g, 'light');
+    expect(r.exposure).toBe(0);
+    expect(r.temperature).toBe(0.3);
+    expect(r.off).toEqual([]);
+  });
+
+  it('grain off also stops the frame jitter', () => {
+    const g = cloneGrade(DEFAULT_GRADE); g.fx.grain = 0.5; g.fx.jitter = 0.4; g.off = ['grain'];
+    expect(effectiveGrade(g).fx.jitter).toBe(0);
   });
 
   it('old grades get empty colour ranges', () => {

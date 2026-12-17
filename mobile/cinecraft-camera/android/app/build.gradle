@@ -57,6 +57,8 @@ android {
 }
 
 dependencies {
+    // The full Concat editor, opened from LUT Studio (StudioModule.openFullEditor).
+    implementation(project(":editor"))
     implementation("com.facebook.react:react-android")
     implementation("androidx.core:core-ktx:1.15.0")
     // On-device person segmentation for the Pose Guide (model bundled in the APK, works offline).

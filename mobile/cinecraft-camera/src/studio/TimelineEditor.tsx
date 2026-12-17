@@ -1,6 +1,6 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
-  View, Text, StyleSheet, Pressable, ScrollView, TextInput, DeviceEventEmitter, ActivityIndicator, PermissionsAndroid, Platform, BackHandler, Modal,
+  View, Text, StyleSheet, Pressable, ScrollView, TextInput, DeviceEventEmitter, ActivityIndicator, PermissionsAndroid, Platform, BackHandler, Modal, Image,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {launchImageLibrary} from 'react-native-image-picker';
@@ -10,35 +10,19 @@ import {Btn, CloseButton, Segmented, Sheet, ui} from '../components/ui';
 import {Icon} from '../components/Icon';
 import {Slider} from './controls';
 import {Studio, StudioPreview} from './StudioNative';
+import {CameraAPI} from '../native/CameraNative';
+import {ConfirmBtn, IconBtn, Toast, TOP_INSET, usePanelHeight, useToast} from './studioUi';
+import {
+  clipLen, EMPTY_PROJECT as EMPTY, moveClip, newHistory, record, redo as redoStep, splitClip, undo as undoStep, type Clip, type EditProject, type Title,
+} from './timelineModel';
 import {DEFAULT_GRADE, FILM_PRESETS, cloneGrade, gradeJson, type Grade} from './gradeModel';
 
-/** A piece of the edit: a trimmed video or a photo shown for a while, with its own look and camera move. */
-export interface Clip {
-  id: string; uri: string; isVideo: boolean; name: string;
-  /** Videos: trim points in the source (ms). Photos: inMs = 0, outMs = how long it is shown. */
-  inMs: number; outMs: number;
-  /** Full source length (videos), 0 if unknown. */
-  srcMs: number;
-  /** Look: 'own' (its LUT Studio grade), 'l:<saved look id>', 'p:<film preset id>' or null (no grade). */
-  look: string | null;
-  mute: boolean; move: 'none' | 'in' | 'out' | 'left' | 'right';
-}
-export interface Title {id: string; text: string; startMs: number; endMs: number; x: number; y: number; size: number; color: string; font: 'sans' | 'serif' | 'mono'; bg: boolean}
-export interface EditProject {
-  clips: Clip[]; titles: Title[];
-  music: {uri: string; name: string; volume: number; inMs: number} | null;
-  voice: {uri: string; volume: number; atMs: number} | null;
-  /** 0 = like the first clip, else width / height. */
-  aspect: number; height: number; vcr: boolean; bitrateMbps: number;
-}
-const EMPTY: EditProject = {clips: [], titles: [], music: null, voice: null, aspect: 0, height: 1080, vcr: false, bitrateMbps: 0};
 /** Older single-edit storage (migrated into the list on first open). */
 const KEY = 'cinecraft.studio.timeline.v1';
 const LIST_KEY = 'cinecraft.studio.timelines.v2';
 /** One saved edit (timeline project). */
 export interface SavedEdit {id: string; name: string; updated: number; project: EditProject}
 const uid = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-const clipLen = (c: Clip) => Math.max(0, c.outMs - c.inMs);
 const fmt = (ms: number) => { const t = Math.max(0, ms / 1000); return `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, '0')}`; };
 const ASPECTS = [{v: 0, l: 'Original'}, {v: 16 / 9, l: '16:9'}, {v: 9 / 16, l: '9:16'}, {v: 1, l: '1:1'}, {v: 4 / 5, l: '4:5'},
   {v: 2, l: '2:1'}, {v: 2.39, l: '2.39:1'}, {v: 21 / 9, l: '21:9'}];
@@ -49,19 +33,25 @@ type Look = {id: string; name: string; grade: Grade};
 
 /** Multi-clip editor: arrange, trim, split, grade per clip, titles, music, voiceover, framing and export. */
 export function TimelineEditor({onClose, looks, projects}: {onClose: () => void; looks: Look[]; projects: Record<string, Grade>}) {
-  const [p, setP] = useState<EditProject>(EMPTY);
+  const [hist, setHist] = useState(() => newHistory<EditProject>(EMPTY));
+  const p = hist.present;
+  /** Every edit goes through here and can be undone. Changes sharing a `tag` in quick succession (one drag) are a single step. */
+  const setP = useCallback((fn: (x: EditProject) => EditProject, tag: string | null = null) => {
+    const now = Date.now();
+    setHist(h => record(h, fn(h.present), tag, now));
+  }, []);
   const [loaded, setLoaded] = useState(false);
-  const [sel, setSel] = useState(0);
+  const [selRaw, setSel] = useState(0);
   const [tab, setTab] = useState<'clip' | 'titles' | 'audio' | 'format'>('clip');
-  const [titleSel, setTitleSel] = useState(0);
+  const [titleSelRaw, setTitleSel] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [pos, setPos] = useState({positionMs: 0, durationMs: 0});
   const [seek, setSeek] = useState<{ms: number; n: number} | null>(null);
   const [progress, setProgress] = useState<number | null>(null);
   const [previewUri, setPreviewUri] = useState<string | null>(null);
   const [recording, setRecording] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
-  const flash = useCallback((m: string) => { setToast(m); setTimeout(() => setToast(null), 2600); }, []);
+  const [toast, flash] = useToast();
+  const panel = usePanelHeight(0.3);
 
   // several saved edits; the open one autosaves
   const [edits, setEdits] = useState<SavedEdit[]>([]);
@@ -78,27 +68,32 @@ export function TimelineEditor({onClose, looks, projects}: {onClose: () => void;
         list = [{id: uid(), name: 'Edit 1', updated: Date.now(), project: first}];
       }
       list = list.map(e => ({...e, project: {...EMPTY, ...e.project}})).sort((a, b) => b.updated - a.updated);
-      setEdits(list); setCurrentId(list[0].id); setP(list[0].project); setLoaded(true);
+      setEdits(list); setCurrentId(list[0].id); setHist(newHistory(list[0].project)); setLoaded(true);
     })();
   }, []);
   useEffect(() => {
     if (!loaded || !currentId) return;
-    setEdits(list => {
-      const next = list.map(e => (e.id === currentId ? {...e, project: p, updated: Date.now()} : e));
-      AsyncStorage.setItem(LIST_KEY, JSON.stringify(next)).catch(() => {});
-      return next;
-    });
+    // just opening an edit is not a change: keep its date
+    setEdits(list => (list.some(e => e.id === currentId && e.project !== p) ? list.map(e => (e.id === currentId ? {...e, project: p, updated: Date.now()} : e)) : list));
   }, [p, loaded, currentId]);
-  const saveList = (next: SavedEdit[]) => { setEdits(next); AsyncStorage.setItem(LIST_KEY, JSON.stringify(next)).catch(() => {}); };
-  const openEdit = (e: SavedEdit) => { setCurrentId(e.id); setP(e.project); setSel(0); setTitleSel(0); setPlaying(false); setListOpen(false); };
+  // Autosave shortly after the last change (not on every step of a drag), and at once when the editor closes.
+  const unsaved = useRef<SavedEdit[] | null>(null);
+  useEffect(() => {
+    if (!loaded) return;
+    unsaved.current = edits;
+    const t = setTimeout(() => { unsaved.current = null; AsyncStorage.setItem(LIST_KEY, JSON.stringify(edits)).catch(() => {}); }, 350);
+    return () => clearTimeout(t);
+  }, [edits, loaded]);
+  useEffect(() => () => { if (unsaved.current) AsyncStorage.setItem(LIST_KEY, JSON.stringify(unsaved.current)).catch(() => {}); }, []);
+  const openEdit = (e: SavedEdit) => { setCurrentId(e.id); setHist(newHistory(e.project)); setSel(0); setTitleSel(0); setPlaying(false); setListOpen(false); };
   const newEdit = () => {
     const e: SavedEdit = {id: uid(), name: `Edit ${edits.length + 1}`, updated: Date.now(), project: EMPTY};
-    saveList([e, ...edits]); openEdit(e);
+    setEdits([e, ...edits]); openEdit(e);
   };
   const deleteEdit = (id: string) => {
     const rest = edits.filter(e => e.id !== id);
-    if (!rest.length) { const e: SavedEdit = {id: uid(), name: 'Edit 1', updated: Date.now(), project: EMPTY}; saveList([e]); openEdit(e); return; }
-    saveList(rest);
+    if (!rest.length) { const e: SavedEdit = {id: uid(), name: 'Edit 1', updated: Date.now(), project: EMPTY}; setEdits([e]); openEdit(e); return; }
+    setEdits(rest);
     if (id === currentId) openEdit(rest[0]);
   };
   const current = edits.find(e => e.id === currentId);
@@ -109,9 +104,13 @@ export function TimelineEditor({onClose, looks, projects}: {onClose: () => void;
     return () => { a.remove(); b.remove(); c.remove(); };
   }, [onClose, previewUri]);
 
-  const clip: Clip | undefined = p.clips[Math.min(sel, p.clips.length - 1)];
+  // undo can leave the selection past the end of the list
+  const sel = Math.max(0, Math.min(selRaw, p.clips.length - 1));
+  const clip: Clip | undefined = p.clips[sel];
   const total = useMemo(() => p.clips.reduce((t, c) => t + clipLen(c), 0), [p.clips]);
-  const setClip = (patch: Partial<Clip>) => setP(x => ({...x, clips: x.clips.map((c, i) => (i === sel ? {...c, ...patch} : c))}));
+  const setClip = (patch: Partial<Clip>, tag: string | null = null) => setP(x => ({...x, clips: x.clips.map((c, i) => (i === sel ? {...c, ...patch} : c))}), tag && `${clip?.id}:${tag}`);
+  const undo = () => setHist(undoStep);
+  const redo = () => setHist(redoStep);
 
   // keep the preview inside the selected clip's trim
   useEffect(() => {
@@ -142,17 +141,15 @@ export function TimelineEditor({onClose, looks, projects}: {onClose: () => void;
     setP(x => ({...x, clips: [...x.clips, ...add]}));
     setSel(p.clips.length);
   };
-  const move = (d: -1 | 1) => setP(x => {
-    const j = sel + d; if (j < 0 || j >= x.clips.length) return x;
-    const cs = x.clips.slice(); [cs[sel], cs[j]] = [cs[j], cs[sel]]; setSel(j); return {...x, clips: cs};
-  });
+  const move = (d: -1 | 1) => {
+    const clips = moveClip(p.clips, sel, d);
+    if (clips) { setP(x => ({...x, clips})); setSel(sel + d); }
+  };
   const split = () => {
     if (!clip) return;
-    const at = clip.isVideo ? Math.round(pos.positionMs) : clip.inMs + clipLen(clip) / 2;
-    if (at <= clip.inMs + 200 || at >= clip.outMs - 200) { flash('Move the playhead inside the clip to split it'); return; }
-    const a: Clip = clip.isVideo ? {...clip, outMs: at} : {...clip, outMs: Math.round(clipLen(clip) / 2)};
-    const b: Clip = clip.isVideo ? {...clip, id: uid(), inMs: at} : {...clip, id: uid(), outMs: clipLen(clip) - Math.round(clipLen(clip) / 2)};
-    setP(x => ({...x, clips: [...x.clips.slice(0, sel), a, b, ...x.clips.slice(sel + 1)]}));
+    const clips = splitClip(p.clips, sel, clip.isVideo ? pos.positionMs : clipLen(clip) / 2, uid());
+    if (!clips) { flash(clip.isVideo ? 'Move the playhead inside the clip to split it' : 'This photo is too short to split'); return; }
+    setP(x => ({...x, clips}));
     flash('Clip split');
   };
 
@@ -198,8 +195,9 @@ export function TimelineEditor({onClose, looks, projects}: {onClose: () => void;
     } catch (e: any) { if (!DocumentPicker.isCancel?.(e)) flash(e?.message ?? 'Could not add music'); }
   };
 
-  const title = p.titles[Math.min(titleSel, p.titles.length - 1)];
-  const setTitle = (patch: Partial<Title>) => setP(x => ({...x, titles: x.titles.map((t, i) => (i === titleSel ? {...t, ...patch} : t))}));
+  const titleSel = Math.max(0, Math.min(titleSelRaw, p.titles.length - 1));
+  const title = p.titles[titleSel];
+  const setTitle = (patch: Partial<Title>) => setP(x => ({...x, titles: x.titles.map((t, i) => (i === titleSel ? {...t, ...patch} : t))}), `${title?.id}:${Object.keys(patch).join()}`);
   const clipStart = p.clips.slice(0, sel).reduce((t, c) => t + clipLen(c), 0);
 
   const lookOptions = useMemo(() => [
@@ -220,8 +218,8 @@ export function TimelineEditor({onClose, looks, projects}: {onClose: () => void;
           </View>
           <Text style={s.sub}>{p.clips.length} clip{p.clips.length === 1 ? '' : 's'} · {fmt(total)} · {edits.length} project{edits.length === 1 ? '' : 's'}</Text>
         </Pressable>
-        <Btn label="Preview" disabled={!p.clips.length || progress !== null} onPress={() => render(true)} />
-        <Pressable onPress={() => render(false)} disabled={!p.clips.length || progress !== null} style={[s.exportBtn, (!p.clips.length || progress !== null) && {opacity: 0.4}]}
+        <Btn label="Preview" disabled={!p.clips.length || progress !== null || recording} onPress={() => render(true)} />
+        <Pressable onPress={() => render(false)} disabled={!p.clips.length || progress !== null || recording} style={[s.exportBtn, (!p.clips.length || progress !== null || recording) && {opacity: 0.4}]}
           accessibilityRole="button" accessibilityLabel="Export video">
           <Icon name="download" size={16} color="#000" stroke={2.4} />
           <Text style={s.exportText}>Export</Text>
@@ -232,7 +230,17 @@ export function TimelineEditor({onClose, looks, projects}: {onClose: () => void;
       <View style={{flex: 1, backgroundColor: '#000'}}>
         {clip ? <StudioPreview style={StyleSheet.absoluteFill} source={{uri: clip.uri, isVideo: clip.isVideo}} grade={clipGradeJson(clip)}
           split={-1} showOriginal={false} playing={clip.isVideo && playing && progress === null} seek={seek} />
-          : <Pressable onPress={addMedia} style={s.emptyBox}><Icon name="plus" size={28} color={theme.accent} /><Text style={s.emptyText}>Add videos and photos</Text></Pressable>}
+          : <Pressable onPress={addMedia} style={s.emptyBox} accessibilityRole="button" accessibilityLabel="Add videos and photos">
+            <View style={s.emptyIcon}><Icon name="plus" size={28} color={theme.onAccent} stroke={2.6} /></View>
+            <Text style={s.emptyTitle}>Add videos and photos</Text>
+            <Text style={s.emptyText}>Trim, reorder, grade and add titles, music or a voiceover.</Text>
+          </Pressable>}
+        {(hist.past.length > 0 || hist.future.length > 0) && progress === null && !recording && (
+          <View style={s.undoBar}>
+            <IconBtn icon="undo-2" label="Undo" disabled={!hist.past.length} onPress={undo} />
+            <IconBtn icon="redo-2" label="Redo" disabled={!hist.future.length} onPress={redo} />
+          </View>
+        )}
         {progress !== null && (
           <View style={s.progressOverlay}>
             <ActivityIndicator color={theme.accent} />
@@ -257,13 +265,16 @@ export function TimelineEditor({onClose, looks, projects}: {onClose: () => void;
       )}
 
       {/* clip strip */}
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{flexGrow: 0}} contentContainerStyle={s.strip}>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{flexGrow: 0, backgroundColor: theme.surface}} contentContainerStyle={s.strip}>
         {p.clips.map((c, i) => (
-          <Pressable key={c.id} onPress={() => { setSel(i); setTab('clip'); }} style={[s.clipCard, {width: Math.max(64, Math.min(180, clipLen(c) / 60))}, i === sel && s.clipCardOn]}
-            accessibilityRole="button" accessibilityLabel={`Clip ${i + 1}, ${c.name}`}>
-            <Icon name={c.isVideo ? 'video' : 'image'} size={14} color={i === sel ? theme.accent : theme.textDim} />
-            <Text style={s.clipName} numberOfLines={1}>{c.name}</Text>
-            <Text style={s.clipDur}>{fmt(clipLen(c))}{c.look ? ' · graded' : ''}</Text>
+          <Pressable key={c.id} onPress={() => { setSel(i); setTab('clip'); }} style={[s.clipCard, {width: Math.max(76, Math.min(180, clipLen(c) / 60))}, i === sel && s.clipCardOn]}
+            accessibilityRole="button" accessibilityState={{selected: i === sel}} accessibilityLabel={`Clip ${i + 1}, ${c.name}, ${fmt(clipLen(c))}${c.look ? ', graded' : ''}`}>
+            <ClipThumb uri={c.uri} isVideo={c.isVideo} />
+            <View style={s.clipTags}>
+              <Icon name={c.isVideo ? 'video' : 'image'} size={11} color="#fff" />
+              {c.look && <View style={s.gradedDot} />}
+            </View>
+            <Text style={s.clipTime}>{fmt(clipLen(c))}</Text>
           </Pressable>
         ))}
         <Pressable onPress={addMedia} style={[s.clipCard, s.addCard]} accessibilityRole="button" accessibilityLabel="Add clips">
@@ -273,24 +284,25 @@ export function TimelineEditor({onClose, looks, projects}: {onClose: () => void;
       </ScrollView>
 
       <View style={s.panel}>
-        <View style={{flexDirection: 'row', paddingHorizontal: 12, paddingTop: 8}}>
+        {panel.grip}
+        <View style={{flexDirection: 'row', paddingHorizontal: 12}}>
           <Segmented grow value={tab} onChange={setTab}
             options={[{value: 'clip', label: 'Clip'}, {value: 'titles', label: 'Titles'}, {value: 'audio', label: 'Audio'}, {value: 'format', label: 'Format'}]} />
         </View>
-        <ScrollView style={{height: 260}} contentContainerStyle={{padding: 14, gap: 4}} keyboardShouldPersistTaps="handled">
+        <ScrollView key={tab} style={{height: panel.height}} contentContainerStyle={{padding: 14, paddingBottom: 28, gap: 4}} keyboardShouldPersistTaps="handled">
           {tab === 'clip' && (!clip ? <Text style={s.hint}>Add clips to start. Long videos can be trimmed and split; photos are shown for a set time with a slow camera move.</Text> : <>
             {clip.isVideo ? <>
               <Slider label="Start" value={clip.inMs} min={0} max={Math.max(1, clip.srcMs || clip.outMs)} def={0} format={fmt} gradient={[]}
-                onChange={v => setClip({inMs: Math.min(Math.round(v), clip.outMs - 300)})} onEnd={() => setSeek({ms: clip.inMs, n: Date.now()})} />
+                onChange={v => setClip({inMs: Math.max(0, Math.min(Math.round(v), clip.outMs - 300))}, 'in')} onEnd={() => setSeek({ms: clip.inMs, n: Date.now()})} />
               <Slider label="End" value={clip.outMs} min={0} max={Math.max(1, clip.srcMs || clip.outMs)} def={clip.srcMs} format={fmt} gradient={[]}
-                onChange={v => setClip({outMs: Math.max(Math.round(v), clip.inMs + 300)})} />
-            </> : <Slider label="Duration" value={clip.outMs} min={500} max={15000} def={3000} step={100} format={fmt} gradient={[]} onChange={v => setClip({outMs: Math.round(v)})} />}
+                onChange={v => setClip({outMs: Math.max(Math.round(v), clip.inMs + 300)}, 'out')} />
+            </> : <Slider label="Duration" value={clip.outMs} min={500} max={15000} def={3000} step={100} format={fmt} gradient={[]} onChange={v => setClip({outMs: Math.round(v)}, 'dur')} />}
             <View style={s.row}>
               <Btn grow label="Split" onPress={split} />
-              <Btn grow label="◀" disabled={sel === 0} onPress={() => move(-1)} />
-              <Btn grow label="▶" disabled={sel >= p.clips.length - 1} onPress={() => move(1)} />
+              <IconBtn icon="chevron-left" label="Move clip earlier" disabled={sel === 0} onPress={() => move(-1)} />
+              <IconBtn icon="chevron-right" label="Move clip later" disabled={sel >= p.clips.length - 1} onPress={() => move(1)} />
               <Btn grow label="Copy" onPress={() => { setP(x => ({...x, clips: [...x.clips.slice(0, sel + 1), {...clip, id: uid()}, ...x.clips.slice(sel + 1)]})); setSel(sel + 1); }} />
-              <Btn grow variant="danger" label="Delete" onPress={() => { setP(x => ({...x, clips: x.clips.filter((_, i) => i !== sel)})); setSel(Math.max(0, sel - 1)); }} />
+              <Btn grow variant="danger" label="Delete" onPress={() => { setP(x => ({...x, clips: x.clips.filter((_, i) => i !== sel)})); setSel(Math.max(0, sel - 1)); flash('Clip deleted · Undo brings it back'); }} />
             </View>
             <Text style={[ui.section, {marginTop: 10}]}>LOOK</Text>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{gap: 6, paddingVertical: 6}}>
@@ -351,9 +363,9 @@ export function TimelineEditor({onClose, looks, projects}: {onClose: () => void;
               <View style={s.row}><Icon name="file-up" size={16} color={theme.accent} /><Text style={[s.chipText, {flex: 1}]} numberOfLines={1}>{p.music.name}</Text>
                 <Btn variant="danger" label="Remove" onPress={() => setP(x => ({...x, music: null}))} /></View>
               <Slider label="Volume" value={p.music.volume} min={0} max={1.5} def={0.6} format={v => `${Math.round(v * 100)}%`} gradient={[]}
-                onChange={v => setP(x => (x.music ? {...x, music: {...x.music, volume: v}} : x))} />
+                onChange={v => setP(x => (x.music ? {...x, music: {...x.music, volume: v}} : x), 'music.volume')} />
               <Slider label="Start at" value={p.music.inMs} min={0} max={180000} def={0} step={500} format={fmt} gradient={[]}
-                onChange={v => setP(x => (x.music ? {...x, music: {...x.music, inMs: Math.round(v)}} : x))} />
+                onChange={v => setP(x => (x.music ? {...x, music: {...x.music, inMs: Math.round(v)}} : x), 'music.in')} />
               <Text style={s.hint}>Music loops if it is shorter than the edit, and is mixed with each clip's own sound.</Text>
             </> : <Btn label="Add music" onPress={pickMusic} />}
             <Text style={[ui.section, {marginTop: 12}]}>VOICEOVER</Text>
@@ -363,9 +375,9 @@ export function TimelineEditor({onClose, looks, projects}: {onClose: () => void;
             </View>
             {p.voice && <>
               <Slider label="Volume" value={p.voice.volume} min={0} max={2} def={1} format={v => `${Math.round(v * 100)}%`} gradient={[]}
-                onChange={v => setP(x => (x.voice ? {...x, voice: {...x.voice, volume: v}} : x))} />
+                onChange={v => setP(x => (x.voice ? {...x, voice: {...x.voice, volume: v}} : x), 'voice.volume')} />
               <Slider label="Starts at" value={p.voice.atMs} min={0} max={Math.max(1000, total)} def={0} step={100} format={fmt} gradient={[]}
-                onChange={v => setP(x => (x.voice ? {...x, voice: {...x.voice, atMs: Math.round(v)}} : x))} />
+                onChange={v => setP(x => (x.voice ? {...x, voice: {...x.voice, atMs: Math.round(v)}} : x), 'voice.at')} />
             </>}
             <Text style={s.hint}>Records from the microphone while the selected clip plays, so you can talk over it.</Text>
           </>}
@@ -383,22 +395,22 @@ export function TimelineEditor({onClose, looks, projects}: {onClose: () => void;
             <Text style={[ui.section, {marginTop: 10}]}>RESOLUTION</Text>
             <Segmented value={p.height} onChange={v => setP(x => ({...x, height: v}))} options={[{value: 720, label: '720p'}, {value: 1080, label: '1080p'}, {value: 1440, label: '1440p'}, {value: 2160, label: '4K'}]} />
             <Slider label="Bitrate" value={p.bitrateMbps} min={0} max={150} def={0} step={1} format={v => (v < 1 ? 'Auto' : `${Math.round(v)} Mb/s`)} gradient={[]}
-              onChange={v => setP(x => ({...x, bitrateMbps: Math.round(v)}))} />
+              onChange={v => setP(x => ({...x, bitrateMbps: Math.round(v)}), 'bitrate')} />
             <View style={[s.row, {marginTop: 6}]}><Btn grow label={p.vcr ? 'Date stamp: on' : 'Date stamp: off'} active={p.vcr} onPress={() => setP(x => ({...x, vcr: !x.vcr}))} /></View>
-            <Pressable onPress={() => { setP(EMPTY); setSel(0); }} style={{marginTop: 14}}><Text style={s.link}>Clear this edit</Text></Pressable>
+            <Pressable onPress={() => { setP(() => EMPTY); setSel(0); flash('Edit cleared · Undo brings it back'); }} style={{marginTop: 14}} accessibilityRole="button"><Text style={s.link}>Clear this edit</Text></Pressable>
           </>}
         </ScrollView>
       </View>
 
       <Sheet visible={listOpen} onClose={() => { setListOpen(false); setRenaming(null); }} title="Edit projects" subtitle="Each edit saves automatically." bottomInset={20}>
-        <View style={{paddingHorizontal: 18, gap: 8, paddingBottom: 10}}>
+        <View style={{gap: 8, paddingBottom: 10}}>
           <Btn variant="primary" label="+ New edit" onPress={newEdit} />
           <ScrollView style={{maxHeight: 360}} contentContainerStyle={{gap: 6}}>
             {edits.map(e => (
               <View key={e.id} style={[s.editRow, e.id === currentId && {borderColor: theme.accent}]}>
                 {renaming === e.id ? (
                   <TextInput autoFocus defaultValue={e.name} style={[s.input, {flex: 1, marginTop: 0}]} maxLength={40}
-                    onSubmitEditing={ev => { saveList(edits.map(x => (x.id === e.id ? {...x, name: ev.nativeEvent.text.trim() || x.name} : x))); setRenaming(null); }}
+                    onSubmitEditing={ev => { setEdits(edits.map(x => (x.id === e.id ? {...x, name: ev.nativeEvent.text.trim() || x.name} : x))); setRenaming(null); }}
                     onBlur={() => setRenaming(null)} accessibilityLabel="Edit name" />
                 ) : (
                   <Pressable style={{flex: 1}} onPress={() => openEdit(e)} accessibilityRole="button" accessibilityLabel={`Open ${e.name}`}>
@@ -407,8 +419,8 @@ export function TimelineEditor({onClose, looks, projects}: {onClose: () => void;
                   </Pressable>
                 )}
                 <Btn label="Rename" onPress={() => setRenaming(e.id)} />
-                <Btn label="Copy" onPress={() => saveList([{id: uid(), name: `${e.name} copy`, updated: Date.now(), project: JSON.parse(JSON.stringify(e.project))}, ...edits])} />
-                <Btn variant="danger" label="Delete" onPress={() => deleteEdit(e.id)} />
+                <Btn label="Copy" onPress={() => setEdits([{id: uid(), name: `${e.name} copy`, updated: Date.now(), project: JSON.parse(JSON.stringify(e.project))}, ...edits])} />
+                <ConfirmBtn label="Delete" onConfirm={() => deleteEdit(e.id)} />
               </View>
             ))}
           </ScrollView>
@@ -423,19 +435,34 @@ export function TimelineEditor({onClose, looks, projects}: {onClose: () => void;
           </View>
         </View>
       </Modal>
-      {toast && <View style={s.toast} pointerEvents="none"><Text style={s.toastText}>{toast}</Text></View>}
+      <Toast message={toast} />
     </View>
   );
 }
 
+/** The clip's own picture on its card, so clips can be told apart at a glance. */
+const ClipThumb = React.memo(function ClipThumb({uri, isVideo}: {uri: string; isVideo: boolean}) {
+  const [thumb, setThumb] = useState<string | null>(isVideo ? null : uri);
+  useEffect(() => {
+    if (!isVideo) { setThumb(uri); return; }
+    let alive = true;
+    Promise.resolve().then(() => CameraAPI.getVideoThumbnail(uri)).then(t => alive && setThumb(t.uri ?? null)).catch(() => {});
+    return () => { alive = false; };
+  }, [uri, isVideo]);
+  return thumb ? <Image source={{uri: thumb}} style={StyleSheet.absoluteFill} resizeMode="cover" resizeMethod="resize" fadeDuration={120} /> : null;
+});
+
 const s = StyleSheet.create({
-  top: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 12, paddingTop: 44, paddingBottom: 8},
+  top: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 12, paddingTop: TOP_INSET + 6, paddingBottom: 8},
   title: {color: theme.text, fontSize: 18, fontWeight: '800'},
   sub: {color: theme.textDim, fontSize: 12, fontWeight: '600'},
   exportBtn: {flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: theme.primary, borderRadius: 18, paddingHorizontal: 14, paddingVertical: 9},
   exportText: {color: '#000', fontWeight: '800', fontSize: 13},
-  emptyBox: {flex: 1, alignItems: 'center', justifyContent: 'center', gap: 10},
-  emptyText: {color: theme.textDim, fontSize: 14, fontWeight: '700'},
+  emptyBox: {flex: 1, alignItems: 'center', justifyContent: 'center', gap: 8, paddingHorizontal: 40},
+  emptyIcon: {width: 60, height: 60, borderRadius: 30, backgroundColor: theme.accent, alignItems: 'center', justifyContent: 'center', marginBottom: 4},
+  emptyTitle: {color: theme.text, fontSize: 16, fontWeight: '800'},
+  emptyText: {color: theme.textDim, fontSize: 13, lineHeight: 19, textAlign: 'center'},
+  undoBar: {position: 'absolute', left: 10, bottom: 10, flexDirection: 'row', gap: 6},
   progressOverlay: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.7)', alignItems: 'center', justifyContent: 'center', gap: 12},
   progressText: {color: theme.text, fontSize: 14, fontWeight: '700'},
   recBadge: {position: 'absolute', top: 10, left: 10, right: 10, flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: 'rgba(0,0,0,0.65)', borderRadius: 12, padding: 8},
@@ -444,8 +471,12 @@ const s = StyleSheet.create({
   transport: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 12, height: 44, backgroundColor: theme.surface},
   playBtn: {width: 34, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.surface3},
   time: {color: theme.textDim, fontSize: 11.5, fontWeight: '700', fontVariant: ['tabular-nums'], width: 46, textAlign: 'center'},
-  strip: {gap: 6, paddingHorizontal: 12, paddingVertical: 8, backgroundColor: theme.surface},
-  clipCard: {height: 58, borderRadius: 10, padding: 8, backgroundColor: theme.surface2, borderWidth: 1.5, borderColor: 'transparent', justifyContent: 'space-between'},
+  strip: {gap: 6, paddingHorizontal: 12, paddingVertical: 8},
+  clipCard: {height: 60, borderRadius: 10, overflow: 'hidden', backgroundColor: theme.surface3, borderWidth: 2, borderColor: 'transparent'},
+  clipTags: {position: 'absolute', left: 4, top: 4, flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: 'rgba(0,0,0,0.6)', borderRadius: 6, paddingHorizontal: 5, paddingVertical: 3},
+  gradedDot: {width: 6, height: 6, borderRadius: 3, backgroundColor: theme.accent},
+  clipTime: {position: 'absolute', right: 4, bottom: 4, color: '#fff', fontSize: 10.5, fontWeight: '800', fontVariant: ['tabular-nums'],
+    backgroundColor: 'rgba(0,0,0,0.6)', borderRadius: 5, paddingHorizontal: 5, paddingVertical: 1, overflow: 'hidden'},
   clipCardOn: {borderColor: theme.accent},
   addCard: {width: 64, alignItems: 'center', justifyContent: 'center', borderStyle: 'dashed', borderColor: theme.lineStrong},
   clipName: {color: theme.text, fontSize: 11.5, fontWeight: '700'},
@@ -463,6 +494,4 @@ const s = StyleSheet.create({
   link: {color: theme.accent, fontSize: 13, fontWeight: '700'},
   editRow: {flexDirection: 'row', alignItems: 'center', gap: 6, padding: 10, borderRadius: 12, backgroundColor: theme.surface2, borderWidth: 1, borderColor: 'transparent'},
   previewBar: {flexDirection: 'row', alignItems: 'center', gap: 10, padding: 14, paddingBottom: 28, backgroundColor: theme.surface},
-  toast: {position: 'absolute', bottom: 330, alignSelf: 'center', backgroundColor: 'rgba(20,20,22,0.95)', paddingHorizontal: 14, paddingVertical: 9, borderRadius: 18},
-  toastText: {color: theme.text, fontSize: 13, fontWeight: '700'},
 });

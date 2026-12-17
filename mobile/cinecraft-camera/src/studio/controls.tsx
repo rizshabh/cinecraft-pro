@@ -35,7 +35,7 @@ export function Slider({label, value, min = -1, max = 1, def = 0, step = 0, form
   const lastTap = useRef(0);
   const cb = useRef({onChange, onEnd, w, min, max, step}); cb.current = {onChange, onEnd, w, min, max, step};
   const pan = useMemo(() => PanResponder.create({
-    onStartShouldSetPanResponder: () => true,
+    // Only a sideways drag belongs to the slider: an up / down drag that starts here must scroll the panel.
     onMoveShouldSetPanResponder: (_e, g) => Math.abs(g.dx) > 3 && Math.abs(g.dx) > Math.abs(g.dy),
     onPanResponderTerminationRequest: () => false,
     onPanResponderGrant: () => { start.current = live.current; },
@@ -51,17 +51,23 @@ export function Slider({label, value, min = -1, max = 1, def = 0, step = 0, form
   const frac = (value - min) / (max - min);
   const zero = (clamp(def, min, max) - min) / (max - min);
   const changed = Math.abs(value - def) > 1e-4;
-  const txt = format ? format(value) : (value > 0 && min < 0 ? '+' : '') + (Math.abs(max - min) > 10 ? value.toFixed(0) : (value * 100).toFixed(0));
+  const show = (v: number) => (format ? format(v) : (v > 0 && min < 0 ? '+' : '') + (Math.abs(max - min) > 10 ? v.toFixed(0) : (v * 100).toFixed(0)));
+  const txt = show(value);
+  // reserve room for the longest value, so the track does not change length during a drag
+  const valueW = Math.max(42, 8 * Math.max(show(min).length, show(max).length, show(def).length));
+  const nudge = (dir: 1 | -1) => { onChange(clamp(value + dir * (step || (max - min) / 20), min, max)); onEnd?.(); };
   return (
     <View style={s.sliderRow}>
       {label !== '' && <Pressable onPress={() => {
         const now = Date.now();
         if (now - lastTap.current < 300) { onChange(def); onEnd?.(); }
         lastTap.current = now;
-      }} hitSlop={6} style={s.sliderLabelBox}>
-        <Text style={[s.sliderLabel, changed && {color: theme.text}]} numberOfLines={1}>{label}</Text>
+      }} hitSlop={6} style={s.sliderLabelBox} accessibilityRole="button" accessibilityLabel={label} accessibilityHint="Double-tap quickly to reset">
+        <Text style={[s.sliderLabel, changed && {color: theme.text}]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>{label}</Text>
       </Pressable>}
-      <View style={s.sliderTrackBox} onLayout={(e: LayoutChangeEvent) => setW(Math.max(1, e.nativeEvent.layout.width))} {...pan.panHandlers}>
+      <View style={s.sliderTrackBox} onLayout={(e: LayoutChangeEvent) => setW(Math.max(1, e.nativeEvent.layout.width))} {...pan.panHandlers}
+        accessible accessibilityRole="adjustable" accessibilityLabel={label || 'Position'} accessibilityValue={{text: txt || `${Math.round(frac * 100)}%`}}
+        accessibilityActions={[{name: 'increment'}, {name: 'decrement'}]} onAccessibilityAction={e => nudge(e.nativeEvent.actionName === 'increment' ? 1 : -1)}>
         {grad && grad.length > 1 ? (
           <Svg width="100%" height={6} style={s.sliderGrad}>
             <Defs>
@@ -80,8 +86,11 @@ export function Slider({label, value, min = -1, max = 1, def = 0, step = 0, form
         )}
         <View style={[s.sliderZero, {left: `${zero * 100}%`}]} />
         <View style={[s.sliderKnob, {left: `${frac * 100}%`}, changed && {borderColor: accent ?? theme.primary, borderWidth: 3}]} />
+        {/* Holds the touch until its direction is known, without blocking the panel's scrolling. Needed because a Modal claims
+            every touch nobody else does, and then the slider above is never asked about the move. */}
+        <View style={StyleSheet.absoluteFill} onStartShouldSetResponder={() => true} onResponderTerminationRequest={() => true} />
       </View>
-      {txt !== '' && <Text style={[s.sliderValue, changed && {color: '#FFFFFF'}]}>{txt}</Text>}
+      {txt !== '' && <Text numberOfLines={1} style={[s.sliderValue, {width: valueW}, changed && {color: '#FFFFFF'}]}>{txt}</Text>}
     </View>
   );
 }
@@ -386,7 +395,7 @@ export function Histogram({data}: {data: {r: number[]; g: number[]; b: number[];
 
 const s = StyleSheet.create({
   sliderRow: {flexDirection: 'row', alignItems: 'center', height: 40, gap: 10},
-  sliderLabelBox: {width: 86},
+  sliderLabelBox: {width: 96},
   sliderLabel: {color: theme.textDim, fontSize: 12, fontWeight: '700'},
   sliderTrackBox: {flex: 1, height: 40, justifyContent: 'center'},
   sliderTrack: {height: 4, borderRadius: 2, backgroundColor: theme.surface3},
@@ -395,7 +404,7 @@ const s = StyleSheet.create({
   sliderZero: {position: 'absolute', width: 2, height: 9, marginLeft: -1, backgroundColor: theme.lineStrong},
   sliderKnob: {position: 'absolute', width: 20, height: 20, borderRadius: 10, marginLeft: -10, backgroundColor: '#fff',
     borderWidth: 2, borderColor: 'rgba(0,0,0,0.6)', elevation: 3},
-  sliderValue: {width: 42, textAlign: 'right', color: theme.textDim, fontSize: 12, fontWeight: '700', fontVariant: ['tabular-nums']},
+  sliderValue: {textAlign: 'right', color: theme.textDim, fontSize: 12, fontWeight: '700', fontVariant: ['tabular-nums']},
   curveBox: {height: 200, backgroundColor: theme.surface2, borderRadius: 10, overflow: 'hidden', borderWidth: StyleSheet.hairlineWidth, borderColor: theme.lineStrong},
   grid: {position: 'absolute', backgroundColor: theme.line},
   diag: {position: 'absolute', left: 0, bottom: 0, height: StyleSheet.hairlineWidth, backgroundColor: theme.lineStrong, transformOrigin: 'left center' as any},

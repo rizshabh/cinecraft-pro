@@ -32,6 +32,21 @@ class StudioModule(private val ctx: ReactApplicationContext) : ReactContextBaseJ
     for (i in 0 until a.length()) out.pushMap(entryMap(a.getJSONObject(i)))
   }
 
+  /** The full editor needs its engine in the build, Android 8 and a 64-bit process. */
+  private fun hasFullEditor() = app.concat.editor.BuildConfig.ENGINE_BINDINGS &&
+    android.os.Build.VERSION.SDK_INT >= 26 && android.os.Process.is64Bit()
+
+  @ReactMethod fun fullEditorAvailable(promise: Promise) = promise.resolve(hasFullEditor())
+
+  @ReactMethod fun openFullEditor(promise: Promise) {
+    val from = currentActivity
+    if (!hasFullEditor() || from == null) { promise.reject("EDITOR", "The full editor is not available on this phone."); return }
+    from.runOnUiThread {
+      runCatching { from.startActivity(android.content.Intent(from, app.concat.editor.MainActivity::class.java)) }
+        .onSuccess { promise.resolve(true) }.onFailure { promise.reject("EDITOR", it) }
+    }
+  }
+
   @ReactMethod fun lutList(promise: Promise) { exec.execute { runCatching { promise.resolve(jsonToArray(LutLibrary.list(ctx))) }.onFailure { promise.reject("LUT_ERROR", it) } } }
 
   @ReactMethod fun lutImport(uri: String, name: String?, promise: Promise) {

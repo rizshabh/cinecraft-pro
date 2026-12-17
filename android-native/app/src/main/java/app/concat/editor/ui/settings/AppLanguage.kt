@@ -53,6 +53,11 @@ object AppLanguage {
         return base.createConfigurationContext(config)
     }
 
+    /** The pick, if there is one, over the context of an app that never called [wrap]. */
+    fun restore(app: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU && chosenLocales(app) != null) apply(app)
+    }
+
     /** Lays the pick over the app's own context, whose resources were made before it. */
     @Suppress("DEPRECATION")
     private fun apply(app: Context) {

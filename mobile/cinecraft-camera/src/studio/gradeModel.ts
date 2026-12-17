@@ -284,7 +284,7 @@ const TOOL_RESET: Partial<Record<ToolId, (g: Grade, d: Grade) => Grade>> = {
   foliage: (g, d) => ({...g, foliage: d.foliage}),
   frame: g => ({...g, fx: {...g.fx, frame: 0}}),
   print: (g, d) => ({...g, print: d.print}),
-  grain: g => ({...g, fx: {...g.fx, grain: 0, weave: 0}}),
+  grain: g => ({...g, fx: {...g.fx, grain: 0, weave: 0, jitter: 0}}),
   halation: g => ({...g, fx: {...g.fx, halation: 0, bloom: 0}}),
   lens: g => ({...g, fx: {...g.fx, ca: 0, distort: 0}}),
   glow: g => ({...g, fx: {...g.fx, glow: 0, soft: 0, mist: 0}}),
@@ -294,6 +294,11 @@ const TOOL_RESET: Partial<Record<ToolId, (g: Grade, d: Grade) => Grade>> = {
   stab: g => ({...g, fx: {...g.fx, stab: 0}}),
 };
 export const canSwitchOff = (t: ToolId) => !!TOOL_RESET[t];
+/** Puts one tool back to its defaults (and switches it on again); everything else in the grade stays. */
+export function resetTool(g: Grade, t: ToolId): Grade {
+  const f = TOOL_RESET[t];
+  return f ? {...f(g, cloneGrade(DEFAULT_GRADE)), off: g.off.filter(x => x !== t)} : g;
+}
 /** The grade as the engine should see it: tools that are switched off are reset. */
 export type FilmBuild = {on: boolean; stock: string; format: string; print: string; light: string; filter: string; amount: number; texture: boolean};
 

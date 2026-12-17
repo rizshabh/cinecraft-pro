@@ -25,7 +25,7 @@ object Smoke {
     private var ran = false
 
     /** Once a process, from the activity's first start. */
-    fun run(app: ConcatApplication) {
+    fun run(app: ConcatProcess) {
         if (!BuildConfig.SMOKE || ran) return
         ran = true
         // Asking for the files folder makes it, which the script waits for.

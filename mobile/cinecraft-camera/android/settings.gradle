@@ -9,4 +9,6 @@ extensions.configure(com.facebook.react.ReactSettingsExtension) { ex ->
 }
 rootProject.name = 'CineCraftPro'
 include ':app'
+// The full editor: android-native/ built as a library.
+include ':editor'
 includeBuild('../node_modules/@react-native/gradle-plugin')

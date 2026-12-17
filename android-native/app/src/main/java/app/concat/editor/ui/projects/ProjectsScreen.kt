@@ -259,6 +259,8 @@ class ProjectsViewModel(application: Application) : AndroidViewModel(application
 fun ProjectsScreen(
     onOpen: (path: String, tool: String?) -> Unit,
     onSettings: () -> Unit = {},
+    /** Leaves the editor, when it was opened from inside another app. */
+    onBack: (() -> Unit)? = null,
     model: ProjectsViewModel = viewModel(),
 ) {
     val ui by model.ui.collectAsStateWithLifecycle()
@@ -281,6 +283,7 @@ fun ProjectsScreen(
         item(span = { GridItemSpan(maxLineSpan) }) {
             Column {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (onBack != null) IconAction(ConcatIcons.ChevronLeft, stringResource(R.string.phoneCommon_back), onBack)
                     Text("Concat", style = ConcatType.display, color = ConcatColors.fg, modifier = Modifier.weight(1f))
                     IconAction(ConcatIcons.Settings, stringResource(R.string.common_settings), onSettings)
                 }

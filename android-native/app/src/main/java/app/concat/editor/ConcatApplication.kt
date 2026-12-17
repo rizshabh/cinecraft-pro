@@ -5,6 +5,7 @@ package app.concat.editor
 
 import android.app.Application
 import android.content.Context
+import android.content.ContextWrapper
 import app.concat.editor.api.ConcatApi
 import app.concat.editor.engine.EngineBridge
 import app.concat.editor.engine.EngineFactory
@@ -17,10 +18,17 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 
-/** One editor per process: the API, and the export that outlives any screen. */
+/** The app when the editor is all of it. Inside another app, that app's own class takes its place. */
 class ConcatApplication : Application() {
     override fun attachBaseContext(base: Context) = super.attachBaseContext(AppLanguage.wrap(base))
+}
 
+/**
+ * One editor per process: the API, and the export that outlives any screen.
+ * It hangs off whatever Application the process has, so the same editor runs
+ * as an app of its own and as a module inside CineCraft Pro.
+ */
+class ConcatProcess private constructor(app: Application) : ContextWrapper(app) {
     /** Work that belongs to the process, not to a screen: an export, a save on the way out. */
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -44,6 +52,19 @@ class ConcatApplication : Application() {
 
     /** Where picked files are copied: the engine reads paths, not content URIs. */
     val mediaDir: File get() = File(filesDir, "media").apply { mkdirs() }
+
+    companion object {
+        @Volatile private var instance: ConcatProcess? = null
+
+        fun of(context: Context): ConcatProcess = instance ?: synchronized(this) {
+            instance ?: run {
+                val app = context.applicationContext as Application
+                // A host app did not wrap its context in the picked language.
+                if (app !is ConcatApplication) AppLanguage.restore(app)
+                ConcatProcess(app).also { instance = it }
+            }
+        }
+    }
 }
 
-val Context.concat: ConcatApplication get() = applicationContext as ConcatApplication
+val Context.concat: ConcatProcess get() = ConcatProcess.of(this)

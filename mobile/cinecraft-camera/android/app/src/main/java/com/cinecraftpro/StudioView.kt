@@ -114,7 +114,7 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
         imageAspect = bmp.width.toFloat() / bmp.height
         subjectSource = Bitmap.createScaledBitmap(bmp, maxOf(1, bmp.width / 2), maxOf(1, bmp.height / 2), true)
         lastMaskKeys = emptyList()  // re-rasterise masks for the new image
-        gl.queueEvent { renderer.setImage(bmp) }
+        gl.queueEvent { renderer.whenReady { renderer.setImage(bmp) } }
         rebake()
         gl.requestRender()
         main.post { emit("CineStudioInfo", Arguments.createMap().apply { putInt("width", bmp.width); putInt("height", bmp.height); putBoolean("isVideo", false) }) }
@@ -134,9 +134,11 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
       subjectSource = null; lastMaskKeys = emptyList(); subjectMap = null; frameMap = null
       rebake()
       gl.queueEvent {
-        val st = renderer.prepareVideo(if (dh > 0) dw.toFloat() / dh else 16f / 9f)
-        st.setOnFrameAvailableListener { gl.requestRender() }
-        main.post { startPlayer(u, Surface(st)) }
+        renderer.whenReady {
+          val st = renderer.prepareVideo(if (dh > 0) dw.toFloat() / dh else 16f / 9f)
+          st.setOnFrameAvailableListener { gl.requestRender() }
+          main.post { startPlayer(u, Surface(st)) }
+        }
       }
     }
   }
@@ -324,12 +326,24 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
     private var seed = 0f
     private var lastScope = 0L
 
+    /** True once the GL context exists. Only touched on the GL thread. */
+    private var ready = false
+    private var waiting: (() -> Unit)? = null
+    /**
+     * GLSurfaceView runs queued events even before the context exists, where every GL call is silently ignored: a photo that
+     * decoded quickly was lost and the preview stayed black. Holds the newest source until the surface is created.
+     */
+    fun whenReady(block: () -> Unit) { if (ready) block() else waiting = block }
+
+    /** The photo on screen, kept so a recreated GL surface gets it back. */
+    private var image: Bitmap? = null
+
     fun setImage(bmp: Bitmap) {
+      if (image !== bmp) { image?.recycle(); image = bmp }
       if (tex2d == 0) tex2d = genTex(GLES20.GL_TEXTURE_2D)
       GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex2d)
       GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0)
       contentAspect = bmp.width.toFloat() / bmp.height
-      bmp.recycle()
       useOes = false
       // Bitmap row 0 is the top → flip v.
       android.opengl.Matrix.setIdentityM(texMatrix, 0)
@@ -403,6 +417,10 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
         for (bb in 0 until n) for (g in 0 until n) for (r in 0 until n) { id.putShort(if (r == 1) one else zero); id.putShort(if (g == 1) one else zero); id.putShort(if (bb == 1) one else zero) }
         id.position(0); setLut(id, n); lastLut = null
       }
+      ready = true
+      tex2d = 0
+      val next = waiting; waiting = null
+      if (next != null) next() else if (!useOes) image?.let { setImage(it) }
     }
 
     override fun onSurfaceChanged(unused: GL10?, width: Int, height: Int) { vw = width; vh = height }
@@ -503,6 +521,8 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
     }
 
     fun releaseGl() {
+      waiting = null
+      image?.recycle(); image = null
       st?.release(); st = null
       val t = (intArrayOf(tex2d, texOes, texLut) + maskTex).filter { it != 0 }.toIntArray()
       if (t.isNotEmpty()) GLES20.glDeleteTextures(t.size, t, 0)

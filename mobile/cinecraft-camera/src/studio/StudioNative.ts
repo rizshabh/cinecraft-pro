@@ -12,6 +12,9 @@ export type ThumbVariant = {key: string; lut?: string | null; lut2?: string; gra
 export interface LibraryLut {id: string; name: string; size: number; source: string; created: number}
 
 interface StudioModule {
+  /** Android only: the Concat editor built into the app. */
+  fullEditorAvailable?(): Promise<boolean>;
+  openFullEditor?(): Promise<boolean>;
   lutList(): Promise<LibraryLut[]>;
   lutImport(uri: string, name: string | null): Promise<LibraryLut>;
   lutDelete(id: string): Promise<boolean>;
@@ -43,6 +46,12 @@ const need = (): StudioModule => {
 };
 
 export const Studio = {
+  fullEditorAvailable: async (): Promise<boolean> => (await M?.fullEditorAvailable?.()) ?? false,
+  openFullEditor: async (): Promise<void> => {
+    const open = need().openFullEditor;
+    if (!open) throw new Error('The full editor is not available in this build.');
+    await open();
+  },
   lutList: () => need().lutList(),
   lutImport: (uri: string, name: string | null) => need().lutImport(uri, name),
   lutDelete: (id: string) => need().lutDelete(id),

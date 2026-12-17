@@ -16,11 +16,12 @@ import {HdrImage, Studio, StudioPreview, type LibraryLut, type MediaProbe, type 
 import {sampleImageUri, usePreviews} from './samplePreviews';
 import {
   BUILTIN_LOOKS, canSwitchOff, COMP_LABEL, DEFAULT_GRADE, effectiveGrade, FILM_PRESETS, withLook, HSL_BANDS, INPUTS, MAX_MASKS, TOOL_GROUPS, cloneGrade, gradeJson, lutPayload,
-  newComp, newImageComp, newMask, normalizeGrade, TOOL_INFO, type CompKind, type CompMode, type Grade, type LutRef, type Mask, type MaskComp, type ToolId,
+  newComp, newImageComp, newMask, normalizeGrade, resetTool, TOOL_INFO, type CompKind, type CompMode, type Grade, type LutRef, type Mask, type MaskComp, type ToolId,
 } from './gradeModel';
 import {BrushPainter, ColorWheel, CompHandles, CurveEditor, Histogram, Slider} from './controls';
 import {Icon, type IconName} from '../components/Icon';
 import {FilmBuilderPanel, RangesPanel, WheelNumbers} from './MorePanels';
+import {ConfirmBtn, IconBtn, Toast, TOP_INSET, usePanelHeight, useToast} from './studioUi';
 import {
   addCurvePoint, compArea, CropPanel, CurveHandles, Guides, LevelDrawer, HistorySheet, LogWheelsPanel, PrintPanel, RemapPanel, RetroPanel, ScopeBox, SkinPanel,
   StabPanel, TonePanel, VcrOverlay, ZonesPanel, type Guide, type ScopeMode,
@@ -33,7 +34,8 @@ const EXPORT_KEY = 'cinecraft.studio.export.v1';
 type SavedLook = {id: string; name: string; grade: Grade};
 /** Batch group: several photos / videos that share one look. Editing the group re-grades every member. */
 type GradeGroup = {id: string; name: string; uris: string[]; grade: Grade};
-type Media = {uri: string; isVideo: boolean; name: string};
+/** `start`: open with this grade (trying a look on the sample photo) instead of the saved one. */
+type Media = {uri: string; isVideo: boolean; name: string; start?: Grade};
 
 const fmtTime = (ms: number) => { const t = Math.max(0, Math.round(ms / 1000)); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`; };
 /** Tracked mask offset at `ms` ([ms, dx, dy, …], fractions of the frame), linearly interpolated like the renderer. */
@@ -109,7 +111,7 @@ export function LutStudio({visible, onClose, initial}: {visible: boolean; onClos
         {timeline ? (
           <TimelineEditor onClose={() => setTimeline(false)} looks={looks} projects={projects} />
         ) : media ? (
-          <Editor key={group ? `g:${group.id}` : media.uri} media={media} initialGrade={group ? group.grade : projects[media.uri]}
+          <Editor key={group ? `g:${group.id}` : media.uri} media={media} initialGrade={group ? group.grade : media.start ?? projects[media.uri]}
             library={library} looks={looks} groupLabel={group ? `${group.name} · ${group.uris.length}` : undefined}
             onLibraryChanged={reloadLibrary} onLooksChanged={saveLooks}
             onSave={g => (group ? saveGroupGrade(group.id, g) : saveProject(media.uri, g))}
@@ -137,7 +139,7 @@ function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLo
   const [items, setItems] = useState<CapturedMedia[] | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [batchOpen, setBatchOpen] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, flash] = useToast();
   const [confirmDel, setConfirmDel] = useState<LibraryLut | null>(null);
   const [groupSheet, setGroupSheet] = useState<GradeGroup | null>(null);
   // LUT library previews: every LUT, saved look, built-in look and film preset on the sample photo.
@@ -148,13 +150,17 @@ function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLo
     ...FILM_PRESETS.map(p => ({key: `p:${p.id}`, grade: gradeJson(p.apply(cloneGrade(DEFAULT_GRADE)))})),
   ], [library, looks]);
   const libThumbs = usePreviews(libVariants, `lib:${library.map(l => l.id).join(',')}|${looks.map(l => l.id).join(',')}`, {enabled: tab === 'luts'});
-  const trySample = useCallback(() => {
-    sampleImageUri().then(uri => uri && onOpen({uri, isVideo: false, name: 'Sample photo'}));
-  }, [onOpen]);
+  /** Opens the sample photo, with `start` already applied when a look was tapped. */
+  const trySample = useCallback((start?: Grade) => {
+    sampleImageUri().then(uri => (uri ? onOpen({uri, isVideo: false, name: 'Sample photo', start}) : flash('The sample photo is not available')));
+  }, [onOpen, flash]);
   const [batchItems, setBatchItems] = useState<CapturedMedia[] | null>(null);
-  const flash = (m: string) => { setToast(m); setTimeout(() => setToast(null), 2400); };
 
   useEffect(() => { CameraAPI.listCapturedMedia().then(setItems).catch(() => setItems([])); }, []);
+
+  const [fullEditor, setFullEditor] = useState(false);
+  useEffect(() => { Studio.fullEditorAvailable().then(setFullEditor).catch(() => {}); }, []);
+  const openFullEditor = () => { Studio.openFullEditor().catch(e => flash(e?.message ?? 'The full editor did not open')); };
 
   const openFromPhone = async () => {
     const r = await launchImageLibrary({mediaType: 'mixed', selectionLimit: 1, includeExtra: false}).catch(() => null);
@@ -238,9 +244,22 @@ function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLo
           <Text style={st.title}>LUT Studio</Text>
           <Text style={st.subtitle} numberOfLines={1}>Grade photos & videos</Text>
         </View>
-        <Btn label="Edit video" onPress={onTimeline} />
-        <Btn label="Open file" onPress={openFromPhone} />
       </View>
+      <View style={st.startRow}>
+        <StartCard icon="images" title="Grade" note="Open a photo or video" primary onPress={openFromPhone} />
+        <StartCard icon="clapperboard" title="Edit video" note="Clips, titles, music" onPress={onTimeline} />
+      </View>
+      {fullEditor && (
+        <Pressable onPress={openFullEditor} accessibilityRole="button" accessibilityLabel="Full editor: layers, effects, transitions, captions"
+          style={({pressed}) => [st.fullEditor, pressed && {opacity: 0.8}]}>
+          <Icon name="layers" size={22} color={theme.accent} stroke={2.1} />
+          <View style={{flex: 1}}>
+            <Text style={st.fullEditorTitle}>Full editor</Text>
+            <Text style={st.startNote} numberOfLines={1}>Layers, effects, transitions, captions</Text>
+          </View>
+          <Icon name="chevron-right" size={18} color={theme.textDim} />
+        </Pressable>
+      )}
       <View style={{paddingHorizontal: 12, paddingBottom: 8, flexDirection: 'row'}}>
         <Segmented grow value={tab} onChange={setTab} options={[{value: 'projects', label: 'Projects'}, {value: 'luts', label: `LUTs  ${library.length}`}]} />
       </View>
@@ -262,16 +281,23 @@ function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLo
                   ))}
                 </ScrollView>
               </>}
-              <Text style={st.hint}>Tap to grade · long-press to select several for a group or batch export</Text>
+              {items.length > 0 && <Text style={st.hint}>Tap to grade · long-press to select several for a group or batch export</Text>}
             </View>}
-            ListEmptyComponent={<Text style={st.empty}>No captures yet. Use "Open file" to grade anything from your phone.</Text>}
+            ListEmptyComponent={<View style={st.emptyBox}>
+              <View style={st.emptyIcon}><Icon name="film" size={26} color={theme.accent} /></View>
+              <Text style={st.emptyTitle}>Your captures show up here</Text>
+              <Text style={st.emptyText}>Shoot something with the camera, open a file from your phone, or explore the tools on a sample photo.</Text>
+              <Btn label="Try the sample photo" onPress={() => trySample()} />
+            </View>}
             renderItem={({item}) => {
               const sel = selected.includes(item.uri);
               return (
                 <Pressable style={{width: tile, height: tile, padding: 2}} delayLongPress={300}
                   onPress={() => (selected.length ? setSelected(s => (sel ? s.filter(x => x !== item.uri) : [...s, item.uri]))
                     : onOpen({uri: item.uri, isVideo: item.isVideo, name: item.name}))}
-                  onLongPress={() => setSelected(s => (sel ? s : [...s, item.uri]))}>
+                  onLongPress={() => setSelected(s => (sel ? s : [...s, item.uri]))}
+                  accessibilityRole="button" accessibilityState={{selected: sel}}
+                  accessibilityLabel={`${item.isVideo ? 'Video' : 'Photo'} ${item.name}${projects[item.uri] ? ', graded' : ''}`}>
                   <ProjectThumb item={item} edited={!!projects[item.uri]} selected={sel} />
                 </Pressable>
               );
@@ -294,7 +320,8 @@ function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLo
                 <Text style={st.lutName} numberOfLines={1}>{l.name}</Text>
                 <Text style={st.lutMeta}>{l.size}×{l.size}×{l.size}</Text>
               </View>
-              <Btn variant="danger" label="Delete" onPress={() => setConfirmDel(l)} />
+              <Btn label="Try" onPress={() => trySample({...cloneGrade(DEFAULT_GRADE), lut: {kind: 'file', id: l.id, name: l.name, intensity: 1}})} />
+              <IconBtn icon="trash-2" label={`Delete ${l.name}`} onPress={() => setConfirmDel(l)} />
             </View>
           ))}
           <Text style={[ui.section, {marginTop: 10}]}>MY LOOKS</Text>
@@ -304,8 +331,8 @@ function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLo
               <View style={st.lutThumb}>{libThumbs[`l:${l.id}`] && <Image source={{uri: libThumbs[`l:${l.id}`]}} style={StyleSheet.absoluteFill} fadeDuration={0} />}</View>
               <View style={[st.lutBadge, {backgroundColor: theme.accent + '30'}]}><Text style={[st.lutBadgeText, {color: theme.accent}]}>LOOK</Text></View>
               <Text style={[st.lutName, {flex: 1}]} numberOfLines={1}>{l.name}</Text>
-              <Btn label="Export .cube" onPress={() => Studio.exportCube(gradeJson(l.grade), l.name).then(p => flash(`Saved to ${p}`)).catch(e => flash(e?.message ?? 'Failed'))} />
-              <Btn variant="danger" label="Delete" onPress={() => onLooksChanged(looks.filter(x => x.id !== l.id))} />
+              <Btn label=".cube" onPress={() => Studio.exportCube(gradeJson(l.grade), l.name).then(p => flash(`Saved to ${p}`)).catch(e => flash(e?.message ?? 'Failed'))} />
+              <ConfirmBtn label="Delete" onConfirm={() => { onLooksChanged(looks.filter(x => x.id !== l.id)); flash(`Deleted ${l.name}`); }} />
             </View>
           ))}
           <Text style={[ui.section, {marginTop: 10}]}>BACKUP</Text>
@@ -318,19 +345,19 @@ function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLo
           <Text style={st.emptySmall}>{BUILTIN_LOOKS.length} looks, {FILM_PRESETS.length} film presets and {INPUTS.length - 1} LOG → Rec.709 transforms are built in. Shown on a sample photo; tap one to try it.</Text>
           <View style={st.presetGrid}>
             {BUILTIN_LOOKS.map(b => (
-              <Pressable key={b.id} style={st.sampleCard} onPress={trySample} accessibilityRole="button" accessibilityLabel={`${b.name}: try on the sample photo`}>
+              <Pressable key={b.id} style={st.sampleCard} onPress={() => trySample({...cloneGrade(DEFAULT_GRADE), lut: {kind: 'builtin', id: b.id, name: b.name, intensity: 1}})} accessibilityRole="button" accessibilityLabel={`${b.name}: try on the sample photo`}>
                 <View style={st.presetImg}>{libThumbs[`b:${b.id}`] ? <Image source={{uri: libThumbs[`b:${b.id}`]}} style={StyleSheet.absoluteFill} fadeDuration={0} /> : <ActivityIndicator color={theme.textFaint} />}</View>
                 <Text style={st.presetName} numberOfLines={1}>{b.name}</Text>
               </Pressable>
             ))}
             {FILM_PRESETS.map(p => (
-              <Pressable key={p.id} style={st.sampleCard} onPress={trySample} accessibilityRole="button" accessibilityLabel={`${p.name}: try on the sample photo`}>
+              <Pressable key={p.id} style={st.sampleCard} onPress={() => trySample({...cloneGrade(DEFAULT_GRADE), look: {id: p.id, amount: 1}})} accessibilityRole="button" accessibilityLabel={`${p.name}: try on the sample photo`}>
                 <View style={st.presetImg}>{libThumbs[`p:${p.id}`] ? <Image source={{uri: libThumbs[`p:${p.id}`]}} style={StyleSheet.absoluteFill} fadeDuration={0} /> : <ActivityIndicator color={theme.textFaint} />}</View>
                 <Text style={st.presetName} numberOfLines={1}>{p.name}</Text>
               </Pressable>
             ))}
           </View>
-          <Btn label="Open the sample photo in the editor" onPress={trySample} />
+          <Btn label="Open the sample photo ungraded" onPress={() => trySample()} />
         </ScrollView>
       )}
 
@@ -356,7 +383,7 @@ function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLo
               saveGroups(gs => gs.map(x => (x.id === id ? {...x, uris: [...new Set([...x.uris, ...selected])]} : x)));
               setSelected([]); setGroupSheet(null); flash('Added to group');
             }} />
-            <Btn variant="danger" label="Ungroup" onPress={() => { const id = groupSheet.id; saveGroups(gs => gs.filter(x => x.id !== id)); setGroupSheet(null); flash('Group removed · each item keeps its grade'); }} />
+            <ConfirmBtn label="Ungroup" onConfirm={() => { const id = groupSheet.id; saveGroups(gs => gs.filter(x => x.id !== id)); setGroupSheet(null); flash('Group removed · each item keeps its grade'); }} />
           </View>
         )}
       </Sheet>
@@ -369,8 +396,21 @@ function Home({onClose, onOpen, projects, library, looks, onLibraryChanged, onLo
           <Btn grow variant="danger" label="Delete" onPress={() => { if (confirmDel) Studio.lutDelete(confirmDel.id).then(onLibraryChanged); setConfirmDel(null); }} />
         </View>
       </Sheet>
-      {toast && <View style={st.toast} pointerEvents="none"><Text style={st.toastText}>{toast}</Text></View>}
+      <Toast message={toast} />
     </View>
+  );
+}
+
+/** Big start action on the studio home screen. */
+function StartCard({icon, title, note, primary, onPress}: {icon: IconName; title: string; note: string; primary?: boolean; onPress: () => void}) {
+  const fg = primary ? theme.onAccent : theme.text;
+  return (
+    <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel={`${title}: ${note}`}
+      style={({pressed}) => [st.startCard, primary && {backgroundColor: theme.accent}, pressed && {opacity: 0.8}]}>
+      <Icon name={icon} size={22} color={primary ? fg : theme.accent} stroke={2.1} />
+      <Text style={[st.startTitle, {color: fg}]} numberOfLines={1}>{title}</Text>
+      <Text style={[st.startNote, primary && {color: fg, opacity: 0.75}]} numberOfLines={1}>{note}</Text>
+    </Pressable>
   );
 }
 
@@ -401,7 +441,7 @@ function BatchSheet({visible, onClose, items, library, looks, projects, onDone}:
   const cancelled = useRef(false);
   const run = async (label: string, gradeFor: (m: CapturedMedia) => Promise<Grade>) => {
     cancelled.current = false;
-    let ok = 0;
+    let ok = 0; let failed = 0;
     for (let i = 0; i < items.length; i++) {
       if (cancelled.current) break;
       const m = items[i];
@@ -410,10 +450,10 @@ function BatchSheet({visible, onClose, items, library, looks, projects, onDone}:
         const g = await gradeFor(m);
         await Studio.exportMedia({uri: m.uri, isVideo: m.isVideo, name: m.name, label, grade: gradeJson(g), bitrateScale: 1});
         ok++;
-      } catch {}
+      } catch { if (!cancelled.current) failed++; }
     }
     setBusy(null);
-    onDone(`Exported ${ok} of ${items.length}`);
+    onDone(`Exported ${ok} of ${items.length}${failed ? ` · ${failed} could not be exported` : cancelled.current ? ' · stopped' : ''}`);
   };
   // LOG clips shot in this app get their own input transform automatically.
   const withAutoInput = async (m: CapturedMedia, g: Grade): Promise<Grade> => {
@@ -456,6 +496,9 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
   const [future, setFuture] = useState<Grade[]>([]);
   const [group, setGroup] = useState('color');
   const [tool, setTool] = useState<ToolId>('light');
+  /** The tool last used in each group, so switching groups brings you back to it. */
+  const lastTool = useRef<Record<string, ToolId>>({});
+  useEffect(() => { lastTool.current[group] = tool; }, [group, tool]);
   const [infoOpen, setInfoOpen] = useState(false);
   const [split, setSplit] = useState(-1);
   const [holdOriginal, setHoldOriginal] = useState(false);
@@ -475,8 +518,7 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
   const [showMask, setShowMask] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [hdrOpen, setHdrOpen] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
-  const flash = useCallback((m: string) => { setToast(m); setTimeout(() => setToast(null), 2400); }, []);
+  const [toast, flash] = useToast();
 
   // LOG clips recorded in this app: preselect their input transform on first open.
   useEffect(() => {
@@ -590,7 +632,7 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
     ...m, comps: m.comps.map((c, k) => (k === Math.min(compSel, m.comps.length - 1) ? fn(c) : c)),
   }))}}));
 
-  const panelH = 290;
+  const panel = usePanelHeight();
   return (
     <View style={{flex: 1}}>
       {/* top bar */}
@@ -664,7 +706,7 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
           <Text style={st.time}>{fmtTime(pos.durationMs)}</Text>
         </> : <View style={{flex: 1}} />}
         <Pressable onPressIn={() => setHoldOriginal(true)} onPressOut={() => setHoldOriginal(false)} accessibilityLabel="Hold to see the original"
-          style={[st.holdBtn, holdOriginal && {backgroundColor: theme.selected, borderColor: theme.selected}]}>
+          style={[st.holdBtn, holdOriginal && {backgroundColor: theme.accent, borderColor: theme.accent}]}>
           <Icon name={holdOriginal ? 'eye-off' : 'eye'} size={15} color={holdOriginal ? '#000' : '#fff'} />
           <Text style={[st.holdText, holdOriginal && {color: '#000'}]}>{holdOriginal ? 'ORIGINAL' : 'HOLD'}</Text>
         </Pressable>
@@ -672,13 +714,15 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
 
       {/* tools */}
       <View style={[st.toolsWrap, full && {display: 'none'}]}>
-        <View style={{paddingHorizontal: 10, paddingTop: 8, flexDirection: 'row'}}>
-          <Segmented grow value={group} onChange={g => { setGroup(g); setTool(TOOL_GROUPS.find(x => x.id === g)!.tools[0].id); }}
+        {panel.grip}
+        <View style={{paddingHorizontal: 10, flexDirection: 'row'}}>
+          <Segmented grow value={group} onChange={g => { setGroup(g); setPainting(false); setTool(lastTool.current[g] ?? TOOL_GROUPS.find(x => x.id === g)!.tools[0].id); }}
             options={TOOL_GROUPS.map(g => ({value: g.id, label: g.label}))} />
         </View>
         <ScrollView key={group} horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={st.toolChips}>
           {TOOL_GROUPS.find(g => g.id === group)!.tools.map(t => (
-            <Pressable key={t.id} onPress={() => { setTool(t.id); setPainting(false); }} style={st.toolTile} accessibilityRole="button" accessibilityLabel={t.label}>
+            <Pressable key={t.id} onPress={() => { setTool(t.id); setPainting(false); }} style={st.toolTile} accessibilityRole="button"
+              accessibilityState={{selected: tool === t.id}} accessibilityLabel={`${t.label}${toolChanged(grade, t.id) ? ', edited' : ''}`}>
               <View style={[st.toolIcon, tool === t.id && st.toolIconOn]}>
                 <Icon name={TOOL_ICONS[t.id]} size={19} stroke={1.9} color={tool === t.id ? theme.accent : theme.textDim} />
                 {toolChanged(grade, t.id) && <View style={[st.changedDot, grade.off.includes(t.id) && st.changedDotOff]} />}
@@ -687,7 +731,7 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
             </Pressable>
           ))}
         </ScrollView>
-        <ScrollView style={{height: panelH}} contentContainerStyle={{paddingHorizontal: 14, paddingBottom: 24}} keyboardShouldPersistTaps="handled">
+        <ScrollView key={tool} style={{height: panel.height}} contentContainerStyle={{paddingHorizontal: 14, paddingBottom: 28}} keyboardShouldPersistTaps="handled">
           <View style={{flexDirection: 'row', alignItems: 'center'}}>
             <Pressable onPress={() => setInfoOpen(true)} hitSlop={6} style={st.infoRow} accessibilityRole="button"
               accessibilityLabel={`About ${toolLabel(tool)}`}>
@@ -695,6 +739,13 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
               <Text style={st.infoRowText}>About {toolLabel(tool)}</Text>
             </Pressable>
             <View style={{flex: 1}} />
+            {canSwitchOff(tool) && toolChanged(grade, tool) && (
+              <Pressable onPress={() => { setPainting(false); apply(g => resetTool(g, tool)); flash(`${toolLabel(tool)} reset`); }} hitSlop={6} style={[st.onOff, {marginRight: 8}]}
+                accessibilityRole="button" accessibilityLabel={`Reset ${toolLabel(tool)}`}>
+                <Icon name="rotate-ccw" size={12} color={theme.textDim} />
+                <Text style={st.onOffText}>RESET</Text>
+              </Pressable>
+            )}
             {canSwitchOff(tool) && (
               <Pressable onPress={() => toggleOff(tool)} hitSlop={6} style={[st.onOff, !grade.off.includes(tool) && st.onOffOn]}
                 accessibilityRole="switch" accessibilityState={{checked: !grade.off.includes(tool)}} accessibilityLabel={`${toolLabel(tool)} on or off`}>
@@ -871,7 +922,8 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
           </>}
           {tool === 'presets' && <LooksPanel media={media} grade={grade} looks={looks} onLooksChanged={onLooksChanged} apply={apply} flash={flash}
             onLibraryChanged={onLibraryChanged} />}
-          <Pressable onPress={() => apply(() => ({...cloneGrade(DEFAULT_GRADE), input: grade.input}))} style={st.resetAll}>
+          <Pressable onPress={() => { apply(g => ({...cloneGrade(DEFAULT_GRADE), input: g.input})); flash('Everything reset · Undo brings it back'); }} style={st.resetAll}
+            accessibilityRole="button" hitSlop={8}>
             <Text style={st.resetAllText}>Reset all (keep input)</Text>
           </Pressable>
         </ScrollView>
@@ -879,7 +931,7 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
 
       <Sheet visible={infoOpen} onClose={() => setInfoOpen(false)} bottomInset={20} title={toolLabel(tool)}
         leading={<View style={st.infoIcon}><Icon name={TOOL_ICONS[tool]} size={18} color={theme.accent} /></View>}>
-        <View style={{paddingHorizontal: 18, gap: 12, paddingBottom: 8}}>
+        <View style={{gap: 12, paddingBottom: 8}}>
           <Text style={st.infoBody}>{TOOL_INFO[tool].what}</Text>
           <View style={st.infoTip}>
             <Icon name="sparkles" size={14} color={theme.accent} />
@@ -891,7 +943,7 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
         onLibraryChanged={onLibraryChanged} frameMs={pos.positionMs} />
       <HistorySheet visible={historyOpen} onClose={() => setHistoryOpen(false)} media={media} past={past} current={grade} onJump={jumpTo} />
       <HdrPreviewModal visible={hdrOpen} onClose={() => setHdrOpen(false)} media={media} grade={grade} frameMs={pos.positionMs} />
-      {toast && <View style={st.toast} pointerEvents="none"><Text style={st.toastText}>{toast}</Text></View>}
+      <Toast message={toast} />
     </View>
   );
 }
@@ -1058,15 +1110,6 @@ function SeparationPanel({grade, live, commit, apply}: {grade: Grade; live: (fn:
       </View>
       <Text style={st.hint}>The target colour stays put. Positive: every other colour moves further from it (clean, graded contrast). Negative: colours wash towards it.</Text>
     </>
-  );
-}
-
-function IconBtn({icon, label, onPress, active, disabled}: {icon: IconName; label: string; onPress: () => void; active?: boolean; disabled?: boolean}) {
-  return (
-    <Pressable onPress={onPress} disabled={disabled} hitSlop={4} accessibilityRole="button" accessibilityLabel={label}
-      style={({pressed}) => [st.iconBtn, active && st.iconBtnOn, disabled && {opacity: 0.3}, pressed && {opacity: 0.7}]}>
-      <Icon name={icon} size={18} color={active ? '#000' : theme.text} stroke={2} />
-    </Pressable>
   );
 }
 
@@ -1726,7 +1769,7 @@ function ExportSheet({visible, onClose, media, grade, flash, onLibraryChanged, f
   };
   return (
     <Sheet visible={visible} onClose={() => { if (progress !== null) Studio.cancelExport().catch(() => {}); onClose(); }} bottomInset={20}
-      title="Export" subtitle="Saves a new copy; the original is never changed.">
+      scroll title="Export" subtitle="Saves a new copy; the original is never changed.">
       {progress !== null ? (
         <View style={{gap: 10, paddingVertical: 6}}>
           <View style={st.progressTrack}><Animated.View style={[st.progressFill, {width: bar.interpolate({inputRange: [0, 1], outputRange: ['0%', '100%']})}]} /></View>
@@ -1814,11 +1857,20 @@ function ExportSheet({visible, onClose, media, grade, flash, onLibraryChanged, f
 
 const st = StyleSheet.create({
   root: {flex: 1, backgroundColor: theme.bg},
-  header: {flexDirection: 'row', alignItems: 'center', gap: 12, paddingTop: 44, paddingHorizontal: 14, paddingBottom: 12},
+  header: {flexDirection: 'row', alignItems: 'center', gap: 12, paddingTop: TOP_INSET + 8, paddingHorizontal: 14, paddingBottom: 12},
+  startRow: {flexDirection: 'row', gap: 10, paddingHorizontal: 14, paddingBottom: 14},
+  startCard: {flex: 1, borderRadius: 16, padding: 14, gap: 3, backgroundColor: theme.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.lineStrong},
+  fullEditor: {flexDirection: 'row', alignItems: 'center', gap: 14, marginHorizontal: 14, marginTop: -4, marginBottom: 14, borderRadius: 16, padding: 14, backgroundColor: theme.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.lineStrong},
+  fullEditorTitle: {color: theme.text, fontSize: 16, fontWeight: '800'},
+  startTitle: {fontSize: 16, fontWeight: '800', marginTop: 8},
+  startNote: {color: theme.textDim, fontSize: 12, fontWeight: '600'},
   title: {color: theme.text, fontSize: 20, fontWeight: '800'},
   subtitle: {color: theme.textDim, fontSize: 12, marginTop: 2},
   hint: {color: theme.textFaint, fontSize: 11.5, lineHeight: 16, marginBottom: 6},
-  empty: {color: theme.textDim, textAlign: 'center', marginTop: 50, paddingHorizontal: 30},
+  emptyBox: {alignItems: 'center', gap: 10, paddingTop: 44, paddingHorizontal: 30},
+  emptyIcon: {width: 60, height: 60, borderRadius: 20, backgroundColor: theme.accentSoft, alignItems: 'center', justifyContent: 'center'},
+  emptyTitle: {color: theme.text, fontSize: 16, fontWeight: '800'},
+  emptyText: {color: theme.textDim, fontSize: 13, lineHeight: 19, textAlign: 'center', marginBottom: 6},
   emptySmall: {color: theme.textFaint, fontSize: 12},
   thumb: {flex: 1, borderRadius: 6, overflow: 'hidden', backgroundColor: theme.surface2, alignItems: 'center', justifyContent: 'center'},
   badge: {position: 'absolute', left: 4, bottom: 4, backgroundColor: 'rgba(0,0,0,0.65)', borderRadius: 4, paddingHorizontal: 5, paddingVertical: 1},
@@ -1838,12 +1890,7 @@ const st = StyleSheet.create({
   batchBar: {position: 'absolute', left: 12, right: 12, bottom: 24, ...ui.panel, flexDirection: 'row', alignItems: 'center', gap: 8},
   batchText: {flex: 1, color: theme.text, fontWeight: '800'},
   actions: {flexDirection: 'row', alignItems: 'center', gap: 10},
-  toast: {position: 'absolute', alignSelf: 'center', top: 110, backgroundColor: 'rgba(14,14,16,0.95)', borderRadius: 12,
-    paddingHorizontal: 14, paddingVertical: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.lineStrong, maxWidth: '90%'},
-  toastText: {color: theme.text, fontSize: 13, fontWeight: '700', textAlign: 'center'},
-  editorTop: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingTop: 40, paddingHorizontal: 10, paddingBottom: 8, backgroundColor: theme.bg},
-  iconBtn: {width: 38, height: 38, borderRadius: 12, backgroundColor: theme.surface3, alignItems: 'center', justifyContent: 'center'},
-  iconBtnOn: {backgroundColor: theme.accent},
+  editorTop: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingTop: TOP_INSET + 6, paddingHorizontal: 10, paddingBottom: 8, backgroundColor: theme.bg},
   fullBtn: {position: 'absolute', width: 34, height: 34, borderRadius: 17, backgroundColor: 'rgba(0,0,0,0.55)', alignItems: 'center', justifyContent: 'center'},
   exportBtn: {flexDirection: 'row', alignItems: 'center', gap: 6, height: 38, paddingHorizontal: 12, borderRadius: 12, backgroundColor: theme.primary},
   exportText: {color: theme.onAccent, fontSize: 14, fontWeight: '800'},
@@ -1898,7 +1945,7 @@ const st = StyleSheet.create({
     borderTopColor: 'transparent', borderBottomColor: 'transparent', borderLeftColor: '#fff'},
   time: {color: theme.textDim, fontSize: 11, fontWeight: '700', fontVariant: ['tabular-nums'], width: 36, textAlign: 'center'},
   toolsWrap: {backgroundColor: theme.surface, borderTopLeftRadius: 16, borderTopRightRadius: 16, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.lineStrong},
-  toolChips: {gap: 4, paddingHorizontal: 8, paddingTop: 10, paddingBottom: 6},
+  toolChips: {gap: 4, paddingHorizontal: 8, paddingTop: 8, paddingBottom: 6},
   toolChip: {paddingHorizontal: 12, paddingVertical: 7, borderRadius: 16, backgroundColor: theme.surface3},
   toolChipOn: {backgroundColor: theme.accent},
   toolChipText: {color: theme.textDim, fontSize: 12, fontWeight: '700'},
@@ -1931,7 +1978,7 @@ const st = StyleSheet.create({
   mixMoved: {position: 'absolute', top: 4, right: 6, width: 6, height: 6, borderRadius: 3, backgroundColor: theme.accent},
   grainChip: {paddingHorizontal: 12, paddingVertical: 7, borderRadius: 16, backgroundColor: theme.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.lineStrong},
   grainChipText: {color: theme.text, fontSize: 12, fontWeight: '700'},
-  hdrBar: {position: 'absolute', left: 0, right: 0, top: 0, paddingTop: 44, paddingHorizontal: 14, paddingBottom: 10, flexDirection: 'row',
+  hdrBar: {position: 'absolute', left: 0, right: 0, top: 0, paddingTop: TOP_INSET + 8, paddingHorizontal: 14, paddingBottom: 10, flexDirection: 'row',
     alignItems: 'center', gap: 10, backgroundColor: 'rgba(0,0,0,0.55)'},
   hdrBadge: {color: '#000', backgroundColor: theme.accent, fontWeight: '900', fontSize: 11, paddingHorizontal: 7, paddingVertical: 3, borderRadius: 5, overflow: 'hidden'},
   presetImg: {width: '100%', aspectRatio: 1.25, borderRadius: 8, overflow: 'hidden', backgroundColor: theme.surface3, marginBottom: 6,

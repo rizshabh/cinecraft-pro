@@ -41,6 +41,8 @@ class MainActivity : ComponentActivity() {
         // For a run driven over adb: --es open <project folder> [--es tool captions|speech]
         val opening = intent.getStringExtra("open")
         val openingTool = intent.getStringExtra("tool")
+        // Opened from inside another app (CineCraft Pro), which Back returns to.
+        val hosted = application !is ConcatApplication
         val failure = concat.engineFailure
         if (failure != null) {
             setContent { ConcatTheme { EngineFailedScreen(failure) } }
@@ -77,6 +79,7 @@ class MainActivity : ComponentActivity() {
                             open = project
                         },
                         onSettings = { settings = true },
+                        onBack = if (hosted) ({ finish() }) else null,
                     )
                 } else {
                     EditorScreen(path, session, onClosed = {
