@@ -45,6 +45,13 @@ pub enum MonitorMsg {
     Opened,
     /// The project closed: nothing to show.
     Closed,
+    /// The scopes button: show the video scopes over the picture, or hide them.
+    ScopesToggled,
+    /// The scope picker: an index into [`SCOPE_KINDS`].
+    ScopeKindChanged(i32),
+    /// The worker measured the frame on the monitor: the scope drawn, or
+    /// why it could not be.
+    Scope(Result<concat_core::frame::Frame, String>),
 }
 
 impl std::fmt::Debug for MonitorMsg {
@@ -64,6 +71,10 @@ impl std::fmt::Debug for MonitorMsg {
             Self::QualityChanged(index) => write!(f, "QualityChanged({index})"),
             Self::Opened => write!(f, "Opened"),
             Self::Closed => write!(f, "Closed"),
+            Self::ScopesToggled => write!(f, "ScopesToggled"),
+            Self::ScopeKindChanged(index) => write!(f, "ScopeKindChanged({index})"),
+            Self::Scope(Ok(frame)) => write!(f, "Scope({}x{})", frame.width(), frame.height()),
+            Self::Scope(Err(error)) => write!(f, "Scope(error {error:?})"),
         }
     }
 }
@@ -143,6 +154,46 @@ pub struct MonitorPane {
     refining: bool,
     /// Asks for the exact frame once a scrub has rested; see [`SCRUB_REST`].
     rest: slint::Timer,
+    /// The video scopes are over the picture.
+    pub scopes_open: bool,
+    /// Which scope: an index into the picker, see [`SCOPE_KINDS`].
+    pub scope_kind: usize,
+    /// The scope last drawn, of the frame on the monitor.
+    pub scope_art: slint::Image,
+    /// A scope is being measured: one at a time.
+    scope_busy: bool,
+    /// A frame arrived while a scope was out: measure again after it.
+    scope_wanted: bool,
+    /// The request behind the picture on the monitor, so the scope
+    /// measures the same frame.
+    last_spec: Option<FrameSpec>,
+}
+
+/// How many scopes the monitor offers, in the picker's order: waveform,
+/// RGB parade, vectorscope, histogram.
+pub const SCOPE_KINDS: usize = 4;
+
+/// The size a scope is drawn at. It sits in a corner of the picture and
+/// the window scales it down.
+const SCOPE_SIZE: (u32, u32) = (480, 270);
+
+/// The scope of `kind` (see [`SCOPE_KINDS`]) measured on `frame` and drawn,
+/// as a picture the monitor lays over its own. On a wide frame, sampling
+/// every few pixels is plenty for a scope a few hundred pixels across.
+pub fn draw_scope(frame: &concat_core::frame::Frame, kind: usize) -> concat_core::frame::Frame {
+    use concat_core::scopes;
+    let (width, height) = SCOPE_SIZE;
+    let step = (frame.width() / width).max(1);
+    match kind {
+        1 => scopes::draw_parade(&scopes::parade(frame, width / 3, step), width, height),
+        2 => scopes::draw_vectorscope(&scopes::vectorscope(frame, 256, step), height),
+        3 => scopes::draw_histogram(&scopes::histogram(frame, step), width, height),
+        _ => scopes::draw_waveform(
+            &scopes::waveform(frame, width, scopes::ScopeChannel::Luma, step),
+            width,
+            height,
+        ),
+    }
 }
 
 /// How smoothly a playback's frames reached the monitor: one line in the
@@ -208,6 +259,7 @@ impl MonitorPane {
                 if (spec.time - f64::from(studio.preview_time())).abs() < 1e-6 {
                     self.show(result, spec, studio);
                 }
+                self.request_scope(studio);
                 if self.wanted && !self.busy {
                     self.request(studio, Lane::Main);
                 }
@@ -223,6 +275,7 @@ impl MonitorPane {
                     self.cadence.report(fps);
                 }
                 self.show(result, spec, studio);
+                self.request_scope(studio);
                 if self.wanted {
                     self.request(studio, Lane::Main);
                 } else if self.inexact {
@@ -248,8 +301,76 @@ impl MonitorPane {
                 self.request(studio, Lane::Main);
             }
             MonitorMsg::Opened => self.failed = false,
-            MonitorMsg::Closed => self.image = slint::Image::default(),
+            MonitorMsg::Closed => {
+                self.image = slint::Image::default();
+                self.scope_art = slint::Image::default();
+                self.last_spec = None;
+            }
+            MonitorMsg::ScopesToggled => {
+                self.scopes_open = !self.scopes_open;
+                if self.scopes_open {
+                    self.request_scope(studio);
+                } else {
+                    self.scope_art = slint::Image::default();
+                }
+            }
+            MonitorMsg::ScopeKindChanged(index) => {
+                self.scope_kind = (index.max(0) as usize).min(SCOPE_KINDS - 1);
+                self.request_scope(studio);
+            }
+            MonitorMsg::Scope(result) => {
+                self.scope_busy = false;
+                match result {
+                    Ok(frame) => {
+                        if self.scopes_open {
+                            self.scope_art = crate::host::image_of(&frame);
+                        }
+                    }
+                    Err(error) => log::debug!("scopes: the frame could not be measured: {error}"),
+                }
+                if self.scope_wanted {
+                    self.scope_wanted = false;
+                    self.request_scope(studio);
+                }
+            }
         }
+    }
+
+    /// Measures the frame on the monitor for the open scope, on a worker.
+    /// Where a GPU draws the effects, the frame is drawn whole, effects
+    /// included; otherwise it is the CPU's frame, as the monitor shows it.
+    /// One at a time: a frame that arrives meanwhile is measured next.
+    fn request_scope(&mut self, studio: &mut Studio) {
+        if !self.scopes_open || studio.on_start || studio.session.is_none() {
+            return;
+        }
+        let Some(spec) = self.last_spec else {
+            return;
+        };
+        if self.scope_busy {
+            self.scope_wanted = true;
+            return;
+        }
+        let Some((clips, settings)) = studio.preview_clips() else {
+            return;
+        };
+        let monitor = studio.host.monitor.clone();
+        let kind = self.scope_kind;
+        self.scope_busy = true;
+        spawn_frame(
+            move || -> Result<concat_core::frame::Frame, String> {
+                let pixels = match monitor.frame(Arc::clone(&clips), &settings, spec) {
+                    Ok(pixels) => pixels,
+                    Err(_) => monitor.frame_pixels(clips, &settings, spec)?.0,
+                };
+                let frame = concat_core::frame::Frame::from_rgba(spec.width, spec.height, pixels)
+                    .ok_or_else(|| "the frame came back the wrong size".to_owned())?;
+                Ok(draw_scope(&frame, kind))
+            },
+            move |studio, _, _, result| {
+                studio.handle(Msg::Monitor(MonitorMsg::Scope(result)));
+            },
+        );
     }
 
     /// Puts a worker's frame on the monitor, or says once why it could not.
@@ -283,6 +404,7 @@ impl MonitorPane {
         match picture {
             Ok(image) => {
                 self.image = image;
+                self.last_spec = Some(spec);
                 // A scrub's picture from a proxy is the right frame at the
                 // proxy's size: near enough while the hand moves, and
                 // followed by the file's own once it rests, as a nearest
@@ -551,5 +673,29 @@ mod tests {
             1,
             "another timeline has its own"
         );
+    }
+
+    #[test]
+    fn every_scope_draws_at_its_size_and_a_stray_kind_is_the_waveform() {
+        let mut frame = concat_core::frame::Frame::black(64, 36);
+        frame.fill([200, 120, 60, 255]);
+        for kind in 0..SCOPE_KINDS {
+            let drawn = draw_scope(&frame, kind);
+            let want = if kind == 2 {
+                (SCOPE_SIZE.1, SCOPE_SIZE.1)
+            } else {
+                SCOPE_SIZE
+            };
+            assert_eq!((drawn.width(), drawn.height()), want, "scope {kind}");
+        }
+        assert_eq!(draw_scope(&frame, 99), draw_scope(&frame, 0));
+    }
+
+    #[test]
+    fn the_scopes_start_closed() {
+        let pane = MonitorPane::default();
+        assert!(!pane.scopes_open);
+        assert_eq!(pane.scope_kind, 0);
+        assert!(pane.last_spec.is_none());
     }
 }

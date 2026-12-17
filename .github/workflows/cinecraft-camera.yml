@@ -5,7 +5,7 @@ name: CineCraft camera
 # Jest suite whenever it changes.
 on:
   push:
-    branches: [main]
+    branches: [main, "cinecraft-*"]
     paths: ["mobile/cinecraft-camera/**", ".github/workflows/cinecraft-camera.yml"]
   pull_request:
     paths: ["mobile/cinecraft-camera/**", ".github/workflows/cinecraft-camera.yml"]

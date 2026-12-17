@@ -914,6 +914,14 @@ export component PreviewPane inherits Rectangle {
     callback step(frames: float);
     callback ratio-changed(index: int);
     callback quality-changed(index: int);
+    /// The video scopes over the picture: whether they show, which one
+    /// (0 waveform, 1 RGB parade, 2 vectorscope, 3 histogram), and the
+    /// scope as Rust drew it. See `MonitorPane::request_scope`.
+    in property <bool> scopes-open;
+    in property <int> scope-kind;
+    in property <image> scope-art;
+    callback scopes-toggled();
+    callback scope-kind-changed(index: int);
 
     // The stage's own gestures; see the Editor global for what each means.
     callback stage-pressed(x: float, y: float, additive: bool);
@@ -1315,6 +1323,34 @@ export component PreviewPane inherits Rectangle {
                 }
             }
 
+            // The video scopes, in the picture's lower right corner: the
+            // frame on the monitor measured, drawn by Rust. A click moves
+            // on to the next scope, for a pane too narrow for the picker.
+            if root.scopes-open: Rectangle {
+                width: min(parent.width * 0.45, 360px);
+                height: root.scope-kind == 2 ? self.width * 0.6 : self.width * 9 / 16;
+                x: parent.width - self.width - 8px;
+                y: parent.height - self.height - 8px;
+                border-radius: 6px;
+                background: Theme.scrim;
+                clip: true;
+
+                Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.scope-art;
+                    image-fit: contain;
+                }
+                scope-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.scope-kind-changed(Math.mod(root.scope-kind + 1, 4)); }
+                }
+                Tip {
+                    text: I18n.t("previewPane.nextScope");
+                    active: scope-touch.has-hover;
+                }
+            }
+
             // A library file on the monitor: its name, and the cross that
             // gives the monitor back to the timeline. Over the selection's
             // overlay, which has nothing to show while a source is up.
@@ -1517,6 +1553,32 @@ export component PreviewPane inherits Rectangle {
                             label: I18n.t("previewPane.fitFramePane");
                             enabled: !viewport.fitted;
                             clicked => { viewport.fit(); }
+                        }
+                    }
+
+                    // The video scopes over the picture, and which one.
+                    if root.width >= 460px: VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            glyph: Glyph.meter;
+                            label: I18n.t("previewPane.scopes");
+                            checked: root.scopes-open;
+                            clicked => { root.scopes-toggled(); }
+                        }
+                    }
+                    if root.scopes-open && root.width >= 720px: VerticalLayout {
+                        alignment: center;
+                        Select {
+                            snug: true;
+                            width: self.natural-width;
+                            current: root.scope-kind;
+                            options: [
+                                I18n.t("previewPane.waveform"),
+                                I18n.t("previewPane.parade"),
+                                I18n.t("previewPane.vectorscope"),
+                                I18n.t("previewPane.histogram"),
+                            ];
+                            changed(index) => { root.scope-kind-changed(index); }
                         }
                     }
 

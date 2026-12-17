@@ -1761,6 +1761,12 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     editor.on_quality_changed(on_window!(|state, index: i32| {
         state.handle(Msg::Monitor(MonitorMsg::QualityChanged(index)));
     }));
+    editor.on_scopes_toggled(on_window!(|state| {
+        state.handle(Msg::Monitor(MonitorMsg::ScopesToggled));
+    }));
+    editor.on_scope_kind_changed(on_window!(|state, index: i32| {
+        state.handle(Msg::Monitor(MonitorMsg::ScopeKindChanged(index)));
+    }));
     editor.on_play_toggled(on_window!(|state| {
         state.play_toggle();
     }));

@@ -83,7 +83,12 @@ pub fn activity(msg: &Msg) -> Option<Activity> {
     use timeline::TimelineMsg;
 
     match msg {
-        Msg::Monitor(MonitorMsg::Frame(..) | MonitorMsg::Request | MonitorMsg::Refine)
+        Msg::Monitor(
+            MonitorMsg::Frame(..)
+            | MonitorMsg::Request
+            | MonitorMsg::Refine
+            | MonitorMsg::Scope(_),
+        )
         | Msg::Timeline(
             TimelineMsg::Hovered(_)
             | TimelineMsg::HoverEnded

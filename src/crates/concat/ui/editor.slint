@@ -297,6 +297,14 @@ export global Editor {
     callback step-frames(frames: float);
     callback ratio-changed(index: int);
     callback quality-changed(index: int);
+    /// The video scopes over the monitor (from CineCraft): whether they
+    /// show, which one (0 waveform, 1 RGB parade, 2 vectorscope,
+    /// 3 histogram), and the scope Rust drew of the frame on the monitor.
+    in-out property <bool> scopes-open;
+    in-out property <int> scope-kind;
+    in-out property <image> scope-art;
+    callback scopes-toggled();
+    callback scope-kind-changed(index: int);
 
     /// Every picture under the playhead, placed as the compositor places it.
     /// The stage outlines the selected ones and lets them be moved, scaled
