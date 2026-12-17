@@ -1,0 +1,33 @@
+name: CineCraft camera
+
+# The CineCraft Pro camera app (mobile/cinecraft-camera): React Native,
+# with its own Camera2 / AVFoundation modules. Type-checks it and runs its
+# Jest suite whenever it changes.
+on:
+  push:
+    branches: [main]
+    paths: ["mobile/cinecraft-camera/**", ".github/workflows/cinecraft-camera.yml"]
+  pull_request:
+    paths: ["mobile/cinecraft-camera/**", ".github/workflows/cinecraft-camera.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Typecheck and tests
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: mobile/cinecraft-camera
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/cinecraft-camera/package-lock.json
+      - run: npm ci --legacy-peer-deps
+      - run: npx tsc --noEmit
+      - run: npx jest --silent

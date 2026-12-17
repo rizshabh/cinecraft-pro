@@ -1,0 +1,23 @@
+format = 2
+
+[effect]
+id = "concat.cc-hollywood-gold"
+name = "Hollywood Gold"
+kind = "filter"
+category = "CineCraft"
+order = 60
+intensity = "amount"
+description = "Rich amber prestige drama. A CineCraft Pro camera look, the same grade the camera bakes in, here for footage from anywhere."
+
+[[param]]
+key = "amount"
+label = "Amount"
+min = 0
+max = 100
+default = 100
+step = 1
+unit = "%"
+
+[wgsl]
+entry = "effect.wgsl"
+space = "display"

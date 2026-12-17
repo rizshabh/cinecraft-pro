@@ -1,0 +1,23 @@
+format = 2
+
+[effect]
+id = "concat.cc-noir"
+name = "Inky Noir"
+kind = "filter"
+category = "CineCraft"
+order = 350
+intensity = "amount"
+description = "Hard, inky film noir. A CineCraft Pro camera look, the same grade the camera bakes in, here for footage from anywhere."
+
+[[param]]
+key = "amount"
+label = "Amount"
+min = 0
+max = 100
+default = 100
+step = 1
+unit = "%"
+
+[wgsl]
+entry = "effect.wgsl"
+space = "display"

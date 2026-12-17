@@ -1,0 +1,23 @@
+format = 2
+
+[effect]
+id = "concat.cc-cam-1998"
+name = "1998 Cam"
+kind = "filter"
+category = "CineCraft"
+order = 200
+intensity = "amount"
+description = "Early digital camcorder. A CineCraft Pro camera look, the same grade the camera bakes in, here for footage from anywhere."
+
+[[param]]
+key = "amount"
+label = "Amount"
+min = 0
+max = 100
+default = 100
+step = 1
+unit = "%"
+
+[wgsl]
+entry = "effect.wgsl"
+space = "display"

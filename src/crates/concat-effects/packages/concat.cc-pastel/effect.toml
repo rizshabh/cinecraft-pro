@@ -1,0 +1,23 @@
+format = 2
+
+[effect]
+id = "concat.cc-pastel"
+name = "Pastel"
+kind = "filter"
+category = "CineCraft"
+order = 250
+intensity = "amount"
+description = "Light, dreamy and soft. A CineCraft Pro camera look, the same grade the camera bakes in, here for footage from anywhere."
+
+[[param]]
+key = "amount"
+label = "Amount"
+min = 0
+max = 100
+default = 100
+step = 1
+unit = "%"
+
+[wgsl]
+entry = "effect.wgsl"
+space = "display"
