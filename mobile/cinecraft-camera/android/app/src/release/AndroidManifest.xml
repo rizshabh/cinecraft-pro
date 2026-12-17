@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!--
+      Privacy: CineCraft Pro works 100% offline. The release app has NO internet access at all, so no
+      photo, video, setting or usage data can ever leave the phone (libraries that would like to send
+      analytics simply can't). Debug builds keep INTERNET only for the Metro development server.
+    -->
+    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
+</manifest>

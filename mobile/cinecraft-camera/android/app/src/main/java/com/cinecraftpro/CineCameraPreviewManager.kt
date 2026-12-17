@@ -8,6 +8,8 @@ import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.*
 import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -213,6 +215,9 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         lastTelemetryEmitMs = nowMs
         val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
         val exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+        if (result.get(CaptureResult.CONTROL_AE_MODE) == CaptureResult.CONTROL_AE_MODE_ON) {
+          iso?.let { lastAutoIso = it }; exposureNs?.let { lastAutoExposureNs = it }
+        }
         val focusDistance = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
         val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
         val payload = com.facebook.react.bridge.Arguments.createMap().apply {
@@ -236,6 +241,101 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
     }
     private var manualIso: Int? = null
     private var manualExposureNs: Long? = null
+
+    // ── Motion-sharp auto exposure (video) ──
+    // Phone AE stretches the shutter to ~1/fps indoors, so any movement smears ("stretched" look while
+    // turning the phone). Here the shutter is held at a cinema 180° (1/(2·fps)) and ISO is driven by a
+    // small closed loop on the live luma instead. If ISO runs out, the shutter may open up to 1/fps.
+    @Volatile private var motionSharpRequested = false
+    @Volatile private var motionSharpFps = 30
+    @Volatile private var spIso: Int? = null
+    @Volatile private var spExposureNs: Long = 16_666_666L
+    @Volatile private var lastAutoIso: Int? = null
+    @Volatile private var lastAutoExposureNs: Long? = null
+    private var lastSpAdjustMs = 0L
+    private fun motionSharpActive(): Boolean =
+      motionSharpRequested && manualIso == null && manualExposureNs == null && !isRecordingStarting()
+    private fun isRecordingStarting() = false
+    private fun wantsAnalysis() = analysisEnabled || motionSharpActive()
+
+    /** Called for every analysis frame: nudges ISO (then shutter) towards the target brightness. */
+    private fun motionSharpMeter(image: Image) {
+      if (!motionSharpActive()) return
+      val now = android.os.SystemClock.elapsedRealtime()
+      if (now - lastSpAdjustMs < 120) return
+      lastSpAdjustMs = now
+      val device = camera ?: return
+      val c = camChars(device.id)
+      val isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) ?: return
+      val plane = image.planes[0]
+      val buf = plane.buffer; val rs = plane.rowStride; val ps = plane.pixelStride
+      val w = image.width; val h = image.height
+      // centre-weighted mean luma on a sparse grid
+      var sum = 0.0; var wsum = 0.0
+      var y = h / 16
+      while (y < h) {
+        var x = w / 16
+        while (x < w) {
+          val v = buf.get(y * rs + x * ps).toInt() and 0xff
+          val dx = (x - w / 2f) / (w / 2f); val dy = (y - h / 2f) / (h / 2f)
+          val wt = if (dx * dx + dy * dy < 0.36f) 2.0 else 1.0
+          sum += v * wt; wsum += wt
+          x += w / 16
+        }
+        y += h / 16
+      }
+      if (wsum <= 0) return
+      motionSharpAdjust((sum / wsum).coerceAtLeast(1.0))
+    }
+
+    /** While recording there is no analysis stream: meter from a tiny viewfinder snapshot instead. */
+    private val recordingMeter = object : Runnable {
+      override fun run() {
+        if (!isRecording || !motionSharpActive()) return
+        val bmp = runCatching { if (texture.isAvailable) texture.getBitmap(36, 64) else null }.getOrNull()
+        if (bmp != null) {
+          val px = IntArray(bmp.width * bmp.height); bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height); bmp.recycle()
+          var sum = 0.0
+          for (c in px) sum += 0.299 * ((c shr 16) and 0xff) + 0.587 * ((c shr 8) and 0xff) + 0.114 * (c and 0xff)
+          val mean = (sum / px.size).coerceAtLeast(1.0)
+          cameraHandler.post { lastSpAdjustMs = 0L; motionSharpAdjust(mean) }
+        }
+        postDelayed(this, 250L)
+      }
+    }
+    fun startRecordingMeter() { removeCallbacks(recordingMeter); post(recordingMeter) }
+
+    private fun motionSharpAdjust(mean: Double) {
+      if (!motionSharpActive()) return
+      val device = camera ?: return
+      val c = camChars(device.id)
+      val isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) ?: return
+      val isLog = !activeLogProfile.isNullOrBlank()
+      var target = if (isLog) 100.0 else 112.0
+      filterExposureComp?.let { target *= Math.pow(2.0, it.toDouble()) }
+      target = target.coerceIn(40.0, 200.0)
+      val err = target / mean
+      if (err in 0.93..1.07) return
+      val factor = Math.pow(err, 0.6).coerceIn(0.72, 1.38)
+      val capNs = (1_000_000_000L / (2L * motionSharpFps)).coerceAtLeast(1_000_000L)
+      val frameNs = 1_000_000_000L / motionSharpFps
+      var iso = (spIso ?: 400).toDouble()
+      var exp = spExposureNs.toDouble()
+      if (factor > 1.0) {
+        // darker scene: raise ISO first; only when ISO is maxed, lengthen the shutter (up to 1/fps)
+        iso *= factor
+        if (iso > isoRange.upper) { exp = (exp * iso / isoRange.upper).coerceAtMost(frameNs.toDouble()); iso = isoRange.upper.toDouble() }
+      } else {
+        // brighter scene: give back extra shutter first, then lower ISO
+        if (exp > capNs) { exp = (exp * factor).coerceAtLeast(capNs.toDouble()) } else iso *= factor
+        if (iso < isoRange.lower) iso = isoRange.lower.toDouble()
+      }
+      val newIso = iso.toInt().coerceIn(isoRange.lower, isoRange.upper)
+      val newExp = exp.toLong()
+      if (newIso == spIso && newExp == spExposureNs) return
+      spIso = newIso; spExposureNs = newExp
+      reapplyRepeatingRequest()
+    }
     private var manualFocus: Float? = null
     private var manualWbKelvin: Int? = null
     private var videoStabilizationEnabled = false
@@ -250,6 +350,8 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
     private var aeLocked: Boolean = false
     private var currentUiRotation: Int = 0
     private var previewSize: Size = Size(1920, 1080)
+    /** True while recording above 4K (8K): electronic stabilisation is switched off for it. */
+    @Volatile private var highResRecording = false
     private var activeLogProfile: String? = null
     private val cachedLumaBins = IntArray(64)
     private val cachedRedBins = IntArray(32)
@@ -265,35 +367,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
      * "<Log> → Rec.709" LUTs and Resolve/Premiere colour-space transforms land correctly.
      * Input is the ISP's linear signal (AE places 18% grey ≈ 0.18); output is full-range signal.
      */
-    private fun logEncode(profileType: String, x: Double): Double {
-      val log10 = { v: Double -> kotlin.math.log10(v) }
-      val y = when (profileType.lowercase()) {
-        // Sony S-Log3 (18% grey → 41.0%)
-        "slog3", "s-log3" ->
-          if (x >= 0.01125) (420.0 + log10((x + 0.01) / (0.18 + 0.01)) * 261.5) / 1023.0
-          else (x * (171.2102946929 - 95.0) / 0.01125 + 95.0) / 1023.0
-        // ARRI LogC3, EI 800 (18% grey → 39.1%)
-        "logc", "arri" ->
-          if (x > 0.010591) 0.247190 * log10(5.555556 * x + 0.052272) + 0.385537
-          else 5.367655 * x + 0.092809
-        // Canon Log 2 (reflectance input, 18% grey → ≈39.8%)
-        "clog", "canon" -> {
-          val r = x / 0.9
-          if (r >= 0) 0.24136077 * log10(r * 87.09937546 + 1.0) + 0.092864125
-          else -0.24136077 * log10(-r * 87.09937546 + 1.0) + 0.092864125
-        }
-        // DJI D-Log (published curve; 18% grey → ≈39.8%)
-        "dlog", "d-log" ->
-          if (x <= 0.0078) 6.025 * x + 0.0929
-          else log10(x * 0.9892 + 0.0108) * 0.256663 + 0.584555
-        // Cine Flat: sRGB-based gentle flat curve for grading by eye (not a camera-vendor log).
-        else -> {
-          val s = if (x <= 0.0031308) 12.92 * x else 1.055 * Math.pow(x, 1 / 2.4) - 0.055
-          0.06 + 0.86 * Math.pow(s, 0.85)
-        }
-      }
-      return y.coerceIn(0.0, 1.0)
-    }
+    private fun logEncode(profileType: String, x: Double): Double = Grading.logEncode(profileType, x)
 
     /**
      * Curves are always sent with EVENLY spaced inputs. Several Qualcomm HALs (verified on SM7250
@@ -327,17 +401,51 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
     }
 
     override fun onHostResume() {
+      hostPaused = false
       activePreview = this
-      if (camera == null && texture.isAvailable) {
-        openCamera(texture.width, texture.height)
-      }
+      // Screen back on / app back: the TextureView may be recreating its surface. Refit now and again
+      // once the new surface and the first frame exist, then (re)open the camera exactly once.
+      transformDirty = true
+      configureTransform(texture.width, texture.height)
+      if (camera == null && texture.isAvailable) requestOpen()
       if (horizonUpdatesEnabled) {
         startHorizonUpdates()
       }
     }
 
     override fun onHostPause() {
-      closeCamera()
+      // Close on the camera thread (never concurrently with a session being built), wait briefly.
+      hostPaused = true
+      val latch = java.util.concurrent.CountDownLatch(1)
+      val posted = cameraHandler.post { runCatching { closeCamera() }; latch.countDown() }
+      if (!posted || !latch.await(1500, TimeUnit.MILLISECONDS)) closeCamera()
+      transformDirty = true
+    }
+
+    /** Set whenever the buffer or surface may have changed; cleared after the next real frame is fitted. */
+    @Volatile private var transformDirty = true
+    @Volatile private var openRequested = false
+
+    /** Opens the camera on the camera thread, coalescing duplicate requests (resume + surface-available). */
+    private fun requestOpen() {
+      if (openRequested) return
+      openRequested = true
+      cameraHandler.post {
+        openRequested = false
+        if (camera == null && !cameraOpening && texture.isAvailable) openCamera(texture.width, texture.height)
+      }
+    }
+    @Volatile private var cameraOpening = false
+    @Volatile private var hostPaused = false
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+      super.onWindowVisibilityChanged(visibility)
+      if (visibility == VISIBLE) { transformDirty = true; configureTransform(width, height) }
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+      super.onWindowFocusChanged(hasWindowFocus)
+      if (hasWindowFocus) configureTransform(width, height)
     }
 
     override fun onHostDestroy() {
@@ -446,18 +554,27 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       closeCamera()
       cameraId = id
       currentZoomFactor = 1f
-      if (texture.isAvailable) openCamera(texture.width, texture.height)
+      if (texture.isAvailable) requestOpen()
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+      transformDirty = true
       configureTransform(width, height)
-      openCamera(width, height)
+      requestOpen()
     }
     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
       configureTransform(width, height)
     }
-    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean { closeCamera(); return true }
-    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
+    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+      val latch = java.util.concurrent.CountDownLatch(1)
+      if (cameraHandler.post { runCatching { closeCamera() }; latch.countDown() }) latch.await(1500, TimeUnit.MILLISECONDS)
+      transformDirty = true
+      return true
+    }
+    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+      // First real frame after (re)open / resume / a shape change: fit it with the final sizes.
+      if (transformDirty) { transformDirty = false; configureTransform(texture.width, texture.height) }
+    }
 
     private fun openCamera(width: Int, height: Int) {
       val id = cameraId ?: runCatching { cameraManager.cameraIdList.firstOrNull() }.getOrNull() ?: return
@@ -468,18 +585,23 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
           runCatching { session?.close() }; session = null
           runCatching { camera?.close() }; camera = null
         }
+        cameraOpening = true
         cameraManager.openCamera(id, object : CameraDevice.StateCallback() {
           override fun onOpened(device: CameraDevice) {
+            cameraOpening = false
+            if (hostPaused) { lock.release(); device.close(); return } // screen went off while opening
             camera = device
             lock.release()
             createPreviewSession()
           }
           override fun onDisconnected(device: CameraDevice) {
+            cameraOpening = false
             lock.release()
             device.close()
             camera = null
           }
           override fun onError(device: CameraDevice, error: Int) {
+            cameraOpening = false
             lock.release()
             device.close()
             camera = null
@@ -492,7 +614,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
             }
           }
         }, cameraHandler)
-      } catch (_: Exception) { if (lock.availablePermits() == 0) lock.release() }
+      } catch (_: Exception) { cameraOpening = false; if (lock.availablePermits() == 0) lock.release() }
     }
 
     private fun previewSurface(): Surface? {
@@ -514,25 +636,39 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         ?: sizes.firstOrNull { it.width in 1280..1920 }
         ?: sizes.firstOrNull() ?: Size(1920, 1080)
       st.setDefaultBufferSize(previewSize.width, previewSize.height)
+      transformDirty = true
       configureTransform(texture.width, texture.height)
       return Surface(st)
     }
 
+    /** Aspect (w/h) of the stream currently feeding the viewfinder. */
+    private fun currentStreamRatio(): Double =
+      maxOf(previewSize.width, previewSize.height).toDouble() / minOf(previewSize.width, previewSize.height)
+
     private fun ensureAnalysisReader(device: CameraDevice): ImageReader? {
-      if (analysisReader != null) return analysisReader
+      // Every stream in a session must share the viewfinder's aspect ratio. Some HALs (incl. vivo/Qualcomm)
+      // scale the preview by the widest stream's FOV when shapes are mixed, which squeezed the picture after
+      // switching Photo (4:3) → Video (16:9). Rebuild the analysis reader whenever the shape changes.
+      val ratio = currentStreamRatio()
+      analysisReader?.let { r ->
+        if (kotlin.math.abs(r.width.toDouble() / r.height - ratio) < 0.05) return r
+        runCatching { r.close() }; analysisReader = null
+      }
       val map = camChars(device.id)
         .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
       val sizes = map.getOutputSizes(android.graphics.ImageFormat.YUV_420_888)?.toList().orEmpty()
-      // Always pick a compact resolution (320x240 or 640x360) for low-overhead telemetry analysis
-      val size = sizes.filter { it.width in 240..640 && it.height in 140..480 }
-        .minByOrNull { it.width * it.height }
-        ?: sizes.minByOrNull { it.width * it.height } ?: return null
+      // Compact (≈320–640 px wide) and the SAME aspect as the viewfinder.
+      val sameShape = sizes.filter { kotlin.math.abs(it.width.toDouble() / it.height - ratio) < 0.05 }
+      val size = sameShape.filter { it.width in 240..800 }.minByOrNull { it.width * it.height }
+        ?: sameShape.minByOrNull { it.width * it.height }
+        ?: return null // no matching small YUV size: run without analysis rather than mix shapes
       val reader = ImageReader.newInstance(size.width, size.height,
         android.graphics.ImageFormat.YUV_420_888, 2)
       reader.setOnImageAvailableListener({ source ->
         var image: Image? = null
         try {
           image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
+          motionSharpMeter(image)
           if (analysisEnabled) analyzeLumaFrame(image)
         } catch (_: Exception) {
         } finally {
@@ -665,6 +801,12 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
     /** Largest JPEG output up to ~12.5 MP (keeps still capture memory bounded on low-end devices). */
     private fun ensurePhotoReader(device: CameraDevice): ImageReader? {
       if (photoDisabled) return null
+      // Video mode (16:9) never takes stills: no 4:3 JPEG stream in the session (mixed shapes squeeze the
+      // preview on some HALs, and it saves bandwidth). The reader is created only for the 4:3 photo session.
+      if (kotlin.math.abs(currentStreamRatio() - 4.0 / 3.0) > 0.05) {
+        photoReader?.let { runCatching { it.close() } }; photoReader = null
+        return null
+      }
       photoReader?.let { return it }
       val map = camChars(device.id)
         .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
@@ -678,7 +820,12 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
     }
 
     private fun createPreviewSession() {
+      if (!isRecording && recordingStartError != "RECORDING_STARTING") highResRecording = false
       val device = camera ?: return
+      // Stop the running session before any stream is rebuilt for a new shape.
+      runCatching { session?.stopRepeating() }
+      runCatching { session?.close() }
+      session = null
       val surface = previewSurface() ?: return
       val reader = ensureAnalysisReader(device)
       val photo = runCatching { ensurePhotoReader(device) }.getOrNull()
@@ -689,7 +836,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
           addTarget(surface)
           // PERF: the YUV analysis stream costs ISP bandwidth on every frame; only feed it while a scope is on.
-          if (analysisEnabled) reader?.surface?.let { addTarget(it) }
+          if (wantsAnalysis()) reader?.surface?.let { addTarget(it) }
           configureManualControls(this, device.id)
         }
         val readerSurface = reader?.surface
@@ -697,7 +844,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         runCatching { session?.close() }
         session = null
         analysisInSession = false
-        device.createCaptureSession(outputs, object : CameraCaptureSession.StateCallback() {
+        device.openSession(outputs, object : CameraCaptureSession.StateCallback() {
           override fun onConfigured(configured: CameraCaptureSession) {
             if (camera !== device) { runCatching { configured.close() }; return }
             session = configured
@@ -706,11 +853,13 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
             // re-apply the latest state so a LOG toggle made during a reconfigure is never lost.
             runCatching {
               if (readerSurface != null) {
-                if (analysisEnabled) request.addTarget(readerSurface) else request.removeTarget(readerSurface)
+                if (wantsAnalysis()) request.addTarget(readerSurface) else request.removeTarget(readerSurface)
               }
               configureManualControls(request, device.id)
             }
             runCatching { configured.setRepeatingRequest(request.build(), telemetryCallback, cameraHandler) }
+            transformDirty = true
+            configureTransform(texture.width, texture.height)
           }
           override fun onConfigureFailed(failed: CameraCaptureSession) {
             failed.close()
@@ -800,11 +949,11 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
               }
             } catch (e: Exception) { result["galleryError"] = e.message ?: "Gallery save failed." }
           }
-          android.media.MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), arrayOf("image/jpeg")) { _, uri ->
-            if (result["galleryUri"] == null && uri != null) {
-              result["galleryUri"] = uri.toString()
-            }
-          }
+        }
+        // One copy only: once the photo is in the phone's gallery the app's private copy is deleted, so
+        // the gallery is the single source of truth (deleting it there removes it from the app too).
+        (result["galleryUri"] as? String)?.let { g ->
+          if (file.delete()) result["uri"] = g
         }
         return result
       } finally {
@@ -824,7 +973,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       val oisModes = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.toList().orEmpty()
       if (eisModes.isNotEmpty()) {
         builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-          if (videoStabilizationEnabled && eisModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON))
+          if (videoStabilizationEnabled && !highResRecording && eisModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON))
             CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
       }
       if (oisModes.isNotEmpty()) {
@@ -832,7 +981,19 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
           if (opticalStabilizationEnabled && oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON))
             CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
       }
-      if (manualSensor && (manualIso != null || manualExposureNs != null)) {
+      if (manualSensor && !still && motionSharpActive() && isoRange != null && exposureRange != null) {
+        val capNs = 1_000_000_000L / (2L * motionSharpFps)
+        if (spIso == null) {
+          // Start from what auto exposure was doing, traded into ISO at the 180° shutter.
+          val aIso = lastAutoIso ?: 400; val aExp = lastAutoExposureNs ?: capNs
+          spIso = (aIso.toDouble() * aExp / capNs).toInt().coerceIn(isoRange.lower, isoRange.upper)
+          spExposureNs = capNs
+        }
+        builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+        builder.set(CaptureRequest.SENSOR_SENSITIVITY, spIso!!.coerceIn(isoRange.lower, isoRange.upper))
+        builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, spExposureNs.coerceIn(exposureRange.lower, exposureRange.upper))
+        builder.set(CaptureRequest.SENSOR_FRAME_DURATION, 1_000_000_000L / motionSharpFps)
+      } else if (manualSensor && (manualIso != null || manualExposureNs != null)) {
         builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
         val effectiveIso = manualIso ?: 400
         val effectiveExposure = manualExposureNs ?: 16_666_666L
@@ -1347,6 +1508,13 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       if (controls.hasKey("analysisEnabled")) {
         analysisEnabled = controls.getBoolean("analysisEnabled")
       }
+      if (controls.hasKey("motionSharp")) {
+        val on = controls.getBoolean("motionSharp")
+        if (on != motionSharpRequested) spIso = null // re-seed from auto exposure next time
+        motionSharpRequested = on
+      }
+      if (controls.hasKey("motionSharpFps")) motionSharpFps = controls.getInt("motionSharpFps").coerceIn(1, 240)
+      if (manualIso != null || manualExposureNs != null) spIso = null
       // Apply on the camera thread: the same thread that builds sessions, so the request builder is
       // never mutated from two threads at once (that race made LOG apply only some of the time).
       cameraHandler.post { reapplyRepeatingRequest() }
@@ -1378,7 +1546,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       try {
         val readerSurface = analysisReader?.surface
         if (!isRecording && analysisInSession && readerSurface != null) {
-          if (analysisEnabled) builder.addTarget(readerSurface) else builder.removeTarget(readerSurface)
+          if (wantsAnalysis()) builder.addTarget(readerSurface) else builder.removeTarget(readerSurface)
         }
         configureManualControls(builder, device.id)
         current.setRepeatingRequest(builder.build(), telemetryCallback, cameraHandler)
@@ -1443,7 +1611,12 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         ?.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
       val requestedW = if (options?.hasKey("width") == true) options.getInt("width") else 1920
       val requestedH = if (options?.hasKey("height") == true) options.getInt("height") else 1080
-      val size = sizes.firstOrNull { it.width == requestedW && it.height == requestedH }
+      val exact = sizes.firstOrNull { it.width == requestedW && it.height == requestedH }
+      if (exact == null && requestedW.toLong() * requestedH > 3840L * 2160) {
+        recordingStartError = null
+        error("This camera does not offer ${requestedW}×${requestedH} recording to apps. Try the main (1×) camera or 4K.")
+      }
+      val size = exact
         ?: sizes.filter { it.width <= requestedW && it.height <= requestedH }
           .maxByOrNull { it.width.toLong() * it.height }
         ?: sizes.minByOrNull { kotlin.math.abs(it.width.toLong() * it.height - requestedW.toLong() * requestedH) }
@@ -1457,16 +1630,33 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         ?: supportedRanges.minByOrNull { kotlin.math.abs(it.upper - requestedFps) }
       val actualFps = if (fpsRange != null) requestedFps.coerceIn(fpsRange.lower, fpsRange.upper)
         else requestedFps.coerceIn(1, 30)
-      val bitrate = if (options?.hasKey("bitrate") == true) options.getInt("bitrate").coerceIn(2_000_000, 150_000_000) else 12_000_000
+      var bitrate = if (options?.hasKey("bitrate") == true) options.getInt("bitrate").coerceIn(2_000_000, 150_000_000) else 12_000_000
+      // Pick a codec the encoder can really run at this size and frame rate (8K is often HEVC-only).
+      val wantHevc = options?.hasKey("codec") == true && options.getString("codec") == "HEVC"
+      val hevcOk = VideoEncoders.supports(VideoEncoders.HEVC, size.width, size.height, actualFps)
+      val avcOk = VideoEncoders.supports(VideoEncoders.H264, size.width, size.height, actualFps)
+      val useHevc = when {
+        wantHevc && hevcOk -> true
+        !wantHevc && avcOk -> false
+        hevcOk -> true
+        avcOk -> false
+        else -> {
+          recordingStartError = null
+          error("This phone's video encoder cannot record ${size.width}×${size.height} at $actualFps fps. Pick a lower frame rate or resolution.")
+        }
+      }
+      val encMax = VideoEncoders.maxBitrate(if (useHevc) VideoEncoders.HEVC else VideoEncoders.H264, size.width, size.height)
+      if (encMax > 0 && bitrate > encMax) bitrate = encMax
+      // Electronic stabilisation is usually unavailable above 4K and makes the session fail on some phones.
+      highResRecording = size.width.toLong() * size.height > 3840L * 2160
       val dir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
       val file = File(dir, "CineCraft_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.mp4")
-      val mr = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else MediaRecorder()
+      val mr = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else @Suppress("DEPRECATION") MediaRecorder()
       try {
         if (audioEnabled) mr.setAudioSource(MediaRecorder.AudioSource.MIC)
         mr.setVideoSource(MediaRecorder.VideoSource.SURFACE)
         mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
         mr.setOutputFile(file.absolutePath)
-        val useHevc = options?.hasKey("codec") == true && options.getString("codec") == "HEVC"
         if (useHevc && Build.VERSION.SDK_INT >= 24) {
           mr.setVideoEncoder(MediaRecorder.VideoEncoder.HEVC)
         } else {
@@ -1519,7 +1709,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         session?.close()
         session = null
         analysisInSession = false
-        device.createCaptureSession(outputs, object : CameraCaptureSession.StateCallback() {
+        device.openSession(outputs, object : CameraCaptureSession.StateCallback() {
           override fun onConfigured(configured: CameraCaptureSession) {
             if (attemptId != recordingAttemptId || recordingStartError != "RECORDING_STARTING") {
               configured.close()
@@ -1532,6 +1722,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
               if (fpsRange != null) request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
               configured.setRepeatingRequest(request.build(), telemetryCallback, cameraHandler)
               mr.start()
+              startRecordingMeter()
               audioMeterHandler.removeCallbacks(audioMeterRunnable)
               if (audioEnabled) audioMeterHandler.post(audioMeterRunnable)
               session = configured
@@ -1562,7 +1753,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         if (!completed) {
           recordingAttemptId++
           recordingStartError = null
-          isRecording = false
+          isRecording = false; highResRecording = false
           runCatching { session?.close() }; session = null
           runCatching { mr.reset() }; runCatching { mr.release() }
           file.delete()
@@ -1595,7 +1786,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       val duration = System.currentTimeMillis() - recordingStartedAt
       try { mr.stop() } catch (e: RuntimeException) {
         file.delete()
-        isRecording = false
+        isRecording = false; highResRecording = false
         recorder = null
         recordingFile = null
         runCatching { mr.reset() }; runCatching { mr.release() }
@@ -1605,7 +1796,7 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
         throw IllegalStateException("Recording failed to finalise. Record for at least one second and check available storage.", e)
       }
       mr.reset(); mr.release()
-      recorder = null; recordingFile = null; isRecording = false
+      recorder = null; recordingFile = null; isRecording = false; highResRecording = false
       recordingStartError = null
       // Camera2 requires session reconfiguration to detach the MediaRecorder surface.
       // The preview surface is then reattached immediately in the preview-only session.
@@ -1637,18 +1828,12 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
           android.util.Log.e("CineCraft", "Direct gallery save failed: ${e.message}")
         }
       }
-      android.media.MediaScannerConnection.scanFile(
-        context,
-        arrayOf(file.absolutePath),
-        arrayOf("video/mp4")
-      ) { _, uri ->
-        if (galleryUriString == null && uri != null) {
-          galleryUriString = uri.toString()
-        }
-      }
+      // One copy only (see capturePhoto): the gallery item becomes the clip.
+      val published = galleryUriString
+      val localUri = if (published != null && file.delete()) published else "file://${file.absolutePath}"
 
       val result = mutableMapOf<String, Any>(
-        "uri" to "file://${file.absolutePath}",
+        "uri" to localUri,
         "durationMs" to duration,
         "name" to file.name
       )
@@ -1697,5 +1882,18 @@ class CineCameraPreviewManager : SimpleViewManager<CineCameraPreviewManager.Prev
       @Volatile var activePreview: PreviewContainer? = null
       private const val TELEMETRY_INTERVAL_MS = 250L
     }
+  }
+}
+
+/**
+ * Opens a capture session with the current API (Android 9+), or the older call on Android 7 and 8.
+ * Callbacks run on [handler] either way.
+ */
+internal fun CameraDevice.openSession(outputs: List<Surface>, cb: CameraCaptureSession.StateCallback, handler: android.os.Handler?) {
+  if (Build.VERSION.SDK_INT >= 28) {
+    val exec = java.util.concurrent.Executor { r -> if (handler != null) handler.post(r) else r.run() }
+    createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs.map { OutputConfiguration(it) }, exec, cb))
+  } else {
+    @Suppress("DEPRECATION") createCaptureSession(outputs, cb, handler)
   }
 }

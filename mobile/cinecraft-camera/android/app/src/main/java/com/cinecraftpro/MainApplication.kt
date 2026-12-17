@@ -29,6 +29,8 @@ class MainApplication : Application(), ReactApplication {
   override fun onCreate() {
     super.onCreate()
     SoLoader.init(this, OpenSourceMergedSoMapping)
+    MaskRaster.imageDir = java.io.File(filesDir, "maskimages")
+    Stabilizer.dir = java.io.File(filesDir, "stabilize")
     if (BuildConfig.IS_NEW_ARCHITECTURE_ENABLED) load()
   }
 }

@@ -53,13 +53,13 @@ const DEFS: PresetDef[] = [
     grade: {exposure: -0.1, contrast: 0.25, tint: -0.35, shadows: [-0.03, 0.02, 0.02]}},
 
   // ── Film stocks ──
-  {id: 'portra', name: 'Portra 400', category: 'Film', tagline: 'Warm pastel skin, gentle contrast',
+  {id: 'portra', name: 'Warm Portrait 400', category: 'Film', tagline: 'Warm pastel skin, gentle contrast',
     grade: {contrast: -0.05, fade: 0.03, temperature: 0.25, tint: 0.05, highlights: [0.02, 0.01, -0.01], rolloff: 0.04}},
-  {id: 'fuji_400h', name: 'Fuji 400H', category: 'Film', tagline: 'Airy minty greens, cool highlights',
+  {id: 'fuji_400h', name: 'Mint 400', category: 'Film', tagline: 'Airy minty greens, cool highlights',
     grade: {contrast: -0.05, fade: 0.04, tint: -0.12, highlights: [-0.01, 0.01, 0.02], exposure: 0.1}},
-  {id: 'cinestill', name: 'CineStill 800T', category: 'Film', tagline: 'Tungsten night stock, cyan shadows',
+  {id: 'cinestill', name: 'Night 800T', category: 'Film', tagline: 'Tungsten night stock, cyan shadows',
     grade: {contrast: 0.12, temperature: -0.45, shadows: [-0.02, 0.02, 0.05], highlights: [0.04, 0.0, -0.01]}},
-  {id: 'ektar', name: 'Ektar 100', category: 'Film', tagline: 'Saturated, punchy landscape stock',
+  {id: 'ektar', name: 'Vivid Land 100', category: 'Film', tagline: 'Saturated, punchy landscape stock',
     grade: {contrast: 0.28, temperature: 0.1, highlights: [0.02, 0.0, -0.02]}},
   {id: 'gold_200', name: 'Gold 200', category: 'Film', tagline: 'Sunny consumer film warmth',
     grade: {contrast: 0.08, fade: 0.03, temperature: 0.5, highlights: [0.03, 0.02, -0.03]}},

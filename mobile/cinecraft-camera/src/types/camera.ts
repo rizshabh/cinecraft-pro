@@ -10,6 +10,11 @@ export interface CameraFormat {
   supportsHDR?: boolean;
   supports10Bit?: boolean;
   supportedColorSpaces?: string[];
+  /** Android: the video recorder can use this exact size (preview / photo-only sizes are false). */
+  recordable?: boolean;
+  /** Android: highest frame rate the phone's HEVC / H.264 encoder accepts at this size (0 = cannot encode). */
+  hevcMaxFps?: number;
+  h264MaxFps?: number;
 }
 
 export interface CameraDescriptor {

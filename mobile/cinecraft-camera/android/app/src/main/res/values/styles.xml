@@ -7,5 +7,8 @@
         <item name="android:navigationBarColor">#08090B</item>
         <item name="android:windowLightNavigationBar">false</item>
         <item name="android:windowActionModeOverlay">true</item>
+        <!-- Solid black while the window (re)appears: never a scaled snapshot of an old frame. -->
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:windowDisablePreview">false</item>
     </style>
 </resources>
