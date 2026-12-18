@@ -36,6 +36,26 @@ Notes from 18 Dec:
   (payment failed or spending limit). Once that is fixed, dispatch `mobile.yml` on this branch.
 - The Rust toolchain in the temporary folder is gone; a native Windows build starts from nothing.
 
+## Owner's open requests (19 Dec), in order
+
+1. **One Studio (decided: "Editor + Grade tool").** STUDIO in the camera opens the full editor
+   (`app.concat.editor.MainActivity`). Each clip gets a "Grade" tool that opens LUT Studio's colour tools
+   and masks (freehand brush, AI subject/sky/background, linear, radial, rect, curve, image) on that clip.
+   Apply renders the graded copy (`StudioModule.exportMedia`) and puts it on the timeline with
+   `api.clipsReplace` (see `EditorViewModel.kt:444`); keep the original path and the grade JSON per clip so
+   it can be re-graded. Needs a hook from the editor module back to the React Native activity (intent
+   extra + a result callback) and a "return to editor" mode in `LutStudio.tsx`.
+2. **Keyframes everywhere ("proper keyframes").** LUT Studio masks already move with tracking keyframes;
+   add keyframes for grade values and for clip transform/opacity in the editor, with a keyframe lane on
+   the timeline.
+3. **Lag.** Fixed so far: LUT Studio redraws once per frame while dragging (`c79c64c`). Not measured on
+   the phone yet: the full editor and the studio timeline. Measure with
+   `adb shell dumpsys gfxinfo com.cinecraftpro` (reset with `... reset`) while dragging; the owner's
+   phone locks itself, so ask them to keep it unlocked.
+4. Done 19 Dec, on the phone: camera frame ratio (badge on the viewfinder, saved per capture, LUT Studio
+   opens it cropped) and the shot list linked to takes (`936de5f`). Not yet: the full editor does not
+   read the saved ratio.
+
 ## What is left, in order
 
 1. Build the engine (below). It must leave, all git-ignored:
