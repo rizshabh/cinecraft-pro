@@ -9,7 +9,8 @@ import DocumentPicker from 'react-native-document-picker';
 import {CameraAPI, type CapturedMedia} from '../native/CameraNative';
 import {theme} from '../theme';
 import {Btn, CloseButton, Segmented, Sheet, ui} from '../components/ui';
-import {logProfileFor} from '../camera/mediaMeta';
+import {captureMeta, logProfileFor} from '../camera/mediaMeta';
+import {ratioLabel} from '../camera/aspectRatio';
 import {CINEMA_LOG_PROFILES} from '../camera/logProfiles';
 import {TimelineEditor} from './TimelineEditor';
 import {HdrImage, Studio, StudioPreview, type LibraryLut, type MediaProbe, type ThumbVariant} from './StudioNative';
@@ -23,7 +24,7 @@ import {Icon, type IconName} from '../components/Icon';
 import {FilmBuilderPanel, RangesPanel, WheelNumbers} from './MorePanels';
 import {ConfirmBtn, IconBtn, Toast, TOP_INSET, usePanelHeight, useToast} from './studioUi';
 import {
-  addCurvePoint, compArea, CropPanel, CurveHandles, Guides, LevelDrawer, HistorySheet, LogWheelsPanel, PrintPanel, RemapPanel, RetroPanel, ScopeBox, SkinPanel,
+  addCurvePoint, compArea, cropFor, CropPanel, CurveHandles, Guides, LevelDrawer, HistorySheet, LogWheelsPanel, PrintPanel, RemapPanel, RetroPanel, ScopeBox, SkinPanel,
   StabPanel, TonePanel, VcrOverlay, ZonesPanel, type Guide, type ScopeMode,
 } from './ExtraPanels';
 
@@ -534,8 +535,33 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [media.uri]);
 
+  // Shot with a frame ratio in the camera: open cropped to it (once the picture's own shape is known).
+  // The whole frame is still there; Crop changes or removes it.
+  const pendingRatio = useRef<number | null>(null);
+  const [aspectKnown, setAspectKnown] = useState(false);
   useEffect(() => {
-    const a = DeviceEventEmitter.addListener('CineStudioInfo', (e: {width: number; height: number}) => { if (e.width && e.height) setContentAspect(e.width / e.height); });
+    if (initialGrade) return;
+    captureMeta(media.uri).then(m => { if (m.ratio) pendingRatio.current = m.ratio; setRatioCheck(n => n + 1); }).catch(() => {});
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [media.uri]);
+  const [ratioCheck, setRatioCheck] = useState(0);
+  useEffect(() => {
+    const r = pendingRatio.current;
+    if (!r || !aspectKnown) return;
+    pendingRatio.current = null;
+    const g0 = committed.current;
+    const c0 = g0.fx.geo.crop;
+    if (c0.w < 0.999 || c0.h < 0.999) return;  // already cropped
+    const g = {...g0, fx: {...g0.fx, geo: {...g0.fx.geo, crop: cropFor(contentAspect, g0.fx.geo.desqueeze, r, 1, 0, 0)}}};
+    committed.current = g; gradeRef.current = g; setGrade(g); onSave(g);
+    flash(`Shot in ${ratioLabel(r)}: cropped to it. Change it in Crop`);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aspectKnown, ratioCheck, contentAspect]);
+
+  useEffect(() => {
+    const a = DeviceEventEmitter.addListener('CineStudioInfo', (e: {width: number; height: number}) => {
+      if (e.width && e.height) { setContentAspect(e.width / e.height); setAspectKnown(true); }
+    });
     const b = DeviceEventEmitter.addListener('CineStudioPlayback', (e: {positionMs: number; durationMs: number}) => setPos(e));
     const c = DeviceEventEmitter.addListener('CineStudioScope', setScope);
     return () => { a.remove(); b.remove(); c.remove(); };

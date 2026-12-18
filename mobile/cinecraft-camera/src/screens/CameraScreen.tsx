@@ -22,7 +22,10 @@ import {MediaGallery} from '../components/MediaGallery';
 import {LOOK_THUMBNAILS} from '../camera/lookThumbnails';
 import {useCameraLookPreviews} from '../studio/samplePreviews';
 import {FadeIn} from '../components/FadeIn';
-import {rememberLog} from '../camera/mediaMeta';
+import {rememberCapture} from '../camera/mediaMeta';
+import {FRAME_RATIOS, matte, ratioLabel, validRatio, type RatioChoice} from '../camera/aspectRatio';
+import {ShotListSheet} from '../components/ShotListSheet';
+import {EMPTY_SHOT_LIST, loadShotList, nextSlate, recordTake, saveShotList, type ShotList} from '../project/shotPlanner';
 import {LutStudio} from '../studio/LutStudio';
 import {Icon, type IconName} from '../components/Icon';
 import type {CapturedMedia} from '../native/CameraNative';
@@ -171,6 +174,7 @@ const ACCENT = theme.accent;
 const LAST_MEDIA_KEY = 'cinecraft.lastMedia.v1';
 const POSE_GUIDE_KEY = 'cinecraft.poseGuide.v1';
 const ORIENTATION_KEY = 'cinecraft.orientationLock.v1';
+const RATIO_KEY = 'cinecraft.frameRatio.v1';
 type OrientationLock = 'auto' | 'portrait' | 'landscape';
 type LastMedia = {uri: string; galleryUri?: string; isVideo: boolean; durationMs?: number};
 const RETICLE = 64;
@@ -309,7 +313,24 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   useEffect(() => {
     if (!modeSwitchingRef.current) shutterMode.setValue(captureMode === 'video' ? 1 : 0);
   }, [captureMode, shutterMode]);
-  const [frameGuide, setFrameGuide] = useState<number | null>(null); // target aspect, e.g. 2.39
+  // Frame ratio (width / height as viewed; null = full frame). The full sensor frame is always recorded;
+  // the ratio is saved with each capture and LUT Studio opens it cropped, changeable at any time.
+  const [frameRatio, setFrameRatioState] = useState<RatioChoice>(null);
+  const frameRatioRef = useRef<RatioChoice>(null); frameRatioRef.current = frameRatio;
+  const [ratioOpen, setRatioOpen] = useState(false);
+  const setFrameRatio = useCallback((r: RatioChoice) => {
+    setFrameRatioState(r);
+    AsyncStorage.setItem(RATIO_KEY, JSON.stringify(r)).catch(() => {});
+  }, []);
+  useEffect(() => {
+    AsyncStorage.getItem(RATIO_KEY).then(v => { if (v) setFrameRatioState(validRatio(JSON.parse(v))); }).catch(() => {});
+  }, []);
+  // Shot list: the active shot's slate counts up with every capture.
+  const [shotList, setShotListState] = useState<ShotList>(EMPTY_SHOT_LIST);
+  const shotListRef = useRef<ShotList>(EMPTY_SHOT_LIST); shotListRef.current = shotList;
+  const [shotListOpen, setShotListOpen] = useState(false);
+  const setShotList = useCallback((l: ShotList) => { shotListRef.current = l; setShotListState(l); saveShotList(l); }, []);
+  useEffect(() => { loadShotList().then(l => { shotListRef.current = l; setShotListState(l); }).catch(() => {}); }, []);
   const [pushSecs, setPushSecs] = useState(6);
   const [rackA, setRackA] = useState<number | null>(null);
   const [rackB, setRackB] = useState<number | null>(null);
@@ -596,6 +617,27 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
     send().catch(() => { setTimeout(() => send().catch(() => {}), 600); });
   }, [motionSharp, captureMode, selectedQuality.fps, cameraLive]);
 
+  /**
+   * After every saved photo or clip: remember its LOG curve, frame ratio and slate, and add it to the
+   * shot list as the active shot's next take. Reads refs only, so it is safe from native events.
+   * Returns the slate ("SC 1 · SH 2 · TK 3") when it was a take.
+   */
+  const noteCapture = (m: {uri?: string; galleryUri?: string; isVideo: boolean; durationMs?: number}, logId: string | null): string | null => {
+    const key = m.galleryUri ?? m.uri;
+    if (!key) return null;
+    const rec = recordTake(shotListRef.current, {uri: key, isVideo: m.isVideo, at: Date.now(), durationMs: m.durationMs});
+    if (rec) setShotList(rec.list);
+    const info = {
+      log: logId ?? undefined,
+      ratio: frameRatioRef.current ?? undefined,
+      slate: rec ? {scene: rec.shot.scene, shot: rec.shot.shot, take: rec.take.n} : undefined,
+    };
+    // Under both names: the gallery copy (gallery, studio library) and the app's own file (last-shot thumbnail).
+    rememberCapture(key, info);
+    if (m.uri && m.uri !== key) rememberCapture(m.uri, info);
+    return rec ? `SC ${rec.shot.scene} · SH ${rec.shot.shot} · TK ${rec.take.n}` : null;
+  };
+
   // Screen turned off / app left while recording: native finished the clip — reflect that here.
   useEffect(() => {
     const sub = DeviceEventEmitter.addListener('CineCameraRecordingInterrupted', (e: {saved: boolean; uri?: string; galleryUri?: string; durationMs?: number}) => {
@@ -603,8 +645,9 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
       setBusy(false);
       if (e.saved && e.uri) {
         setLastMedia({uri: e.uri, galleryUri: e.galleryUri, isVideo: true, durationMs: e.durationMs});
-        if (logActiveRef.current) rememberLog(e.galleryUri ?? e.uri, logProfileRef.current);
-        showToast('Recording saved when the screen turned off');
+        const slate = noteCapture({uri: e.uri, galleryUri: e.galleryUri, isVideo: true, durationMs: e.durationMs},
+          logActiveRef.current ? logProfileRef.current : null);
+        showToast(slate ? `${slate} saved when the screen turned off` : 'Recording saved when the screen turned off');
       } else {
         showToast('Recording stopped when the screen turned off');
       }
@@ -1100,10 +1143,11 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         const result = await CameraAPI.capturePhoto({saveToGallery: true});
         // Prefer the local file for the thumbnail (instant decode); the gallery copy is for the system library.
         setLastMedia({uri: result.uri ?? result.galleryUri ?? '', galleryUri: result.galleryUri, isVideo: false});
-        if (logActive) rememberLog(result.galleryUri ?? result.uri, selectedLogProfile.id);
+        const slate = noteCapture({uri: result.uri, galleryUri: result.galleryUri, isVideo: false}, logActive ? selectedLogProfile.id : null);
         appliedLutRef.current = selectedLut;
         popThumbnail();
         if (result.galleryError) showToast('Saved to app storage (gallery unavailable)');
+        else if (slate) showToast(`${slate} saved`);
       } catch (e: any) {
         showToast(`Capture failed: ${e?.message ?? 'Error taking photo'}`);
       } finally {
@@ -1117,10 +1161,11 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
           const recDurationMs = result.durationMs ?? recordingSeconds * 1000;
           setRecording(false);
           setLastMedia({uri: result.uri ?? result.galleryUri ?? '', galleryUri: result.galleryUri, isVideo: true, durationMs: recDurationMs});
-          if (logActive) rememberLog(result.galleryUri ?? result.uri, selectedLogProfile.id);
+          const slate = noteCapture({uri: result.uri, galleryUri: result.galleryUri, isVideo: true, durationMs: recDurationMs},
+            logActive ? selectedLogProfile.id : null);
           appliedLutRef.current = selectedLut;
           popThumbnail();
-          showToast(`Saved · ${formatTimer(Math.round(recDurationMs / 1000))}`);
+          showToast(`${slate ?? 'Saved'} · ${formatTimer(Math.round(recDurationMs / 1000))}`);
         } catch (e: any) {
           showToast(`Stop failed: ${e?.message ?? 'Error saving'}`);
           setRecording(false);
@@ -1545,7 +1590,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
       })}
       {captureMode === 'video'
         ? renderToolButton('CINE', () => { setCineOpen(v => !v); setFilterDrawerOpen(false); }, {
-            active: cineOpen || cinemaActive || frameGuide !== null,
+            active: cineOpen || cinemaActive,
             a11y: 'Cinema tools',
             icon: 'clapperboard',
           })
@@ -1599,7 +1644,7 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
       >
         <Animated.View style={[styles.bmCellInner, uiRotateStyle]}>
           <Text numberOfLines={1} style={styles.bmLabel}>{isVideoMode ? qualityRes : 'PHOTO'}</Text>
-          <Text numberOfLines={1} style={styles.bmValue}>{isVideoMode ? (qualityFps || '—') : '4:3'}</Text>
+          <Text numberOfLines={1} style={styles.bmValue}>{isVideoMode ? (qualityFps || '—') : (frameRatio == null ? '4:3' : ratioLabel(frameRatio))}</Text>
         </Animated.View>
       </Pressable>
       {telemetryCells.map(cell => {
@@ -2007,8 +2052,8 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
   const frameH = frameW / FRAME_ASPECT;
   const lookName = logActive ? selectedLogProfile.name : filterActive ? activeFilter.name : 'Rec.709';
   const recInfo = (captureMode === 'photo' && !recording
-    ? ['PHOTO', '4:3', 'JPEG', lookName]
-    : [`${selectedQuality.width}×${selectedQuality.height}`, `${selectedQuality.fps}p`, 'HEVC', lookName]
+    ? ['PHOTO', frameRatio == null ? '4:3' : ratioLabel(frameRatio), 'JPEG', lookName]
+    : [`${selectedQuality.width}×${selectedQuality.height}`, `${selectedQuality.fps}p`, 'HEVC', ...(frameRatio == null ? [] : [ratioLabel(frameRatio)]), lookName]
   ).join('  ·  ');
 
   return (
@@ -2026,26 +2071,40 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
         {frameW > 0 && (
           <View style={[styles.frameBox, {width: frameW, height: frameH}]}>
             {viewfinder}
-            {frameGuide !== null && captureMode === 'video' && (() => {
-              // Mattes follow how the phone is held: sideways = bars at the image's top/bottom.
-              const sideways = deviceUiRotation === 90 || deviceUiRotation === 270;
-              if (sideways) {
-                const bar = Math.max(0, (frameW - frameH / frameGuide) / 2);
-                return (
-                  <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-                    <View style={[styles.matte, {left: 0, top: 0, bottom: 0, width: bar, borderRightWidth: 1}]} />
-                    <View style={[styles.matte, {right: 0, top: 0, bottom: 0, width: bar, borderLeftWidth: 1}]} />
-                  </View>
-                );
-              }
-              const bar = Math.max(0, (frameH - frameW / frameGuide) / 2);
-              return (
+            {(() => {
+              // The chosen ratio, as mattes over the recorded frame. They turn with the phone.
+              const m = matte(frameW, frameH, frameRatio, deviceUiRotation === 90 || deviceUiRotation === 270);
+              if (!m || m.bar < 1) return null;
+              return m.axis === 'vertical' ? (
                 <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-                  <View style={[styles.matte, {top: 0, left: 0, right: 0, height: bar, borderBottomWidth: 1}]} />
-                  <View style={[styles.matte, {bottom: 0, left: 0, right: 0, height: bar, borderTopWidth: 1}]} />
+                  <View style={[styles.matte, {left: 0, top: 0, bottom: 0, width: m.bar, borderRightWidth: 1}]} />
+                  <View style={[styles.matte, {right: 0, top: 0, bottom: 0, width: m.bar, borderLeftWidth: 1}]} />
+                </View>
+              ) : (
+                <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+                  <View style={[styles.matte, {top: 0, left: 0, right: 0, height: m.bar, borderBottomWidth: 1}]} />
+                  <View style={[styles.matte, {bottom: 0, left: 0, right: 0, height: m.bar, borderTopWidth: 1}]} />
                 </View>
               );
             })()}
+            {/* Ratio and slate badges: always one tap away, also while recording. */}
+            <View style={styles.frameBadges} pointerEvents="box-none">
+              <Pressable onPress={() => { setRatioOpen(v => !v); setCineOpen(false); }} hitSlop={8}
+                accessibilityRole="button" accessibilityLabel={`Frame ratio ${ratioLabel(frameRatio)}. Change`}
+                style={({pressed}) => [styles.frameBadge, (deviceUiRotation === 90 || deviceUiRotation === 270) && styles.frameBadgeSideways,
+                  (ratioOpen || frameRatio != null) && styles.frameBadgeOn, pressed && styles.pressedDim]}>
+                <Animated.Text style={[styles.frameBadgeText, (ratioOpen || frameRatio != null) && styles.frameBadgeTextOn, uiRotateStyle]}>
+                  {ratioLabel(frameRatio)}
+                </Animated.Text>
+              </Pressable>
+              <Pressable onPress={() => setShotListOpen(true)} hitSlop={8}
+                accessibilityRole="button" accessibilityLabel={nextSlate(shotList) ? `Shot list, next take ${nextSlate(shotList)!.take}` : 'Shot list'}
+                style={({pressed}) => [styles.frameBadge, nextSlate(shotList) && styles.frameBadgeOn, pressed && styles.pressedDim]}>
+                <Text style={[styles.frameBadgeText, nextSlate(shotList) && styles.frameBadgeTextOn]}>
+                  {(() => { const sl = nextSlate(shotList); return sl ? `SC ${sl.scene} · SH ${sl.shot} · TK ${sl.take}` : 'SHOTS'; })()}
+                </Text>
+              </Pressable>
+            </View>
             {showPose && (
               <View pointerEvents="none" style={StyleSheet.absoluteFill}>
               <Image
@@ -2109,6 +2168,31 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
 
         {/* Pop-up panels float over the frame so the image never jumps */}
         <View style={styles.framePopups} pointerEvents="box-none">
+          {ratioOpen && (
+            <FadeIn>
+              <Panel title={`Frame ratio · ${ratioLabel(frameRatio)}`} onClose={() => setRatioOpen(false)}>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+                  <View style={styles.ratioChips}>
+                    {[{label: 'FULL', r: null as RatioChoice}, ...FRAME_RATIOS].map(o => {
+                      const on = o.r == null ? frameRatio == null : frameRatio != null && Math.abs(frameRatio - o.r) < 0.005;
+                      return (
+                        <Pressable key={o.label} onPress={() => { setFrameRatio(o.r); showToast(o.r == null ? 'Full frame' : `Frame ${o.label}`); }}
+                          accessibilityRole="button" accessibilityLabel={`Ratio ${o.label}`} accessibilityState={{selected: on}}
+                          style={[styles.ratioChip, on && styles.ratioChipOn]}>
+                          <View style={[styles.ratioShape, o.r == null ? styles.ratioShapeFull
+                            : o.r >= 1 ? {width: 22, height: Math.max(6, 22 / o.r)} : {height: 22, width: Math.max(6, 22 * o.r)}, on && styles.ratioShapeOn]} />
+                          <Text style={[styles.ratioChipText, on && styles.ratioChipTextOn]}>{o.label}</Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </ScrollView>
+                <Text style={styles.ratioNote}>
+                  The whole frame is always recorded. The ratio is saved with each shot and LUT Studio opens it cropped, so you can change it any time later.
+                </Text>
+              </Panel>
+            </FadeIn>
+          )}
           {cineOpen && captureMode === 'video' && (
             <FadeIn>
               <Panel title="Cinema tools" onClose={() => setCineOpen(false)}>
@@ -2116,12 +2200,8 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
                   <Btn label="24p · 180° shutter" onPress={toggleCinemaMode} active={cinemaActive} grow />
                 </UIRow>
                 <UIRow label="FRAME">
-                  <Segmented
-                    grow
-                    value={frameGuide}
-                    onChange={setFrameGuide}
-                    options={[{value: null, label: 'Off'}, {value: 2.39, label: '2.39'}, {value: 2, label: '2.00'}, {value: 1.85, label: '1.85'}, {value: 4 / 3, label: '4:3'}]}
-                  />
+                  <Btn label={`Ratio · ${ratioLabel(frameRatio)}`} active={frameRatio != null} grow
+                    onPress={() => { setCineOpen(false); setRatioOpen(true); }} />
                 </UIRow>
                 <UIRow label="PUSH">
                   <Btn label="In" onPress={() => smoothPush('in')} />
@@ -2334,6 +2414,15 @@ export function CameraScreen({onOpenEditor}: CameraScreenProps = {}) {
           </View>
         </ScrollView>
       </Sheet>
+
+      <ShotListSheet
+        visible={shotListOpen}
+        onClose={() => setShotListOpen(false)}
+        list={shotList}
+        onChange={setShotList}
+        bottomInset={bottomInset}
+        recording={recording}
+      />
 
       <ShotPicker
         visible={shotPickerOpen}
@@ -3523,6 +3612,92 @@ const styles = StyleSheet.create({
   filterThumbImage: {
     width: '100%',
     height: '100%',
+  },
+  ratioChips: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  ratioChip: {
+    width: 54,
+    height: 56,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    backgroundColor: theme.surface3,
+    borderWidth: 1,
+    borderColor: 'transparent',
+  },
+  ratioChipOn: {
+    borderColor: ACCENT,
+    backgroundColor: theme.primarySoft,
+  },
+  ratioShape: {
+    borderWidth: 1.5,
+    borderColor: 'rgba(255, 255, 255, 0.55)',
+    borderRadius: 2,
+  },
+  ratioShapeFull: {
+    width: 16,
+    height: 22,
+    borderStyle: 'dashed',
+  },
+  ratioShapeOn: {
+    borderColor: ACCENT,
+  },
+  ratioChipText: {
+    color: theme.textDim,
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  ratioChipTextOn: {
+    color: ACCENT,
+  },
+  ratioNote: {
+    color: theme.textFaint,
+    fontSize: 11,
+    lineHeight: 15,
+  },
+  frameBadges: {
+    position: 'absolute',
+    top: 8,
+    left: 8,
+    flexDirection: 'row',
+    gap: 6,
+    zIndex: 15,
+  },
+  frameBadge: {
+    minWidth: 48,
+    height: 28,
+    paddingHorizontal: 9,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.28)',
+  },
+  // Held sideways the label is turned on its side: a square keeps it inside.
+  frameBadgeSideways: {
+    width: 48,
+    height: 48,
+    minWidth: 0,
+    paddingHorizontal: 0,
+    borderRadius: 12,
+  },
+  frameBadgeOn: {
+    borderColor: ACCENT,
+    backgroundColor: 'rgba(0, 0, 0, 0.7)',
+  },
+  frameBadgeText: {
+    color: 'rgba(255, 255, 255, 0.85)',
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 0.8,
+    fontVariant: ['tabular-nums'],
+  },
+  frameBadgeTextOn: {
+    color: ACCENT,
   },
   matte: {
     position: 'absolute',

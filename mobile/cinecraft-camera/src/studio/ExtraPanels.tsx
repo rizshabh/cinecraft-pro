@@ -157,8 +157,9 @@ export function VcrOverlay({rect, text}: {rect: {x: number; y: number; w: number
 // ───────────────────────────── frame: crop / straighten / perspective ─────────────────────────────
 
 export const ASPECTS: Array<{label: string; r: number}> = [
-  {label: 'Original', r: 0}, {label: '1:1', r: 1}, {label: '4:5', r: 4 / 5}, {label: '9:16', r: 9 / 16}, {label: '16:9', r: 16 / 9},
-  {label: '4:3', r: 4 / 3}, {label: '2:1', r: 2}, {label: '2.39:1', r: 2.39}, {label: '21:9', r: 21 / 9},
+  {label: 'Original', r: 0}, {label: '1:1', r: 1}, {label: '4:5', r: 4 / 5}, {label: '9:16', r: 9 / 16}, {label: '3:4', r: 3 / 4},
+  {label: '16:9', r: 16 / 9}, {label: '4:3', r: 4 / 3}, {label: '1.85:1', r: 1.85}, {label: '2:1', r: 2}, {label: '2.39:1', r: 2.39},
+  {label: '21:9', r: 21 / 9},
 ];
 export type Guide = 'none' | 'thirds' | 'golden' | 'center' | 'grid' | 'diagonal';
 

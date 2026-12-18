@@ -137,13 +137,14 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
         renderer.whenReady {
           val st = renderer.prepareVideo(if (dh > 0) dw.toFloat() / dh else 16f / 9f)
           st.setOnFrameAvailableListener { gl.requestRender() }
-          main.post { startPlayer(u, Surface(st)) }
+          main.post { startPlayer(u, Surface(st), dw, dh) }
         }
       }
     }
   }
 
-  private fun startPlayer(u: String, surface: Surface) {
+  /** [shownW] × [shownH]: the clip's size as it plays, rotation applied (MediaPlayer reports it before rotation). */
+  private fun startPlayer(u: String, surface: Surface, shownW: Int = 0, shownH: Int = 0) {
     if (released || u != uri) { surface.release(); return }
     val mp = MediaPlayer()
     player = mp
@@ -158,7 +159,9 @@ class StudioView(private val ctx: ThemedReactContext) : FrameLayout(ctx) {
         it.seekTo(0)
         if (wantPlaying) it.start()
         emit("CineStudioInfo", Arguments.createMap().apply {
-          putInt("width", it.videoWidth); putInt("height", it.videoHeight); putBoolean("isVideo", true); putInt("durationMs", it.duration)
+          val rotated = shownW > 0 && shownH > 0
+          putInt("width", if (rotated) shownW else it.videoWidth); putInt("height", if (rotated) shownH else it.videoHeight)
+          putBoolean("isVideo", true); putInt("durationMs", it.duration)
         })
         main.post(progressTick)
       }
