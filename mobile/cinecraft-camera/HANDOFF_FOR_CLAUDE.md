@@ -13,12 +13,26 @@ it on their Android phone (vivo, arm64, Android 13).
 | Part | State |
 | --- | --- |
 | LUT Studio and timeline polish (undo/redo, thumbnails, resets, black-preview fix) | Done. Run on an emulator. Exporting, voiceover and live camera not tested |
-| Editor can live in another app (`ConcatProcess` replaces the `ConcatApplication` cast) | Written, **never compiled** |
-| `:editor` Gradle module, manifest, R8 rules | Written, **never compiled** |
-| `openFullEditor` / `fullEditorAvailable` and the "Full editor" card in LUT Studio | Written. TypeScript clean, 161 Jest tests pass. Kotlin not compiled |
-| `android-native/locales.gradle.kts`, split out of the editor's `build.gradle.kts` | Written, **neither build has run with it** |
+| Editor can live in another app (`ConcatProcess` replaces the `ConcatApplication` cast) | Compiles (18 Dec, without the engine) |
+| `:editor` Gradle module, manifest, R8 rules | Compiles; release APK built, merged manifest checked (one FileProvider, `com.cinecraftpro.files`) |
+| `openFullEditor` / `fullEditorAvailable` and the "Full editor" card in LUT Studio | Compiles. Not run with the engine |
+| `android-native/locales.gradle.kts`, split out of the editor's `build.gradle.kts` | Works in the CineCraft build; stand-alone `android-native` build not run |
+| INTERNET for speech model downloads | **Done** (owner said yes, 18 Dec): editor manifest, privacy policy, validate-release |
 | Rust engine for arm64 | **Not built** |
 | Install on the phone | **Not done.** The phone still has the old 0.1.0 |
+
+Notes from 18 Dec:
+
+- Build with `JAVA_HOME=C:\Program Files\Java\jdk-22` and `ANDROID_HOME=%LOCALAPPDATA%\Android\Sdk`;
+  the default JAVA_HOME is Java 8. A clean release build takes ~12 minutes. With little free RAM, Gradle
+  can fail *after* the APK is written, copying `problems-report.html` ("Insufficient system
+  resources"): check `app/build/outputs/apk/release/` before treating that as a failed build.
+- CI's "Build for phones" (`mobile.yml`) uploads the engine and bindings as the artifact
+  `concat-native-android-arm64`, made for exactly this: unzip it into `android-native/app/src/main/`
+  and skip the engine build. It had been failing with exit 126 because no script was executable;
+  fixed in `12f6c5b`. It cannot run now: GitHub refuses the jobs because of the account's billing
+  (payment failed or spending limit). Once that is fixed, dispatch `mobile.yml` on this branch.
+- The Rust toolchain in the temporary folder is gone; a native Windows build starts from nothing.
 
 ## What is left, in order
 
