@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- android-native's manifest, as a part of CineCraft Pro: no launcher entry
-     and no application class of its own. INTERNET is left out on purpose:
-     CineCraft Pro promises to work without it (docs/PRIVACY_POLICY.md), so the
-     editor cannot download speech models here. -->
+     and no application class of its own. INTERNET is here only so the editor
+     can download speech models (captions, voiceover) when the user asks for one;
+     see docs/PRIVACY_POLICY.md. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />

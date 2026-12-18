@@ -4,6 +4,7 @@ ios/build/
 android/.gradle/
 android/build/
 android/app/build/
+android/editor/build/
 android/local.properties
 android/.idea/
 android/*.iml
