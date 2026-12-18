@@ -18,8 +18,10 @@ it on their Android phone (vivo, arm64, Android 13).
 | `openFullEditor` / `fullEditorAvailable` and the "Full editor" card in LUT Studio | Compiles. Not run with the engine |
 | `android-native/locales.gradle.kts`, split out of the editor's `build.gradle.kts` | Works in the CineCraft build; stand-alone `android-native` build not run |
 | INTERNET for speech model downloads | **Done** (owner said yes, 18 Dec): editor manifest, privacy policy, validate-release |
-| Rust engine for arm64 | **Not built** |
-| Install on the phone | **Not done.** The phone still has the old 0.1.0 |
+| Rust engine for arm64 | Built by CI (run 50352409434, artifact `concat-native-android-arm64`), placed in `android-native/app/src/main/` |
+| Release APK with the engine | Built 18 Dec, 152.6 MB. `pickFirsts` keeps one `libc++_shared.so` (the engine's, NDK 27); every C++ symbol of RN and the engine resolves against it |
+| Install on the phone | **Installed** 18 Dec with `adb install -r` (same debug key, data kept). App starts, no crash in logcat. Opening the full editor, import, cut, export: **not yet tested on the phone** |
+| 32-bit phones (armeabi-v7a) | Camera and studio run; the full editor card is hidden (engine is arm64 only) |
 
 Notes from 18 Dec:
 

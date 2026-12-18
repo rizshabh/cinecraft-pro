@@ -54,6 +54,14 @@ android {
             proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
         }
     }
+    packagingOptions {
+        jniLibs {
+            // React Native and the editor's engine each bring the NDK's C++ runtime. One copy
+            // is kept; it is the same library from two NDK releases, and newer ones keep every
+            // symbol older ones had.
+            pickFirsts += ["**/libc++_shared.so"]
+        }
+    }
 }
 
 dependencies {
