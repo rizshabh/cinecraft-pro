@@ -580,8 +580,18 @@ function Editor({media, initialGrade, library, looks, onLibraryChanged, onLooksC
     committed.current = n;
     onSave(n);
   }, [onSave]);
-  /** Live update (during a drag). */
-  const live = useCallback((fn: (g: Grade) => Grade) => { const n = fn(gradeRef.current); gradeRef.current = n; setGrade(n); }, []);
+  /**
+   * Live update (during a drag). Touch screens report moves up to 240 times a second; the newest grade
+   * is kept at once, but the studio redraws (and the preview re-bakes) at most once per screen frame.
+   */
+  const frameDue = useRef<number | null>(null);
+  const live = useCallback((fn: (g: Grade) => Grade) => {
+    gradeRef.current = fn(gradeRef.current);
+    if (frameDue.current == null) {
+      frameDue.current = requestAnimationFrame(() => { frameDue.current = null; setGrade(gradeRef.current); });
+    }
+  }, []);
+  useEffect(() => () => { if (frameDue.current != null) cancelAnimationFrame(frameDue.current); }, []);
   /** Commit the current state to history (end of a drag). */
   const commit = useCallback(() => push(gradeRef.current), [push]);
   /** Discrete action: change + commit. */
